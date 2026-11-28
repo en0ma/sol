@@ -18,7 +18,8 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
     if type(leg_index)is not int or not 0<=leg_index<6 or type(amount_in)is not int or not 0<amount_in<2**64:
         raise ValueError("invalid signed leg number or amount")
     rows=extract_pool_states(fixture)
-    if not 2<=len(rows)<=6 or leg_index>=len(rows):
+    minimum_legs=1 if fixture.get("fixture_kind")=="AUTHENTICATED_FEE_CONVERSION_SOURCE_PATH" else 2
+    if not minimum_legs<=len(rows)<=6 or leg_index>=len(rows):
         raise ValueError("two to six source-bound decoded pool states required")
     row=rows[leg_index]
     v=row["venue"]

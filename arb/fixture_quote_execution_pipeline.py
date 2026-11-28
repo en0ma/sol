@@ -21,7 +21,19 @@ def extract_pool_states(fixture):
     addresses=fixture["state_account_addresses"]
     accounts=fixture["accounts"]
     rows=[]
-    if fixture.get("fixture_kind") in ("THREE_DISTINCT_VENUE_CLOSED_ROUTE",
+    if fixture.get("fixture_kind")=="AUTHENTICATED_FEE_CONVERSION_SOURCE_PATH":
+        from arb.m5_fee_conversion_source import validate_path
+        venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+        route_mints=fixture["route_mints"]
+        if (any(fixture.get(k) is not False for k in SAFE)
+                or fixture.get("signed_atomic_simulation_verified") is not False
+                or fixture.get("rollback_failure_case_verified") is not False
+                or not len(route_mints)==len(pools)+1==len(venues)+1):
+            raise ValueError("unsafe fee-only source fixture")
+        validate_path([dict(venue=v,pool=p,input=route_mints[i],output=route_mints[i+1])
+            for i,(v,p) in enumerate(zip(venues,pools))],route_mints[-1])
+        entries=list(zip(venues,pools))
+    elif fixture.get("fixture_kind") in ("THREE_DISTINCT_VENUE_CLOSED_ROUTE",
                                      "AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE"):
         venues=fixture.get("route_venues")
         pools=fixture.get("route_pool_addresses")

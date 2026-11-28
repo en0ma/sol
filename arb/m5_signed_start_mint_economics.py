@@ -114,6 +114,48 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             cost=current
             reason="same-source forward WSOL conversion chain MODEL; fee and exchange rate not paid or execution verified"
             break
+    if cost is None and fixture.get("fee_conversion_source",{}).get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED":
+        from arb.m5_fee_conversion_source import verify_fee_capture
+        envelope=fixture["fee_conversion_source"]
+        fee_fixture=verify_fee_capture(fixture,envelope)
+        fee_rows=extract_pool_states(fee_fixture)
+        fee_mints=fee_fixture["route_mints"]
+        current=fee_lamports
+        trace=[]
+        for i,row in enumerate(fee_rows):
+            try:
+                q=quote_leg(fee_fixture,leg_index=i,amount_in=current,
+                            observed_unix=observed_unix)
+            except (RuntimeError,OSError) as exc:
+                unavailable_legs.append((i,type(exc).__name__))
+                break
+            if (not isinstance(q,dict) or any(q.get(k) is not False for k in SAFE)
+                    or q.get("source_slot")!=source_slot or q.get("venue")!=row["venue"]
+                    or q.get("pool")!=row["address"]):
+                raise ValueError("non-authenticated supplemental fee conversion quote")
+            status,output,modeled=source_model_output(fee_fixture,row,i,current,observed_unix,q,
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+            if ((status!="SOURCE_BOUND_INDICATIVE" and not modeled)
+                    or type(output) is not int or not 0<output<2**64):
+                break
+            trace.append({"leg_index":i,"venue":row["venue"],"pool":row["address"],
+                "input_mint":fee_mints[i],"output_mint":fee_mints[i+1],
+                "input_base_units":current,"output_base_units":output,
+                "source_slot":source_slot,"quote_status":status,
+                "uses_unverified_dynamic_fee_model":modeled})
+            current=output
+        if len(trace)==len(fee_rows):
+            cost=current
+            conversion={"status":"SOURCE_NATIVE_SUPPLEMENTAL_START_MINT_FEE_MODEL_ONLY",
+                "source_slot":source_slot,"source_fee_lamports":fee_lamports,
+                "modeled_start_mint_fee_units":cost,"conversion_legs":trace,
+                "fee_manifest_sha256":fee_fixture["state_account_manifest_sha256"],
+                "combined_manifest_sha256":envelope["combined_manifest_sha256"],
+                "uses_unverified_dynamic_fee_model":any(
+                    leg["uses_unverified_dynamic_fee_model"] for leg in trace),
+                "protocol_exact_verified":False,"paid_fee_verified":False,
+                "conversion_is_guaranteed_upper_bound":False,**SAFE}
+            reason="same-context supplemental WSOL conversion MODEL; no paid fee or execution guarantee"
     if cost is None and unavailable_legs:
         reason="source-native fee conversion runtime unavailable: "+",".join(
             str(index)+":"+kind for index,kind in sorted(set(unavailable_legs)))

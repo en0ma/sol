@@ -167,7 +167,8 @@ def contextual_economic_model(fixture,*,amount_in):
     fee=MESSAGE_FEE_SCENARIO if mints[0]==WSOL else None
     conversion=None
     cost_reason="native wrapped SOL fee scenario" if fee is not None else "no forward source WSOL conversion"
-    if mints[0]!=WSOL and WSOL in mints[1:-1]:
+    if mints[0]!=WSOL and (WSOL in mints[1:-1] or
+            fixture.get("fee_conversion_source",{}).get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED"):
         fee,conversion,cost_reason=source_native_fee_conversion(fixture,start_mint=mints[0],
             source_slot=base["source_slot"],fee_lamports=MESSAGE_FEE_SCENARIO,
             observed_unix=clock["clock"]["unix_timestamp"])

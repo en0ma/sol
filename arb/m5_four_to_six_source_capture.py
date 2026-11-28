@@ -156,8 +156,41 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     clock_requested=capture_context_clock and len(addresses)<100
     if clock_requested:
         addresses.append(CLOCK_SYSVAR)
+    addresses=list(dict.fromkeys(addresses))
     if not addresses or len(addresses)>100:
         raise ValueError("source auxiliary inventory exceeds getMultipleAccounts 100-key limit")
+    route_addresses=list(addresses)
+    fee_prepared=None
+    from arb.m5_fee_conversion_paths import WSOL
+    from arb.m5_fee_conversion_source import prepare_fee_capture,bind_fee_capture
+    # First vertical slice: supplemental fees for routes without WSOL.
+    # Preserve the signed route and Clock request even if no fee path fits.
+    if clock_requested and WSOL not in mints and "fee_conversion_path_candidates" in route:
+        def load_fee_leg(leg):
+            key=source_direction_cache_key(graph,leg)
+            cached=venue_cache.get(key) if venue_cache is not None else None
+            if cached is None:
+                proof=snapshot(rpc,leg["pool"],leg["venue"])
+                opts={"directional_only":True}
+                if len(key)==5:
+                    opts["bitmap_dlmm"]=True
+                extra,aux=venue_accounts(rpc,leg["venue"],leg["pool"],
+                    [leg["input"],leg["output"]],**opts)
+                if venue_cache is not None:
+                    venue_cache[key]=(proof,tuple(extra),aux)
+            else:
+                proof,extra,aux=cached
+            if (proof.get("authenticated") is not True or
+                    set(proof.get("mints",[]))!={leg["input"],leg["output"]}):
+                raise ValueError("fee-only source pool reauthentication failed")
+            return extra,{"venue":leg["venue"],"pool":leg["pool"],
+                "source_slot":proof["slot"],"auxiliary":dict(aux)}
+        fee_prepared=prepare_fee_capture(route["fee_conversion_path_candidates"],mints[0],
+            route_addresses,load_leg=load_fee_leg,
+            optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
+                if leg["venue"]=="meteora_dlmm" else [])
+        if fee_prepared["status"]=="FEE_ONLY_PATH_PREPARED":
+            addresses=fee_prepared["combined_addresses"]
     response=call(rpc,"getMultipleAccounts",[addresses,{"encoding":"base64","commitment":"confirmed"}])
     slot=response.get("context",{}).get("slot")
     values=response.get("value")
@@ -184,7 +217,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                                     separators=(",",":")))
     if any(value is not None and not isinstance(value,dict) for value in values):
         raise ValueError("single-slot multi-hop source account data invalid")
-    accounts={address:value for address,value in zip(addresses,values) if value is not None}
+    contextual_accounts={address:value for address,value in zip(addresses,values) if value is not None}
+    accounts={key:contextual_accounts[key] for key in route_addresses if key in contextual_accounts}
     clock_account=accounts.pop(CLOCK_SYSVAR,None)
     clock_proof=None
     if capture_context_clock:
@@ -256,6 +290,41 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     for i,proof in enumerate(evidence):
         if proof["venue"]=="raydium_clmm":
             verify_extended_direction(proof["pool"],mints[i],proof["auxiliary"],result)
+    if fee_prepared is not None:
+        if fee_prepared["status"]=="FEE_ONLY_PATH_PREPARED":
+            def validate_fee_fixture(fee):
+                from arb.fixture_quote_execution_pipeline import extract_pool_states
+                rows=extract_pool_states(fee)
+                from arb.fixture_pool_fundamentals import extract
+                extract(fee)
+                from arb.meteora_dlmm_bin_preflight import (
+                    verify_directional_bin_snapshot,active_bin_array_index)
+                for i,(row,proof) in enumerate(zip(rows,fee["leg_evidence_by_index"])):
+                    aux=proof["auxiliary"]
+                    pool=row["address"]
+                    if row["venue"]=="meteora_dlmm":
+                        aux["bitmap_extension_source"]=contextual_bitmap_extension(
+                            pool,fee["accounts"])
+                        direction=aux.get("directional_bin_source")
+                        state=row["decoded_pool_state"]
+                        if (not isinstance(direction,dict)
+                                or direction.get("input_is_x") is not
+                                    (fee["route_mints"][i]==state["token_x_mint"])
+                                or direction.get("active_bin_array_index")!=
+                                    active_bin_array_index(state["active_id"])):
+                            raise ValueError("fee-only DLMM source direction changed")
+                        verify_directional_bin_snapshot(pool,direction,fee["accounts"])
+                    elif row["venue"]=="raydium_clmm":
+                        verify_extended_direction(pool,fee["route_mints"][i],aux,fee)
+            try:
+                result["fee_conversion_source"]=bind_fee_capture(result,fee_prepared,
+                    contextual_accounts,validate_fixture=validate_fee_fixture)
+            except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+                result["fee_conversion_source"]={"status":"FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED",
+                    "candidate_index":fee_prepared["candidate_index"],
+                    "diagnostic":str(exc)[:300],"conversion_quoted":False,**SAFE}
+        else:
+            result["fee_conversion_source"]=fee_prepared
     Path(output).write_text(json.dumps(result,sort_keys=True,indent=2)+"\n")
     return {"status":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_FIXTURE",
             "hops":len(legs),"source_slot":slot,"state_account_count":len(addresses),**SAFE}

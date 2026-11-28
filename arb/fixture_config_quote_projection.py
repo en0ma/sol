@@ -29,6 +29,10 @@ def derive(fixture,*,observed_unix):
             raise ValueError("authenticated 3–6-hop source pool inventory required")
         if fixture.get("state_accounts_observed_slot") is None:
             raise ValueError("four-to-six-hop source context slot missing")
+    elif kind=="AUTHENTICATED_FEE_CONVERSION_SOURCE_PATH":
+        n=len(pool_states)
+        if not 1<=n<=2 or any(fixture.get(k) is not False for k in SAFE):
+            raise ValueError("invalid fee-only native source inventory")
     else:
         n=2
     if len(native)!=n or len(pool_states)!=n:

@@ -59,6 +59,8 @@ def hydrate(rpc, fixture, *, program_cache=None, batch=BATCH_10):
         raise ValueError("isolated Surfpool explicit offline gate required")
     if fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL":
         raise ValueError("untrusted source fixture")
+    if fixture.get("fixture_kind")=="AUTHENTICATED_FEE_CONVERSION_SOURCE_PATH":
+        raise ValueError("quote-only fee source must never be hydrated")
     triangle=fixture.get("fixture_kind") in (
         "THREE_DISTINCT_VENUE_CLOSED_ROUTE",
         "AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE")
