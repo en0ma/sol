@@ -151,6 +151,15 @@ def diversified_three_hop_graph(readiness, maximum=100, *,
         starts=next_starts
     if not result:
         raise ValueError("no authenticated triangles found")
+    if full_inventory:
+        from arb.m5_fee_conversion_paths import FeeConversionIndex
+        fee_index=FeeConversionIndex(pools)
+        for row in result:
+            row["fee_conversion_path_candidates"]=fee_index.candidates(
+                row["start_mint"],row["legs"])
+        graph["fee_conversion_topology_pool_count"]=fee_index.pool_count
+        graph["fee_conversion_topology_routes_with_candidates"]=sum(
+            r["fee_conversion_path_candidates"]["candidate_count"]>0 for r in result)
     graph.update(routes=result,connected_cycles=len(result),
         cycle_budget=maximum,cycle_inventory_truncated=True,
         cycle_count_is_exhaustive=False,
@@ -394,6 +403,8 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
                "source_status":"NOT_CAPTURED",
                "atomic_build_status":"NOT_ATTEMPTED",
                "simulation_status":"NOT_ATTEMPTED",**SAFE}
+        if "fee_conversion_path_candidates" in route:
+            entry["fee_conversion_path_candidates"]=route["fee_conversion_path_candidates"]
         fixture=root/("source-%02d.json"%j)
         try:
             options={'allow_sparse_orca':True} if allow_sparse_orca else {}

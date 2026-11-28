@@ -12,9 +12,9 @@ from arb.m5_three_hop_atomic_inventory import (
 
 def route(mint, pool):
     return {"start_mint": mint, "hops": 3, "legs": [
-        {"venue": "orca", "pool": pool, "output": mint},
-        {"venue": "raydium_cpmm", "pool": "cp-" + pool, "output": mint},
-        {"venue": "meteora_damm_v2", "pool": "damm-" + pool, "output": mint},
+        {"venue": "orca", "pool": pool, "input": mint, "output": "X"},
+        {"venue": "raydium_cpmm", "pool": "cp-" + pool, "input": "X", "output": "Y"},
+        {"venue": "meteora_damm_v2", "pool": "damm-" + pool, "input": "Y", "output": mint},
     ]}
 
 
