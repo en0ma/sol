@@ -31,7 +31,7 @@ def indexed_json(url):
                 raise
             time.sleep(min(8,2**attempt))
 
-def token_pairs(mint,known_mints,*,limit=30):
+def token_pairs(mint,known_mints,*,limit=30,minimum_liquidity_usd=10000):
     """Discover additional liquidity for existing connected tokens via DEX Screener."""
     from urllib.parse import quote
     url="https://api.dexscreener.com/token-pairs/v1/solana/"+quote(mint,safe="")
@@ -43,8 +43,11 @@ def token_pairs(mint,known_mints,*,limit=30):
         address=item.get("pairAddress")
         liquidity=(item.get("liquidity") or {}).get("usd") or 0
         if (item.get("chainId")!="solana" or not isinstance(address,str)
-                or not 32<=len(address)<=44 or not isinstance(liquidity,(float,int))
-                or liquidity<10000):
+                or not 32<=len(address)<=44):
+            continue
+        if not isinstance(liquidity,(float,int)) or not 0<=liquidity<float("inf"):
+            liquidity=0
+        if minimum_liquidity_usd is not None and liquidity<minimum_liquidity_usd:
             continue
         base=(item.get("baseToken") or {}).get("address")
         quote_mint=(item.get("quoteToken") or {}).get("address")
@@ -253,6 +256,30 @@ def campaign(rpc,entries,*,target=150,max_add=200,max_pages=10,pace=0.5,
             "index_source":"GECKOTERMINAL_FEEDS_AND_DEXSCREENER_TOKEN_PAIRS_CANDIDATES_ONLY",
             "authentication":"DIRECT_SOLANA_RPC_REFRESH",
             "registry_mutated":False,"broadcast":False}
+
+def connectivity_campaign(rpc,entries,*,deadline):
+    """Use public mint-pair lists as hints, verify on the source fork only."""
+    from arb.pumpswap_local_simulation import local_rpc_only
+    from arb.m5_connectivity_discovery import campaign as targeted
+    local_rpc_only(rpc)
+    programs={entry[0]:venue for venue,entry in VENUES.items()}
+    def authenticate(address):
+        response=call(rpc,"getAccountInfo",[address,
+            {"encoding":"base64","commitment":"confirmed"}])
+        info=response.get("value")
+        venue=programs.get(info.get("owner")) if isinstance(info,dict) else None
+        if venue is None:
+            return None
+        verdict=refresh(rpc,[{"venue":venue,"address":address}])
+        if not verdict["verified_pools"]:
+            if verdict["status"]=="UPSTREAM_RATE_LIMITED":
+                raise RuntimeError("source rate limit")
+            raise ValueError("source pool verification rejected")
+        return verdict["verified_pools"][0]
+    return targeted(entries,deadline=deadline,
+        query=lambda mint,known:token_pairs(mint,known,limit=None,minimum_liquidity_usd=None),
+        authenticate=authenticate)
+
 
 def main():
     p=argparse.ArgumentParser()

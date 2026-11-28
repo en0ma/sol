@@ -7,6 +7,7 @@ on:
       - "arb/opportunity_graph.py"
       - "arb/m5_registry_capacity.py"
       - "arb/paginated_top_pool_discovery.py"
+      - "arb/m5_connectivity_discovery.py"
       - "arb/raydium_indexer_source_bridge.py"
       - "arb/m5_source_indicative_route_chain.py"
       - "arb/m5_signed_start_mint_economics.py"
@@ -218,12 +219,22 @@ jobs:
           # Additional all-venue public index feeds, including PumpSwap,
           # Orca, AMM v4 and CLMM. Never treat public metadata as source proof.
           import time
-          from arb.paginated_top_pool_discovery import campaign
+          from arb.paginated_top_pool_discovery import campaign,connectivity_campaign
           minutes=int(os.environ["CROSS_VENUE_INDEX_MINUTES"])
           if not 1<=minutes<=60:
               raise ValueError("cross-venue index time budget must be 1..60 minutes")
+          index_start=time.monotonic()
+          # Reserve half of the existing public-index time for disconnected
+          # mints; broad search retains the remaining budget.
+          connectivity=connectivity_campaign(rpc,registry["pools"],
+              deadline=index_start+minutes*30)
+          (root/"connectivity-first-source-discovery.json").write_text(
+              json.dumps(connectivity,indent=2)+"\n")
+          connectivity_admission=admit(registry["pools"],
+              connectivity["source_verified_new_pools"],maximum=None)
+          registry["pools"].extend(connectivity_admission["admitted"])
           broad=campaign(rpc,registry["pools"],all_discovered=True,max_pages=50,
-              secondary_mint_limit=None,deadline=time.monotonic()+minutes*60)
+              secondary_mint_limit=None,deadline=index_start+minutes*60)
           (root/"all-venue-public-source-discovery.json").write_text(json.dumps(broad,indent=2)+"\n")
           broad_rows=[{**row,"source_verified_slot":row["source_slot"],"source_verified_only":True}
                       for row in broad["new_verified_pools"]]
@@ -242,6 +253,12 @@ jobs:
           verified=sum(map(len,readiness["authenticated_pools"].values()))
           assert attempted==verified+len(readiness["failed_pool_checks"])+len(readiness["source_swap_eligibility_rejections"]), "source pool coverage not reconciled"
           (root/"full-authenticated-pool-inventory.json").write_text(json.dumps(readiness,indent=2)+"\n")
+          from arb.m5_connectivity_discovery import summarize as connectivity_summary
+          verified_connectivity=connectivity_summary([
+              {"venue":v,"address":p["pool"],"mints":p["mints"]}
+              for v,rows in readiness["authenticated_pools"].items() for p in rows])
+          (root/"authenticated-connectivity-coverage.json").write_text(
+              json.dumps(verified_connectivity,indent=2)+"\n")
           graph=diversified_three_hop_graph(readiness,
                         maximum=max(200,3*topology(registry["pools"])["three_hop_start_mint_count"]),
                         allow_start_rotations=True,recovery_ordering=True)
@@ -255,7 +272,13 @@ jobs:
               "cycle_search_exhaustive":False,
               "actionable":False,"broadcast":False,"live_execution_approved":False}
           graph["source_bridge_discovery"]={
-              "new_verified_pool_identities":len(new)+min(len(other),available)+min(len(extra),room)+min(len(cpmm_new),cpmm_room)+index_admission["admitted_count"]+meteora_admission["admitted_count"]+broad_admission["admitted_count"],
+              "new_verified_pool_identities":len(new)+min(len(other),available)+min(len(extra),room)+min(len(cpmm_new),cpmm_room)+index_admission["admitted_count"]+meteora_admission["admitted_count"]+broad_admission["admitted_count"]+connectivity_admission["admitted_count"],
+              "connectivity_index_verified_new_pools":connectivity_admission["admitted_count"],
+              "connectivity_index_stop_reason":connectivity["stop_reason"],
+              "connectivity_index_queried_mints":len(connectivity["queried_mints"]),
+              "connectivity_index_unqueried_mints":len(connectivity["unqueried_mints"]),
+              "authenticated_two_to_six_cycle_starts":len(verified_connectivity["cycle_start_mints"]),
+              "authenticated_single_pool_mints":verified_connectivity["single_pool_mints"],
               "meteora_indexed_source_verified_new_pools":meteora_admission["admitted_count"],
               "meteora_indexed_unadmitted_verified_pools":meteora_admission["unadmitted_count"],
               "meteora_indexer_venue_reports":meteora["venue_reports"],
