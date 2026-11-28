@@ -344,7 +344,7 @@ def capture_selection(rows,deferred,*,target):
 
 def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, target=None,
                    allow_sparse_orca=False,capture_context_clock=False):
-    from arb.m5_four_to_six_source_capture import capture
+    from arb.m5_four_to_six_source_capture import capture,capture_with_context_refresh
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=True)
     if graph.get("status")!="SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY":
@@ -399,7 +399,10 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             options={'allow_sparse_orca':True} if allow_sparse_orca else {}
             if capture_context_clock:
                 options["capture_context_clock"]=True
-            capture(rpc,graph,index,fixture,venue_cache=venue_cache,**options)
+            refresh={}
+            entry["source_context_refresh"]=refresh
+            capture_with_context_refresh(capture,rpc,graph,index,fixture,
+                venue_cache=venue_cache,refresh_evidence=refresh,**options)
             entry["source_status"]="CAPTURED"
             entry["fixture"]=fixture.name
             import hashlib
@@ -441,6 +444,12 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
              "historical_hint_not_current_verification":True,
              "blocked_source_routes":blocked,
              "cached_distinct_pool_directions":len(venue_cache),
+             "source_context_refresh_attempts":sum(
+                 r.get("source_context_refresh",{}).get("fresh_capture_attempted") is True
+                 for r in rows+blocked+deferred),
+             "source_context_refresh_successes":sum(
+                 r.get("source_context_refresh",{}).get("fresh_capture_succeeded") is True
+                 for r in rows+blocked+deferred),
             "three_hop_truncated":graph.get("cycle_coverage_by_hops",{}).get("3",{}).get("truncated"),
              "routes":rows,**SAFE},indent=2)+"\n")
     if shard_count==1 and target is not None:
@@ -464,6 +473,12 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
              "historical_hint_not_current_verification":True,
              "blocked_source_routes":blocked,
              "cached_distinct_pool_directions":len(venue_cache),
+             "source_context_refresh_attempts":sum(
+                 r.get("source_context_refresh",{}).get("fresh_capture_attempted") is True
+                 for r in rows+blocked+deferred),
+             "source_context_refresh_successes":sum(
+                 r.get("source_context_refresh",{}).get("fresh_capture_succeeded") is True
+                 for r in rows+blocked+deferred),
             "three_hop_truncated":graph.get("cycle_coverage_by_hops",{}).get("3",{}).get("truncated"),
              "routes":rows,**SAFE},indent=2)+"\n")
     if shard_count==1 and target is not None and len(rows)<target:

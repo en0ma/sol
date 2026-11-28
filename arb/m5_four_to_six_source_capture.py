@@ -13,6 +13,76 @@ from arb.rpc import call
 from arb.source_snapshot_manifest import digest,verify
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
+def source_direction_cache_key(graph,leg):
+    venue=leg["venue"]
+    key=(venue,leg["pool"],leg["input"],leg["output"])
+    full=graph.get("full_pool_discovery")
+    if (venue=="meteora_dlmm" and isinstance(full,dict)
+            and "pool_count_limit" in full and full["pool_count_limit"] is None):
+        return (*key,"initialized_bitmap_path")
+    return key
+
+
+# Only explicit context drift errors can trigger a fresh read. Malformed
+# bytes, wrong owners, missing required accounts, unsafe flags and RPC
+# transport errors remain ordinary failed captures.
+CACHE_CONTEXT_DRIFT=frozenset((
+    "DLMM active bin shifted across source snapshot",
+    "DLMM initialized bitmap path changed across source snapshot",
+    "DLMM contextual bin array path diverged from preflight",
+))
+
+
+def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
+                                 *,venue_cache,refresh_evidence,**options):
+    """Retry once with fresh source reads after a cached-context mismatch.
+
+    Never change route identity, the source account budget or authentication.
+    The complete second contextual read must satisfy the ordinary capture
+    verifier. No stale bytes are accepted or mixed into the new fixture.
+    """
+    if not isinstance(venue_cache,dict) or not isinstance(refresh_evidence,dict):
+        raise ValueError("invalid source capture cache refresh inventory")
+    keys=[source_direction_cache_key(graph,leg)
+          for leg in graph["routes"][route_index]["legs"]]
+    cached_before=[key for key in keys if key in venue_cache]
+    refresh_evidence.update({"status":"NO_CONTEXT_REFRESH",
+        "cached_route_directions_before_capture":len(cached_before),
+        "fresh_capture_attempted":False,"fresh_capture_succeeded":False,
+        "invalidated_route_directions":0,**SAFE})
+    try:
+        return capture_fn(rpc,graph,route_index,output,
+                          venue_cache=venue_cache,**options)
+    except ValueError as exc:
+        if not cached_before or str(exc) not in CACHE_CONTEXT_DRIFT:
+            raise
+        # Refresh every cached direction in this route, including entries
+        # populated by the failed attempt. Other routes and reverse
+        # directions retain their independent cache entries.
+        removed=0
+        for key in keys:
+            if key in venue_cache:
+                del venue_cache[key]
+                removed+=1
+        refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_ATTEMPTED",
+            initial_diagnostic=str(exc),fresh_capture_attempted=True,
+            invalidated_route_directions=removed)
+    try:
+        result=capture_fn(rpc,graph,route_index,output,
+                          venue_cache=venue_cache,**options)
+    except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+        # Do not leave evidence from the second rejected read available
+        # to subsequent routes.
+        for key in keys:
+            venue_cache.pop(key,None)
+        refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_BLOCKED",
+            fresh_diagnostic=str(exc)[:400])
+        raise
+    refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_SUCCEEDED",
+        fresh_capture_succeeded=True)
+    return result
+
+
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
             capture_context_clock=False,allow_sparse_orca=False):
     local_rpc_only(rpc)
@@ -45,13 +115,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source graph mint/venue continuity absent")
         # Account evidence can be direction-specific (notably Orca tick arrays).
         # Never reuse a pool's forward evidence for its reverse swap.
-        bitmap_dlmm=(venue=="meteora_dlmm" and isinstance(graph.get("full_pool_discovery"),dict)
-                    and "pool_count_limit" in graph["full_pool_discovery"]
-                    and graph["full_pool_discovery"]["pool_count_limit"] is None)
-        cache_key=(venue,pool,current,leg["output"])
-        if bitmap_dlmm:
-            # Never reuse legacy adjacent windows for a bitmap-mode capture.
-            cache_key=(*cache_key,"initialized_bitmap_path")
+        cache_key=source_direction_cache_key(graph,leg)
+        bitmap_dlmm=len(cache_key)==5
         cached=venue_cache.get(cache_key) if venue_cache is not None else None
         if cached is None:
             proof=snapshot(rpc,pool,venue)

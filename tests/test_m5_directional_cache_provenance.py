@@ -98,5 +98,77 @@ class OrderedPoolDirectionCacheTests(unittest.TestCase):
         self.assertFalse(second["broadcast"])
 
 
+class ContextRefreshTests(unittest.TestCase):
+    def setUp(self):
+        from arb.m5_four_to_six_source_capture import source_direction_cache_key
+        self.leg={"venue":"meteora_dlmm","pool":"p","input":"A","output":"B"}
+        self.graph={"routes":[{"legs":[self.leg]}],"full_pool_discovery":{"pool_count_limit":None}}
+        self.key=source_direction_cache_key(self.graph,self.leg)
+        self.reverse=source_direction_cache_key(self.graph,{**self.leg,"input":"B","output":"A"})
+        self.cache={self.key:"old",self.reverse:"reverse"}
+        self.evidence={}
+
+    def run_capture(self,fn):
+        from arb.m5_four_to_six_source_capture import capture_with_context_refresh
+        return capture_with_context_refresh(fn,"http://127.0.0.1:8899",
+            self.graph,0,"output.json",venue_cache=self.cache,
+            refresh_evidence=self.evidence)
+
+    def test_one_refresh_reuses_no_stale_direction(self):
+        calls=[]
+        def capture(rpc,graph,index,output,*,venue_cache):
+            calls.append(dict(venue_cache))
+            if len(calls)==1:
+                raise ValueError("DLMM initialized bitmap path changed across source snapshot")
+            self.assertNotIn(self.key,venue_cache)
+            self.assertEqual(venue_cache[self.reverse],"reverse")
+            venue_cache[self.key]="fresh"
+            return "captured"
+        self.assertEqual(self.run_capture(capture),"captured")
+        self.assertEqual(len(calls),2)
+        self.assertEqual(self.cache[self.key],"fresh")
+        self.assertTrue(self.evidence["fresh_capture_succeeded"])
+        self.assertFalse(self.evidence["broadcast"])
+
+    def test_repeated_drift_fails_closed_and_clears_route(self):
+        calls=[]
+        def capture(rpc,graph,index,output,*,venue_cache):
+            calls.append(index)
+            venue_cache[self.key]="rejected"
+            raise ValueError("DLMM active bin shifted across source snapshot")
+        with self.assertRaisesRegex(ValueError,"active bin shifted"):
+            self.run_capture(capture)
+        self.assertEqual(len(calls),2)
+        self.assertNotIn(self.key,self.cache)
+        self.assertIn(self.reverse,self.cache)
+        self.assertEqual(self.evidence["status"],"FRESH_CONTEXT_CAPTURE_BLOCKED")
+
+    def test_wrong_owner_does_not_trigger_refresh(self):
+        calls=[]
+        def capture(*args,**kwargs):
+            calls.append(1)
+            raise ValueError("DLMM initialized bin array owner/executable mismatch")
+        with self.assertRaisesRegex(ValueError,"owner"):
+            self.run_capture(capture)
+        self.assertEqual(len(calls),1)
+        self.assertFalse(self.evidence["fresh_capture_attempted"])
+
+    def test_no_cached_direction_no_refresh(self):
+        self.cache.pop(self.key)
+        calls=[]
+        def capture(*args,**kwargs):
+            calls.append(1)
+            raise ValueError("DLMM active bin shifted across source snapshot")
+        with self.assertRaises(ValueError):
+            self.run_capture(capture)
+        self.assertEqual(len(calls),1)
+
+    def test_mode_specific_cache_key(self):
+        from arb.m5_four_to_six_source_capture import source_direction_cache_key
+        legacy=source_direction_cache_key({},self.leg)
+        self.assertEqual(legacy,self.key[:4])
+        self.assertNotEqual(legacy,self.key)
+
+
 if __name__ == "__main__":
     unittest.main()
