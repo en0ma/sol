@@ -258,3 +258,25 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
                         {"estimated_net_delta":99},{"net_profit_verified":True}):
             with self.subTest(corrupt=corrupt),self.assertRaises(ValueError):
                 self.evaluate(self.fixture(),{10000:25},corrupt=corrupt)
+
+    def test_optional_size_exception_preserves_control(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+        fixture=self.fixture()
+        def model(fixture,*,amount_in):
+            if amount_in!=100000:
+                raise RuntimeError("optional SDK quote unavailable")
+            return {"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                "input_base_units":amount_in,"start_mint":"A","source_slot":42,
+                "manifest_sha256":fixture["state_account_manifest_sha256"],
+                "pricing_clock":{"clock":{"unix_timestamp":100}},
+                "output_base_units":100005,"gross_delta":5,
+                "estimated_message_fee_base_units":500,"estimated_net_delta":-495,
+                "net_profit_verified":False,**SAFE}
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",
+                   side_effect=model):
+            result=primary_economic_size_plan(fixture,amount_in=100000)
+        self.assertEqual(result["initial_signed_input"],100000)
+        self.assertEqual(result["samples"][0]["reason"],
+                         "OPTIONAL_SIZE_MODEL_UNAVAILABLE:RuntimeError")
+        self.assertIsNone(result["samples"][2]["estimated_net"])

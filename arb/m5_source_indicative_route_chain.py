@@ -196,8 +196,20 @@ def primary_economic_size_plan(fixture,*,amount_in):
     grid=sorted({v for v in (amount_in//10,amount_in,amount_in*10) if 0<v<2**64})
     samples=[]
     clock=None
+    clock_bound=False
     for size in grid:
-        model=contextual_economic_model(fixture,amount_in=size)
+        try:
+            model=contextual_economic_model(fixture,amount_in=size)
+        except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
+            if size==amount_in:
+                raise
+            # Optional sizes must not prevent the requested control. A
+            # failed model supplies no result or cost, even if gross is known.
+            samples.append({"amount":size,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+                "output":None,"gross":None,"estimated_message_fee":None,"estimated_net":None,
+                "reason":"OPTIONAL_SIZE_MODEL_UNAVAILABLE:"+type(exc).__name__,
+                "net_profit_verified":False,**SAFE})
+            continue
         if (not isinstance(model,dict) or any(model.get(k) is not False for k in SAFE)
                 or model.get("net_profit_verified") is not False
                 or model.get("input_base_units")!=size
@@ -205,8 +217,9 @@ def primary_economic_size_plan(fixture,*,amount_in):
                 or model.get("source_slot")!=fixture["state_accounts_observed_slot"]
                 or model.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]):
             raise ValueError("primary size model identity mismatch")
-        if not samples:
+        if not clock_bound:
             clock=model.get("pricing_clock")
+            clock_bound=True
         elif model.get("pricing_clock")!=clock:
             raise ValueError("primary size grid clock mismatch")
         output=model.get("output_base_units")
