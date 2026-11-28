@@ -181,7 +181,7 @@ def contextual_economic_model(fixture,*,amount_in):
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}
 
 
-def primary_economic_size_plan(fixture,*,amount_in):
+def primary_economic_size_plan(fixture,*,amount_in,amounts=None):
     """Compare three sizes for one route, before any signed simulation.
 
     Only a positive estimated message-fee net can displace the requested
@@ -196,7 +196,14 @@ def primary_economic_size_plan(fixture,*,amount_in):
     mints=fixture["route_mints"]
     if not isinstance(mints,list) or not 3<=len(mints)<=7 or mints[0]!=mints[-1]:
         raise ValueError("closed primary economic size route required")
-    grid=sorted({v for v in (amount_in//10,amount_in,amount_in*10) if 0<v<2**64})
+    if amounts is None:
+        grid=sorted({v for v in (amount_in//10,amount_in,amount_in*10) if 0<v<2**64})
+    else:
+        if (not isinstance(amounts,(list,tuple)) or not 1<=len(amounts)<=16
+                or any(type(v) is not int or not 0<v<2**64 for v in amounts)
+                or len(set(amounts))!=len(amounts) or amount_in not in amounts):
+            raise ValueError("invalid explicit contextual research grid")
+        grid=sorted(amounts)
     samples=[]
     clock=None
     clock_bound=False
