@@ -292,6 +292,81 @@ def verify_initialized_bitmap_snapshot(pool,source,accounts):
     return True
 
 
+def audit_initialized_bitmap_instruction(fixture,*,leg_index,ordered_metas,
+                                         authority,user_input,user_output):
+    """Bind the compiled DLMM account order to original contextual source bytes.
+
+    Independent of builder-produced instructions and signer assertions. The
+    caller checks positive/negative packet signatures, equal account indices,
+    instruction payloads, CPI and rollback separately. This proves account
+    binding, not effective liquidity or a protocol-exact quote.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.token_vaults import TOKEN_PROGRAM
+    verify(fixture)
+    safe=("actionable","broadcast","live_execution_approved")
+    if (any(fixture.get(k) is not False for k in safe)
+            or type(leg_index) is not int or leg_index<0):
+        raise ValueError("safe DLMM signed bitmap audit fixture required")
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    mints=fixture["route_mints"];proofs=fixture["leg_evidence_by_index"]
+    if (not len(venues)==len(pools)==len(proofs)==len(mints)-1
+            or leg_index>=len(venues) or venues[leg_index]!="meteora_dlmm"):
+        raise ValueError("DLMM signed bitmap audit route identity mismatch")
+    pool=pools[leg_index];proof=proofs[leg_index]
+    if proof.get("venue")!="meteora_dlmm" or proof.get("pool")!=pool:
+        raise ValueError("DLMM signed bitmap audit leg identity mismatch")
+    aux=proof.get("auxiliary")
+    if not isinstance(aux,dict):
+        raise ValueError("DLMM signed bitmap audit source auxiliary missing")
+    source=aux.get("directional_bin_source")
+    if not isinstance(source,dict) or source.get("mode")!=BITMAP_PATH_MODE:
+        raise ValueError("DLMM initialized bitmap path required")
+    if source.get("max_arrays_checked")!=8:
+        raise ValueError("DLMM signed bitmap audit array budget mismatch")
+    accounts=fixture["accounts"]
+    verify_initialized_bitmap_snapshot(pool,source,accounts)
+    state=decode(_source_account_bytes(accounts.get(pool),"signed bitmap pool"))
+    x,y=state["token_x_mint"],state["token_y_mint"]
+    direction=(mints[leg_index],mints[leg_index+1])
+    if (direction not in ((x,y),(y,x)) or source["input_is_x"] is not (direction==(x,y))
+            or aux.get("active_bin_array_index")!=source["active_bin_array_index"]
+            or aux.get("bin_arrays")!=source["bin_arrays"]):
+        raise ValueError("DLMM signed bitmap audit direction or array binding mismatch")
+    extension=verified_bitmap_extension_address(pool,aux,fixture)
+    if aux.get("bitmap_extension_source") is None or source["bitmap_extension_address"]!=extension:
+        raise ValueError("DLMM signed bitmap audit extension binding mismatch")
+    arrays=source["bin_arrays"]
+    required={pool,x,y,state["reserve_x"],state["reserve_y"],state["oracle"],*arrays}
+    if extension is not None:
+        required.add(extension)
+    if not required<=set(fixture["state_account_addresses"]):
+        raise ValueError("DLMM signed bitmap accounts outside contextual manifest")
+    if (not isinstance(ordered_metas,list) or
+            any(not isinstance(k,str) or not k for k in
+                [authority,user_input,user_output,*ordered_metas])
+            or len({authority,user_input,user_output})!=3
+            or {authority,user_input,user_output}&required):
+        raise ValueError("invalid DLMM signed bitmap account inventory")
+    program=Pubkey.from_string(PROGRAM)
+    event_authority=str(Pubkey.find_program_address([b"__event_authority"],program)[0])
+    expected=[pool,extension or PROGRAM,state["reserve_x"],state["reserve_y"],
+        user_input,user_output,x,y,state["oracle"],PROGRAM,authority,
+        TOKEN_PROGRAM,TOKEN_PROGRAM,event_authority,PROGRAM,*arrays]
+    if ordered_metas!=expected:
+        raise ValueError("DLMM signed bitmap account order or role mismatch")
+    return {"status":"DLMM_SIGNED_BITMAP_SOURCE_ACCOUNTS_RECHECKED",
+        "leg_index":leg_index,"pool":pool,"source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "input_mint":direction[0],"output_mint":direction[1],
+        "active_bin_array_index":source["active_bin_array_index"],
+        "initialized_indexes":source["initialized_indexes"],
+        "ordered_arrays":arrays,"bitmap_extension":extension,
+        "ordered_meta_count":len(expected),"source_account_binding_verified":True,
+        "protocol_exact_verified":False,"net_profit_verified":False,
+        "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
 def verify_directional_bin_snapshot(pool,source,accounts):
     """Recheck directional arrays from one source-context account inventory."""
     if isinstance(source,dict) and source.get("mode")==BITMAP_PATH_MODE:

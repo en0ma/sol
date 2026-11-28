@@ -689,6 +689,7 @@ def audit_signed_core(receipt,fixture,row,amount):
     if len(amounts)!=n or amounts[0]!=amount:
         raise ValueError("signed exact input inventory mismatch")
     payload_audits=[]
+    bitmap_account_audits=[]
     for i,(a,b) in enumerate(zip(positive.message.instructions,negative.message.instructions)):
         metas=[str(keys[k]) for k in a.accounts]
         if (str(keys[a.program_id_index])!=programs[i] or a.program_id_index!=b.program_id_index
@@ -699,6 +700,15 @@ def audit_signed_core(receipt,fixture,row,amount):
         payload_audits.append(audit_exact_input_payload(venues[i],
             source_rows[i]["decoded_pool_state"],mints[i],mints[i+1],
             bytes(a.data),bytes(b.data),amounts[i],final_leg=i==n-1))
+        if venues[i]=="meteora_dlmm":
+            from arb.meteora_dlmm_bin_preflight import (
+                BITMAP_PATH_MODE,audit_initialized_bitmap_instruction)
+            aux=fixture["leg_evidence_by_index"][i].get("auxiliary") or {}
+            source=aux.get("directional_bin_source")
+            if isinstance(source,dict) and source.get("mode")==BITMAP_PATH_MODE:
+                bitmap_account_audits.append(audit_initialized_bitmap_instruction(
+                    fixture,leg_index=i,ordered_metas=metas,authority=owner,
+                    user_input=accounts[i],user_output=accounts[i+1]))
     from arb.raydium_clmm_ticks import verify_extended_direction
     for i,proof in enumerate(fixture["leg_evidence_by_index"]):
         aux=proof.get("auxiliary",{})
@@ -748,6 +758,7 @@ def audit_signed_core(receipt,fixture,row,amount):
             "receipt_metadata":metadata,"cpi":cpi,"balances":balances,
             "signed_message_fee_estimate_audit":fee_audit,
             "exact_input_payload_audits":payload_audits,
+            "dlmm_bitmap_account_audits":bitmap_account_audits,
             "resolved_account_key_count":len(keys),"positive_post_balances":post,
             "planned_inputs":amounts,"positive_signature":str(positive.signatures[0]),
             "negative_signature":str(negative.signatures[0]),**SAFE}

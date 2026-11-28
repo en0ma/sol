@@ -130,9 +130,6 @@ class DlmmDirectionalWindows(unittest.TestCase):
                        input_is_x=True)
 
 
-if __name__=="__main__":
-    unittest.main()
-
 class InitializedBitmapPathTests(unittest.TestCase):
     setUp=DlmmDirectionalWindows.setUp
     source=DlmmDirectionalWindows.source
@@ -211,3 +208,104 @@ class InitializedBitmapPathTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_swap(self.pool,state,keys[4],keys[5],keys[6],keys[7],
                 bins[::-1],100000,1,input_is_x=True)
+
+class SignedBitmapAccountAuditTests(unittest.TestCase):
+    setUp=DlmmDirectionalWindows.setUp
+    source=DlmmDirectionalWindows.source
+    pool_account=InitializedBitmapPathTests.pool_account
+
+    def make_fixture(self,with_extension=False):
+        from arb.meteora_dlmm import decode
+        from arb.meteora_dlmm_bin_preflight import (inspect_initialized_bitmap_path,
+            contextual_bitmap_extension,bitmap_extension_pda,
+            BITMAP_EXTENSION_DISC,BITMAP_EXTENSION_SIZE)
+        from arb.source_snapshot_manifest import digest
+        indices=[510,552] if with_extension else [-20,-50]
+        active=510 if with_extension else -5
+        account=self.pool_account(active,[510] if with_extension else indices)
+        state=decode(base64.b64decode(account["data"][0]))
+        arrays={bin_array_pda(self.pool,i):self.source(i) for i in indices}
+        ext_address=bitmap_extension_pda(self.pool)
+        ext_account=None
+        if with_extension:
+            raw=bytearray(BITMAP_EXTENSION_SIZE);raw[:8]=BITMAP_EXTENSION_DISC
+            raw[8:40]=bytes(Pubkey.from_string(self.pool))
+            raw[40:808]=(1<<40).to_bytes(768,"little")
+            ext_account={"owner":PROGRAM,"executable":False,
+                         "data":[base64.b64encode(raw).decode(),"base64"]}
+        x_to_y=not with_extension
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=[
+            {"value":[account,ext_account]},
+            {"context":{"slot":42},"value":list(arrays.values())}]):
+            proof=inspect_initialized_bitmap_path("http://127.0.0.1:8899",
+                self.pool,input_is_x=x_to_y)
+        accounts={self.pool:account,**arrays}
+        if ext_account is not None:
+            accounts[ext_address]=ext_account
+        for key in ("token_x_mint","token_y_mint","reserve_x","reserve_y","oracle"):
+            accounts[state[key]]={"test_fixture_only":True}
+        x,y=state["token_x_mint"],state["token_y_mint"]
+        mints=[x,y] if x_to_y else [y,x]
+        aux={"directional_bin_source":proof,"bin_arrays":list(arrays),
+             "active_bin_array_index":active,
+             "bitmap_extension_source":contextual_bitmap_extension(self.pool,accounts)}
+        fixture={"route_venues":["meteora_dlmm","orca"],"route_pool_addresses":[self.pool,"other"],
+            "route_mints":[*mints,mints[0]],"leg_evidence_by_index":[
+                {"venue":"meteora_dlmm","pool":self.pool,"auxiliary":aux},{}],
+            "state_accounts_observed_slot":42,"accounts":accounts,
+            "state_account_addresses":list(accounts),"state_account_count":len(accounts),
+            "state_account_manifest_sha256":digest(accounts,list(accounts),42),
+            "actionable":False,"broadcast":False,"live_execution_approved":False}
+        owner,src,dst=[str(Pubkey.new_unique()) for _ in range(3)]
+        builder_state={**state,"input_mint":mints[0],"output_mint":mints[1],
+            "active_bin_array_index":active,"directional_bin_source":proof,
+            "bitmap_path_reauthenticated":True}
+        ix=build_swap(self.pool,builder_state,owner,src,dst,state["oracle"],
+            list(arrays),100000,1,input_is_x=x_to_y,
+            bitmap_extension=ext_address if with_extension else None)
+        return fixture,[str(m.pubkey) for m in ix.accounts],owner,src,dst
+
+    def audit(self,fixture,metas,owner,src,dst):
+        from arb.meteora_dlmm_bin_preflight import audit_initialized_bitmap_instruction
+        return audit_initialized_bitmap_instruction(fixture,leg_index=0,
+            ordered_metas=metas,authority=owner,user_input=src,user_output=dst)
+
+    def test_exact_order_and_optional_extension(self):
+        for ext in (False,True):
+            with self.subTest(extension=ext):
+                f,metas,owner,src,dst=self.make_fixture(ext)
+                result=self.audit(f,metas,owner,src,dst)
+                self.assertTrue(result["source_account_binding_verified"])
+                self.assertEqual(result["ordered_arrays"],metas[15:])
+                self.assertEqual(metas[1],result["bitmap_extension"] or PROGRAM)
+                self.assertFalse(result["net_profit_verified"])
+                for bad in (metas[:-1],metas[:15]+metas[15:][::-1],
+                            [*metas,str(Pubkey.new_unique())],
+                            [metas[0],str(Pubkey.new_unique()),*metas[2:]],
+                            [*metas[:4],metas[5],metas[4],*metas[6:]]):
+                    with self.assertRaisesRegex(ValueError,"order or role"):
+                        self.audit(f,bad,owner,src,dst)
+
+    def test_manifest_and_direction_are_independently_checked(self):
+        from copy import deepcopy
+        from arb.source_snapshot_manifest import digest
+        f,metas,owner,src,dst=self.make_fixture(True)
+        bad=deepcopy(f)
+        bad["state_account_addresses"].remove(metas[-1])
+        bad["state_account_count"]-=1
+        bad["state_account_manifest_sha256"]=digest(bad["accounts"],
+            bad["state_account_addresses"],42)
+        with self.assertRaisesRegex(ValueError,"outside contextual manifest"):
+            self.audit(bad,metas,owner,src,dst)
+        bad=deepcopy(f)
+        bad["route_mints"][:2]=bad["route_mints"][:2][::-1]
+        with self.assertRaisesRegex(ValueError,"direction"):
+            self.audit(bad,metas,owner,src,dst)
+        bad=deepcopy(f)
+        bad["leg_evidence_by_index"][0]["auxiliary"]["bitmap_extension_source"]=None
+        with self.assertRaisesRegex(ValueError,"extension binding"):
+            self.audit(bad,metas,owner,src,dst)
+
+
+if __name__=="__main__":
+    unittest.main()
