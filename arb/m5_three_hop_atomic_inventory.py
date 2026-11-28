@@ -844,7 +844,8 @@ def audit_primary_size_plans(root,report):
     Absent plans are reported explicitly. A failed signed attempt never
     becomes accepted because its pre-sign economics were positive.
     """
-    import hashlib,re
+    import hashlib
+    from arb.m5_primary_source_identity import source_identity
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
     from arb.source_snapshot_manifest import verify
     from arb.m5_signed_start_mint_economics import (
@@ -857,13 +858,7 @@ def audit_primary_size_plans(root,report):
     if type(requested) is not int or not 0<requested<2**64:
         raise ValueError("invalid primary requested size inventory")
     for row in report["routes"]:
-        rid=row["id"];name=row["fixture"]
-        if (not re.fullmatch(r"3H-[0-9]{2,}",rid)
-                or not re.fullmatch(r"source-[0-9]{2,}\\.json",name)
-                or int(rid.split("-")[1])!=int(name[7:-5])+1
-                or row.get("source_status")!="CAPTURED"
-                or any(row.get(k) is not False for k in SAFE)):
-            raise ValueError("invalid primary size research source identity")
+        rid,name=source_identity(row)
         raw=(root/name).read_bytes()
         digest=hashlib.sha256(raw).hexdigest()
         if digest!=row.get("source_fixture_sha256"):
@@ -907,7 +902,8 @@ def audit_primary_shard(directory):
     No signing, local RPC or quote SDK. Bind the exact original source
     fixture, positive and negative packets, CPI and SPL/rollback evidence.
     """
-    import hashlib,re
+    import hashlib
+    from arb.m5_primary_source_identity import source_identity
     from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
     root=Path(directory)
     report=json.loads((root/"three-hop-inventory.json").read_text())
@@ -925,14 +921,7 @@ def audit_primary_shard(directory):
     for row in routes:
         if row.get("simulation_status")!="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED":
             continue
-        rid=row["id"];name=row["fixture"]
-        if (not re.fullmatch(r"3H-[0-9]{2,}",rid)
-                or not re.fullmatch(r"source-[0-9]{2,}\.json",name)
-                or int(rid.split("-")[1])!=int(name[7:-5])+1
-                or row.get("source_status")!="CAPTURED"
-                or row.get("atomic_build_status")!="SIGNED_ATOMIC_PACKET_BUILT"
-                or any(row.get(k) is not False for k in SAFE)):
-            raise ValueError("invalid accepted primary receipt identity")
+        rid,name=source_identity(row,require_signed_build=True)
         fixture_raw=(root/name).read_bytes()
         fixture_hash=hashlib.sha256(fixture_raw).hexdigest()
         if row.get("source_fixture_sha256")!=fixture_hash:
