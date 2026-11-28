@@ -214,7 +214,7 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
             "accounts":accounts,"state_account_count":1,"state_account_addresses":["p"],
             "state_account_manifest_sha256":digest(accounts,["p"],42),**SAFE}
 
-    def evaluate(self,fixture,net_by_size,*,amount=100000,corrupt=None):
+    def evaluate(self,fixture,net_by_size,*,amount=100000,corrupt=None,amounts=None):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import primary_economic_size_plan
         def model(fixture,*,amount_in):
@@ -233,7 +233,16 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
             return result
         with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",
                    side_effect=model):
-            return primary_economic_size_plan(fixture,amount_in=amount)
+            return primary_economic_size_plan(fixture,amount_in=amount,amounts=amounts)
+
+    def test_explicit_economic_grid(self):
+        from arb.m5_economic_campaign import GRID
+        result=self.evaluate(self.fixture(),{3000000:250,100000:-10},amounts=GRID)
+        self.assertEqual(result["grid"],list(GRID))
+        self.assertEqual(result["initial_signed_input"],3000000)
+        for invalid in ([],[1],[100000,100000],[True,100000],[100000,2**64],list(range(1,18))+[100000]):
+            with self.assertRaises(ValueError):
+                self.evaluate(self.fixture(),{},amounts=invalid)
 
     def test_positive_net_preferred_only_with_same_source_cost(self):
         result=self.evaluate(self.fixture(),{10000:25,100000:-5,1000000:40})

@@ -74,4 +74,17 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):rank_positive([r])
         with self.assertRaises(ValueError):rank_positive([original,original])
 
+    def test_incomplete_source_inventory_rejected(self):
+        from arb.m5_economic_campaign import validate_source_inventory
+        r=dict(id="EC-00000",fixture="economic-source-00000.json",status="SOURCE_CAPTURED",
+            source_slot=42,fixture_sha256="a"*64,manifest_sha256="b"*64,**SAFE)
+        source=dict(status="ECONOMIC_SOURCE_RESEARCH_ONLY",candidate_count=2,routes=[r],
+            source_captured=1,unattempted_candidates=1,stop_reason="TIME_BUDGET_REACHED",
+            excluded_from_primary_inventory=True,**SAFE)
+        self.assertEqual(validate_source_inventory(source),[r])
+        for key,value in (("source_captured",0),("unattempted_candidates",0),
+                          ("stop_reason",None),("excluded_from_primary_inventory",False)):
+            with self.assertRaises(ValueError):validate_source_inventory({**source,key:value})
+        with self.assertRaises(ValueError):validate_source_inventory({**source,"routes":[{**r,"id":"EC-00001"}]})
+
 if __name__=="__main__":unittest.main()

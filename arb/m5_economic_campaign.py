@@ -235,6 +235,35 @@ def _fixture(root, row):
     return f
 
 
+def validate_source_inventory(source):
+    """Require completed capture coverage before supplemental pricing."""
+    if (not isinstance(source,dict) or source.get("status") != "ECONOMIC_SOURCE_RESEARCH_ONLY"
+            or source.get("excluded_from_primary_inventory") is not True
+            or any(source.get(k) is not False for k in SAFE)
+            or not isinstance(source.get("routes"),list)
+            or type(source.get("candidate_count")) is not int
+            or source["candidate_count"] < len(source["routes"])
+            or source.get("unattempted_candidates") != source["candidate_count"]-len(source["routes"])
+            or source.get("stop_reason") != ("TIME_BUDGET_REACHED" if source["unattempted_candidates"]
+                else "CANDIDATES_EXHAUSTED")):
+        raise ValueError("incomplete economic source inventory")
+    captured = []
+    for i,r in enumerate(source["routes"]):
+        if (r.get("id") != "EC-%05d" % i or r.get("fixture") != "economic-source-%05d.json" % i
+                or any(r.get(k) is not False for k in SAFE)
+                or r.get("status") not in ("SOURCE_CAPTURED","SOURCE_CAPTURE_BLOCKED")):
+            raise ValueError("invalid economic source candidate inventory")
+        if r["status"] == "SOURCE_CAPTURED":
+            if (type(r.get("source_slot")) is not int or r["source_slot"] < 0
+                    or any(not isinstance(r.get(k),str) or len(r[k]) != 64
+                           for k in ("fixture_sha256","manifest_sha256"))):
+                raise ValueError("invalid captured economic source identity")
+            captured.append(r)
+    if source.get("source_captured") != len(captured):
+        raise ValueError("economic source captured count mismatch")
+    return captured
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900):
     import os
     from arb.pumpswap_local_simulation import local_rpc_only
@@ -252,9 +281,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900):
     root = Path(directory)
     raw = (root/"economic-source-inventory.json").read_bytes()
     source = json.loads(raw)
-    if source.get("status") != "ECONOMIC_SOURCE_RESEARCH_ONLY" or any(source.get(k) is not False for k in SAFE):
-        raise ValueError("invalid economic source report")
-    captured = [r for r in source["routes"] if r["status"]=="SOURCE_CAPTURED"]
+    captured = validate_source_inventory(source)
     rows = []; originals = {r["id"]:r for r in captured}
     if len(originals) != len(captured):
         raise ValueError("duplicate economic source candidate identity")

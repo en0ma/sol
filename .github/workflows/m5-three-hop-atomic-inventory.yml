@@ -371,6 +371,7 @@ jobs:
                             f"uncaptured starts {len(missing)} (see job log).\n")
           PY
       - name: Capture separate time-budgeted economic candidates
+        continue-on-error: true
         run: |
           python3 - <<'PY'
           import json,os
@@ -379,7 +380,7 @@ jobs:
           root=Path(os.environ["RUNNER_TEMP"])/"triangles"
           readiness=json.loads((root/"full-authenticated-pool-inventory.json").read_text())
           primary=json.loads((root/"three-hop-inventory.json").read_text())
-          report=prepare("http://127.0.0.1:8899",root/"economic-campaign",readiness,
+          report=prepare("http://127.0.0.1:8899",Path(os.environ["RUNNER_TEMP"])/"economic-campaign",readiness,
               primary["routes"],seconds=720)
           print(json.dumps({k:v for k,v in report.items() if k!="routes"}))
           PY
@@ -388,6 +389,12 @@ jobs:
           name: m5-three-hop-original-inventory
           path: ${{ runner.temp }}/triangles/three-hop-inventory.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign/
+          if-no-files-found: warn
       - name: Shut down read-only source fork
         if: always()
         run: |
@@ -598,8 +605,8 @@ jobs:
           python3 -m pip install --disable-pip-version-check solders==0.26.0
       - uses: actions/download-artifact@v4
         with:
-          name: m5-three-hop-source-fixtures
-          path: ${{ runner.temp }}/source-artifact
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
       - uses: actions/download-artifact@v4
         with:
           name: m5-primary-native-sdk
@@ -626,7 +633,7 @@ jobs:
               except (ValueError,RuntimeError,OSError,KeyError):
                   time.sleep(1)
           else:raise SystemExit("economic offline fork unavailable")
-          root=Path(os.environ["RUNNER_TEMP"])/"source-artifact/triangles/economic-campaign"
+          root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
           report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900)
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
@@ -636,7 +643,7 @@ jobs:
         with:
           name: m5-separate-economic-campaign
           path: |
-            ${{ runner.temp }}/source-artifact/triangles/economic-campaign/
+            ${{ runner.temp }}/economic-campaign/
             ${{ runner.temp }}/economic-offline.log
           if-no-files-found: warn
 
