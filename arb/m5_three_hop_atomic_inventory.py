@@ -847,7 +847,11 @@ def audit_primary_size_plans(root,report):
     import hashlib,re
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
     from arb.source_snapshot_manifest import verify
-    from arb.m5_signed_start_mint_economics import compact_primary_size_evidence
+    from arb.m5_signed_start_mint_economics import (
+        compact_primary_size_evidence,source_native_fee_conversion)
+    from arb.m5_fee_conversion_audit import audit_fee_source
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
     rows=[]
     requested=report.get("requested_exact_input_base_units")
     if type(requested) is not int or not 0<requested<2**64:
@@ -887,8 +891,13 @@ def audit_primary_size_plans(root,report):
             attempts=row.get("signed_exact_input_attempts")
             if not attempts or attempts[0].get("amount_base_units")!=plan["initial_signed_input"]:
                 raise ValueError("first primary signed attempt differs from size plan")
-        rows.append(compact_primary_size_evidence(row,fixture,plan,
-                    fixture_sha256=digest,requested=requested))
+        evidence=compact_primary_size_evidence(row,fixture,plan,
+                    fixture_sha256=digest,requested=requested)
+        evidence["fee_source_audit"]=audit_fee_source(row,fixture,
+            fixture_sha256=digest,fee_lamports=MESSAGE_FEE_SCENARIO,
+            pricing_clock=contextual_pricing_clock(fixture),
+            quote_conversion=source_native_fee_conversion)
+        rows.append(evidence)
     return rows
 
 
@@ -910,6 +919,7 @@ def audit_primary_shard(directory):
     if len(routes)!=14 or len({r["id"] for r in routes})!=len(routes):
         raise ValueError("invalid primary shard route coverage")
     size_rows=audit_primary_size_plans(root,report)
+    fee_rows=[r.pop("fee_source_audit") for r in size_rows]
     size_by_id={r["id"]:r for r in size_rows}
     seen=set();accepted=[]
     for row in routes:
@@ -983,6 +993,7 @@ def audit_primary_shard(directory):
     return {"status":"PRIMARY_SHARD_RECORDED_PACKETS_INDEPENDENTLY_RECHECKED",
         "economic_rows":economic_rows,
         "pre_sign_size_rows":size_rows,
+        "supplemental_fee_rows":fee_rows,
         "shard":report["shard_index"],"audited":len(accepted),
         "verified_route_ids":[r["id"] for r in accepted],
         "distinct_packet_signatures":sorted(seen),"attempts":accepted,
