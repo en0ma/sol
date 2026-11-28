@@ -184,8 +184,118 @@ def inspect_directional_bin_arrays(rpc,pool,active_index,*,input_is_x,
 
 
 
+BITMAP_PATH_MODE="SOURCE_INITIALIZED_BITMAP_PATH"
+
+def _source_account_bytes(account,label):
+    if (not isinstance(account,dict) or account.get("owner")!=PROGRAM
+            or account.get("executable") is not False):
+        raise ValueError("DLMM "+label+" owner/executable mismatch")
+    data=account.get("data")
+    if not isinstance(data,list) or len(data)!=2 or data[1]!="base64":
+        raise ValueError("DLMM "+label+" encoding mismatch")
+    return base64.b64decode(data[0],validate=True)
+
+
+def initialized_bitmap_path(pool,accounts,*,input_is_x,max_arrays=8):
+    """Select first initialized array PDAs, including beyond adjacent positions.
+
+    Absent extension is unknown external coverage, never an all-zero bitmap.
+    The existing eight-array instruction budget remains unchanged.
+    """
+    if type(input_is_x) is not bool or type(max_arrays) is not int or not 1<=max_arrays<=8:
+        raise ValueError("invalid DLMM bitmap path budget")
+    raw=_source_account_bytes(accounts.get(pool),"bitmap pool")
+    state=decode(raw)
+    active=active_bin_array_index(state["active_id"])
+    address=bitmap_extension_pda(pool)
+    ext=accounts.get(address)
+    ext_raw=None
+    if ext is not None:
+        decode_bitmap_extension(pool,address,ext)
+        ext_raw=_source_account_bytes(ext,"bitmap extension")
+    low,high=(-6656,6655) if ext_raw is not None else (-512,511)
+    if not low<=active<=high:
+        raise ValueError("DLMM active index outside authenticated bitmap coverage")
+    from arb.meteora_dlmm_source_bin_decoder import bitmap_initialized
+    step=-1 if input_is_x else 1
+    indexes=[]
+    stop="BITMAP_COVERAGE_END"
+    for index in range(active,low-1 if input_is_x else high+1,step):
+        if bitmap_initialized(raw,index,extension_raw=ext_raw) is True:
+            if len(indexes)==max_arrays:
+                stop="ARRAY_ACCOUNT_BUDGET"
+                break
+            indexes.append(index)
+    if not indexes:
+        raise ValueError("no initialized DLMM array in authenticated direction")
+    return {"mode":BITMAP_PATH_MODE,"active_bin_array_index":active,
+            "input_is_x":input_is_x,"max_arrays_checked":max_arrays,
+            "initialized_indexes":indexes,"bitmap_coverage":[low,high],
+            "bitmap_extension_address":address if ext_raw is not None else None,
+            "stop_reason":stop}
+
+
+def _authenticated_bitmap_array(pool,index,address,account):
+    raw=_source_account_bytes(account,"initialized bin array")
+    if (address!=bin_array_pda(pool,index) or len(raw)<56 or raw[:8]!=BIN_ARRAY_DISC
+            or int.from_bytes(raw[8:16],"little",signed=True)!=index
+            or str(Pubkey.from_bytes(raw[24:56]))!=pool or raw[16] not in (0,1,2)):
+        raise ValueError("DLMM initialized bin array identity mismatch")
+    return {"index":index,"address":address,"present":True,
+            "authenticated":True,"byte_length":len(raw)}
+
+
+def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
+    require_loopback_rpc(rpc)
+    ext=bitmap_extension_pda(pool)
+    response=call(rpc,"getMultipleAccounts",[[pool,ext],
+        {"encoding":"base64","commitment":"confirmed"}])
+    values=response.get("value")
+    if not isinstance(values,list) or len(values)!=2:
+        raise ValueError("incomplete DLMM pool/bitmap source read")
+    accounts={pool:values[0]}
+    if values[1] is not None:
+        accounts[ext]=values[1]
+    plan=initialized_bitmap_path(pool,accounts,input_is_x=input_is_x,max_arrays=max_arrays)
+    indexes=plan["initialized_indexes"]
+    addresses=[bin_array_pda(pool,i) for i in indexes]
+    response=call(rpc,"getMultipleAccounts",[addresses,
+        {"encoding":"base64","commitment":"confirmed"}])
+    values=response.get("value");slot=response.get("context",{}).get("slot")
+    if (not isinstance(values,list) or len(values)!=len(addresses)
+            or type(slot) is not int or slot<0):
+        raise ValueError("incomplete DLMM initialized array source read")
+    observations=[_authenticated_bitmap_array(pool,i,a,v)
+                  for i,a,v in zip(indexes,addresses,values)]
+    return {**plan,"pool":pool,"source_context_slot":slot,
+            "bin_arrays":addresses,"observations":observations,
+            "source_authenticated":True,"executable_liquidity_or_quote_verified":False,
+            "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
+def verify_initialized_bitmap_snapshot(pool,source,accounts):
+    if (not isinstance(source,dict) or source.get("mode")!=BITMAP_PATH_MODE
+            or source.get("pool")!=pool or source.get("source_authenticated") is not True
+            or any(source.get(k) is not False for k in ("actionable","broadcast",
+                   "live_execution_approved","executable_liquidity_or_quote_verified"))):
+        raise ValueError("invalid DLMM initialized bitmap source claim")
+    plan=initialized_bitmap_path(pool,accounts,input_is_x=source.get("input_is_x"),
+                                 max_arrays=source.get("max_arrays_checked"))
+    if any(source.get(k)!=v for k,v in plan.items()):
+        raise ValueError("DLMM initialized bitmap path changed across source snapshot")
+    indexes=plan["initialized_indexes"]
+    addresses=[bin_array_pda(pool,i) for i in indexes]
+    observations=[_authenticated_bitmap_array(pool,i,a,accounts.get(a))
+                  for i,a in zip(indexes,addresses)]
+    if source.get("bin_arrays")!=addresses or source.get("observations")!=observations:
+        raise ValueError("DLMM initialized array source evidence mismatch")
+    return True
+
+
 def verify_directional_bin_snapshot(pool,source,accounts):
     """Recheck directional arrays from one source-context account inventory."""
+    if isinstance(source,dict) and source.get("mode")==BITMAP_PATH_MODE:
+        return verify_initialized_bitmap_snapshot(pool,source,accounts)
     if (not isinstance(source,dict) or
             source.get("source_authenticated") is not True or
             source.get("pool")!=pool or

@@ -8,7 +8,7 @@ from solders.pubkey import Pubkey
 from solders.instruction import Instruction, AccountMeta
 from arb.meteora_dlmm import PROGRAM
 from arb.token_vaults import TOKEN_PROGRAM
-from arb.meteora_dlmm_bin_preflight import bin_array_pda
+from arb.meteora_dlmm_bin_preflight import bin_array_pda,BITMAP_PATH_MODE
 
 SWAP_DISCRIMINATOR=bytes([248,198,158,145,225,117,135,200])
 EVENT_AUTHORITY_SEED=b"__event_authority"
@@ -64,10 +64,24 @@ def build_swap(pool,state,authority,user_input,user_output,oracle,
         # Only already-captured, owner-authenticated accounts may be included;
         # they must be ordered by distance along this exact swap direction.
         step=-1 if input_is_x else 1
-        expected=[bin_array_pda(pool,active_index+step*i) for i in range(8)]
-        ordered=[address for address in expected if address in bin_arrays]
-        if not ordered or ordered[0]!=active or ordered!=list(bin_arrays):
-            raise ValueError("DLMM directional source bin arrays out of order")
+        if directional.get("mode")==BITMAP_PATH_MODE:
+            indexes=directional.get("initialized_indexes")
+            if (state.get("bitmap_path_reauthenticated") is not True
+                    or not isinstance(indexes,list) or len(indexes)!=len(bin_arrays)
+                    or any(type(i) is not int or not -6656<=i<6656
+                           or (i-active_index)*step<0 for i in indexes)
+                    or any((b-a)*step<=0 for a,b in zip(indexes,indexes[1:]))
+                    or directional.get("bitmap_extension_address")!=bitmap_extension
+                    or (bitmap_extension is None and any(not -512<=i<512 for i in indexes))):
+                raise ValueError("unbound initialized DLMM bitmap path")
+            ordered=[bin_array_pda(pool,i) for i in indexes]
+            if ordered!=list(bin_arrays):
+                raise ValueError("DLMM initialized bitmap path PDA mismatch")
+        else:
+            expected=[bin_array_pda(pool,active_index+step*i) for i in range(8)]
+            ordered=[address for address in expected if address in bin_arrays]
+            if not ordered or ordered[0]!=active or ordered!=list(bin_arrays):
+                raise ValueError("DLMM directional source bin arrays out of order")
     else:
         allowed={bin_array_pda(pool,active_index+i) for i in (-1,0,1)}
         if active not in bin_arrays or any(x not in allowed for x in bin_arrays):

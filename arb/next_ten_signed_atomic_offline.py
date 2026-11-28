@@ -634,10 +634,20 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
             raise ValueError("four-to-six-hop source venue builder evidence missing")
         proof.update(aux)
         if venue=="meteora_dlmm":
-            from arb.meteora_dlmm_bin_preflight import verified_bitmap_extension_address
+            from arb.meteora_dlmm_bin_preflight import (
+                verified_bitmap_extension_address,verify_initialized_bitmap_snapshot,
+                BITMAP_PATH_MODE)
             extension=verified_bitmap_extension_address(pool,proof,fixture)
             if extension is not None:
                 proof["authenticated_bitmap_extension"]=extension
+            directional=proof.get("directional_bin_source")
+            if isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE:
+                if (directional.get("input_is_x") is not (mints[i]==state["token_x_mint"])
+                        or any(a not in fixture["state_account_addresses"]
+                               for a in directional.get("bin_arrays",[]))):
+                    raise ValueError("DLMM bitmap source direction or manifest mismatch")
+                verify_initialized_bitmap_snapshot(pool,directional,fixture["accounts"])
+                proof["bitmap_path_reauthenticated"]=True
         if venue=="raydium_clmm":
             proof.update(clmm_direction_evidence(
                 state,mints[i],proof.get("tick_arrays_by_direction"),fixture["accounts"]))

@@ -33,7 +33,7 @@ def program_data_accounts(rpc, programs):
         found[pd_address]=pd
     return found
 
-def venue_accounts(rpc, venue, pool, mints, *, directional_only=False):
+def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False):
     from arb.next_ten_fork_pool_probe import snapshot, MINT_KEYS
     from arb.orca_whirlpool import fetch_pool as fetch_orca
     from arb.whirlpool_swap import select_tick_arrays
@@ -96,11 +96,17 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False):
                 active_bin_array_index,verify_pool_oracle)
             active=active_bin_array_index(state["active_id"])
             try:
-                source_direction=inspect_directional_bin_arrays(
-                    rpc,pool,active,
-                    input_is_x=mints[0]==state["token_x_mint"])
+                if bitmap_dlmm:
+                    from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
+                    source_direction=inspect_initialized_bitmap_path(
+                        rpc,pool,input_is_x=mints[0]==state["token_x_mint"])
+                    if source_direction["active_bin_array_index"]!=active:
+                        raise ValueError("DLMM active index shifted during bitmap preflight")
+                else:
+                    source_direction=inspect_directional_bin_arrays(
+                        rpc,pool,active,input_is_x=mints[0]==state["token_x_mint"])
             except ValueError as exc:
-                if str(exc)!="DLMM active directional bin array absent":
+                if bitmap_dlmm or str(exc)!="DLMM active directional bin array absent":
                     raise
                 # The source fork may disagree between an eight-PDA batch
                 # and an independently queried active PDA. Never substitute
@@ -122,10 +128,12 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False):
             else:
                 oracle_proof=verify_pool_oracle(rpc,state["oracle"])
                 bins=source_direction["bin_arrays"]
-                preflight={"status":"DIRECTIONAL_SOURCE_ACTIVE_ARRAY_AUTHENTICATED",
+                preflight={"status":("DIRECTIONAL_SOURCE_BITMAP_PATH_AUTHENTICATED" if bitmap_dlmm
+                                    else "DIRECTIONAL_SOURCE_ACTIVE_ARRAY_AUTHENTICATED"),
                            "active_bin_id":state["active_id"],
                            "active_bin_array_index":active,
-                           "active_bin_array_pda":bins[0],
+                           "active_bin_array_pda":(bins[0] if not bitmap_dlmm or
+                               source_direction["initialized_indexes"][0]==active else None),
                            "oracle_evidence":oracle_proof,
                            "source_context_slot":source_direction["source_context_slot"],
                            "swap_instruction_supported":False,

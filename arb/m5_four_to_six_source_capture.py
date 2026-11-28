@@ -49,7 +49,12 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         cached=venue_cache.get(cache_key) if venue_cache is not None else None
         if cached is None:
             proof=snapshot(rpc,pool,venue)
-            extra,aux=venue_accounts(rpc,venue,pool,[current,leg["output"]],directional_only=True)
+            options={"directional_only":True}
+            if (venue=="meteora_dlmm" and isinstance(graph.get("full_pool_discovery"),dict)
+                    and "pool_count_limit" in graph["full_pool_discovery"]
+                    and graph["full_pool_discovery"]["pool_count_limit"] is None):
+                options["bitmap_dlmm"]=True
+            extra,aux=venue_accounts(rpc,venue,pool,[current,leg["output"]],**options)
             if venue_cache is not None:
                 venue_cache[cache_key]=(proof,tuple(extra),aux)
         else:
@@ -154,6 +159,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 if (active_bin_array_index(state["active_id"])!=
                         directional["active_bin_array_index"]):
                     raise ValueError("DLMM active bin shifted across source snapshot")
+                if directional.get("input_is_x") is not (mints[i]==state["token_x_mint"]):
+                    raise ValueError("DLMM contextual source direction changed")
                 verify_directional_bin_snapshot(leg["pool"],directional,accounts)
     programs={PROGRAMS[l["venue"]] for l in legs}
     if any(l["venue"]=="pumpswap" for l in legs):

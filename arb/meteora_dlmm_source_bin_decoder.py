@@ -152,9 +152,24 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
     step=-1 if x_to_y else 1
     bins=[];arrays=[];skipped=[];missing=[]
     stop="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
+    from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE
+    bitmap_path=source.get("mode")==BITMAP_PATH_MODE
+    if bitmap_path and source["initialized_indexes"][0]!=center:
+        return {"bins":[],"arrays":[],"missing_arrays":[{"array_index":center,
+                    "reason":"INITIAL_ACTIVE_ARRAY_SHIFT_MODEL_UNVERIFIED"}],
+                "verified_empty_arrays":[],"coverage_status":"INITIAL_ACTIVE_ARRAY_SHIFT_MODEL_UNVERIFIED",
+                "source_slot":fixture["state_accounts_observed_slot"],"source_bitmap_verified":True,
+                "protocol_exact_verified":False,**SAFE}
+    previous=None
     for observation in source["observations"][:maximum_arrays]:
         index=observation["index"]
         address=observation["address"]
+        if bitmap_path and previous is not None:
+            for gap in range(previous+step,index,step):
+                if bitmap_initialized(raw,gap,extension_raw=ext_raw) is not False:
+                    raise ValueError("DLMM bitmap path skipped unknown or initialized array")
+                skipped.append(gap)
+        previous=index
         initialized=bitmap_initialized(raw,index,extension_raw=ext_raw)
         if initialized is None:
             stop="UNAVAILABLE_BITMAP_COVERAGE"

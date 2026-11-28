@@ -54,10 +54,14 @@ def build_leg(venue,pool,state,evidence,owner,src,dst,
         index=evidence.get("active_bin_array_index")
         if type(index) is not int:
             raise ValueError("authenticated DLMM active bin index required")
-        from arb.meteora_dlmm_bin_preflight import bin_array_pda
-        if bin_array_pda(pool,index) not in bins:
-            raise ValueError("authenticated active DLMM bin array missing")
+        from arb.meteora_dlmm_bin_preflight import bin_array_pda,BITMAP_PATH_MODE
         directional=evidence.get("directional_bin_source")
+        bitmap_path=isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE
+        if bitmap_path:
+            if evidence.get("bitmap_path_reauthenticated") is not True:
+                raise ValueError("DLMM bitmap path must be reauthenticated from source bytes")
+        elif bin_array_pda(pool,index) not in bins:
+            raise ValueError("authenticated active DLMM bin array missing")
         if directional is not None and (
                 not isinstance(directional,dict) or
                 directional.get("source_authenticated") is not True or
@@ -68,7 +72,8 @@ def build_leg(venue,pool,state,evidence,owner,src,dst,
             raise ValueError("DLMM directional bin evidence does not match source route")
         enriched=dict(state,input_mint=mint_in,output_mint=mint_out,
                       active_bin_array_index=index,
-                      directional_bin_source=directional)
+                      directional_bin_source=directional,
+                      bitmap_path_reauthenticated=bitmap_path)
         extension=evidence.get("authenticated_bitmap_extension")
         if extension is not None:
             from arb.meteora_dlmm_bin_preflight import bitmap_extension_pda

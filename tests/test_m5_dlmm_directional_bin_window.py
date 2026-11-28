@@ -132,3 +132,82 @@ class DlmmDirectionalWindows(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class InitializedBitmapPathTests(unittest.TestCase):
+    setUp=DlmmDirectionalWindows.setUp
+    source=DlmmDirectionalWindows.source
+
+    def pool_account(self,active,indices):
+        from arb.meteora_dlmm import DISC,SIZE
+        raw=bytearray(SIZE);raw[:8]=DISC
+        raw[76:80]=(active*70).to_bytes(4,"little",signed=True)
+        raw[80:82]=(25).to_bytes(2,"little")
+        for offset in (88,120,152,184):
+            raw[offset:offset+32]=bytes(Pubkey.new_unique())
+        raw[584:712]=sum(1<<(i+512) for i in indices).to_bytes(128,"little")
+        return {"owner":PROGRAM,"executable":False,
+                "data":[base64.b64encode(raw).decode(),"base64"]}
+
+    def test_distant_initialized_arrays_and_contextual_recheck(self):
+        from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
+        indices=[-20,-50,-100]
+        account=self.pool_account(-5,indices)
+        arrays={bin_array_pda(self.pool,i):self.source(i) for i in indices}
+        responses=[{"value":[account,None]},
+                   {"context":{"slot":42},"value":list(arrays.values())}]
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=responses) as rpc:
+            proof=inspect_initialized_bitmap_path("http://127.0.0.1:8899",
+                self.pool,input_is_x=True)
+        self.assertEqual(proof["initialized_indexes"],indices)
+        self.assertEqual(rpc.call_args_list[1].args[2][0],list(arrays))
+        captured={self.pool:account,**arrays}
+        self.assertTrue(verify_directional_bin_snapshot(self.pool,proof,captured))
+        bad={**captured,self.pool:self.pool_account(-5,[-10,*indices])}
+        with self.assertRaisesRegex(ValueError,"changed"):
+            verify_directional_bin_snapshot(self.pool,proof,bad)
+        with self.assertRaises(ValueError):
+            verify_directional_bin_snapshot(self.pool,proof,{self.pool:account})
+
+    def test_external_coverage_requires_real_extension(self):
+        from arb.meteora_dlmm_bin_preflight import (initialized_bitmap_path,
+            bitmap_extension_pda,BITMAP_EXTENSION_DISC,BITMAP_EXTENSION_SIZE)
+        account=self.pool_account(510,[510])
+        ext=bitmap_extension_pda(self.pool)
+        raw=bytearray(BITMAP_EXTENSION_SIZE);raw[:8]=BITMAP_EXTENSION_DISC
+        raw[8:40]=bytes(Pubkey.from_string(self.pool))
+        raw[40:808]=(1<<40).to_bytes(768,"little")
+        ext_account={"owner":PROGRAM,"executable":False,
+                     "data":[base64.b64encode(raw).decode(),"base64"]}
+        plan=initialized_bitmap_path(self.pool,{self.pool:account},input_is_x=False)
+        self.assertEqual(plan["initialized_indexes"],[510])
+        self.assertIsNone(plan["bitmap_extension_address"])
+        plan=initialized_bitmap_path(self.pool,{self.pool:account,ext:ext_account},
+            input_is_x=False)
+        self.assertEqual(plan["initialized_indexes"],[510,552])
+        self.assertEqual(plan["bitmap_extension_address"],ext)
+
+    def test_builder_refuses_unverified_and_reordered_bitmap_path(self):
+        from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE
+        keys=[str(Pubkey.new_unique()) for _ in range(8)]
+        indexes=[-20,-50]
+        bins=[bin_array_pda(self.pool,i) for i in indexes]
+        proof={"mode":BITMAP_PATH_MODE,"source_authenticated":True,
+               "pool":self.pool,"active_bin_array_index":-5,
+               "input_is_x":True,"max_arrays_checked":8,"bin_arrays":bins,
+               "initialized_indexes":indexes,"bitmap_extension_address":None}
+        state={"status":0,"token_mint_x_program_flag":0,
+            "token_mint_y_program_flag":0,
+            "token_x_mint":keys[0],"token_y_mint":keys[1],
+            "reserve_x":keys[2],"reserve_y":keys[3],
+            "input_mint":keys[0],"output_mint":keys[1],
+            "active_bin_array_index":-5,"directional_bin_source":proof,
+            "bitmap_path_reauthenticated":True}
+        ix=build_swap(self.pool,state,keys[4],keys[5],keys[6],keys[7],
+            bins,100000,1,input_is_x=True)
+        self.assertEqual([str(m.pubkey) for m in ix.accounts[-2:]],bins)
+        with self.assertRaises(ValueError):
+            build_swap(self.pool,{**state,"bitmap_path_reauthenticated":False},
+                keys[4],keys[5],keys[6],keys[7],bins,100000,1,input_is_x=True)
+        with self.assertRaises(ValueError):
+            build_swap(self.pool,state,keys[4],keys[5],keys[6],keys[7],
+                bins[::-1],100000,1,input_is_x=True)
