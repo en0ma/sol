@@ -166,13 +166,15 @@ def contextual_economic_model(fixture,*,amount_in):
     from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
     fee=MESSAGE_FEE_SCENARIO if mints[0]==WSOL else None
     conversion=None
+    cost_reason="native wrapped SOL fee scenario" if fee is not None else "no forward source WSOL conversion"
     if mints[0]!=WSOL and WSOL in mints[1:-1]:
-        fee,conversion,_=source_native_fee_conversion(fixture,start_mint=mints[0],
+        fee,conversion,cost_reason=source_native_fee_conversion(fixture,start_mint=mints[0],
             source_slot=base["source_slot"],fee_lamports=MESSAGE_FEE_SCENARIO,
             observed_unix=clock["clock"]["unix_timestamp"])
     return {**base,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
         "message_fee_scenario_lamports":MESSAGE_FEE_SCENARIO,
         "source_native_fee_conversion":conversion,
+        "cost_reason":cost_reason,
         "native_chain":chain,"output_base_units":output,"gross_delta":output-amount_in,
         "estimated_message_fee_base_units":fee,
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}

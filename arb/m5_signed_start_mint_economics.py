@@ -50,14 +50,22 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
                 or type(output) is not int or not 0<output<2**64):
             return None,status,False
         return output,status,modeled
+    unavailable_legs=[]
+    def quote_conversion_leg(index,amount):
+        try:
+            quote=quote_leg(fixture,leg_index=index,amount_in=amount,
+                            observed_unix=observed_unix)
+        except (RuntimeError,OSError) as exc:
+            # Native SDK/process/transport unavailable is not a zero fee.
+            # Identity and malformed model ValueErrors remain fail-closed.
+            unavailable_legs.append((index,type(exc).__name__))
+            return None,None,False
+        return conversion_output(index,amount,quote)
     for i,row in enumerate(rows):
         if (row["venue"] not in supported or
                 mints[i]!=WSOL or mints[i+1]!=start_mint):
             continue
-        q=quote_leg(fixture,leg_index=i,
-                    amount_in=fee_lamports,
-                    observed_unix=observed_unix)
-        amount,status,modeled=conversion_output(i,fee_lamports,q)
+        amount,status,modeled=quote_conversion_leg(i,fee_lamports)
         if amount is None:
             continue
         conversion={"status":"SOURCE_NATIVE_START_MINT_FEE_MODEL_ONLY",
@@ -86,9 +94,7 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             trace=[]
             for i in range(first,len(rows)):
                 row=rows[i]
-                q=quote_leg(fixture,leg_index=i,amount_in=current,
-                            observed_unix=observed_unix)
-                output,status,modeled=conversion_output(i,current,q)
+                output,status,modeled=quote_conversion_leg(i,current)
                 if output is None:
                     break
                 trace.append({"leg_index":i,"venue":row["venue"],"pool":row["address"],
@@ -108,6 +114,9 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             cost=current
             reason="same-source forward WSOL conversion chain MODEL; fee and exchange rate not paid or execution verified"
             break
+    if cost is None and unavailable_legs:
+        reason="source-native fee conversion runtime unavailable: "+",".join(
+            str(index)+":"+kind for index,kind in sorted(set(unavailable_legs)))
     return cost,conversion,reason
 
 

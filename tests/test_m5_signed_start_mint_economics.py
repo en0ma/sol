@@ -368,3 +368,37 @@ class PrimarySizeEvidenceSummaryTests(unittest.TestCase):
             bad=deepcopy(rows);bad[0]["samples"][0]["estimated_net"]+=1
             with self.assertRaises(ValueError):
                 summarize_primary_size_evidence(bad,expected_ids=ids,verified_ids=verified)
+
+class FeeConversionRuntimeAvailabilityTests(unittest.TestCase):
+    def fixture(self):
+        return {"route_mints":["RAY",WSOL,"USDC","RAY"],
+            "state_accounts_observed_slot":42,**SAFE}
+
+    def test_unavailable_native_fee_quote_preserves_signed_gross(self):
+        from unittest.mock import patch
+        rows=[{"venue":"orca","address":"p0"},
+              {"venue":"meteora_damm_v2","address":"p1"},
+              {"venue":"orca","address":"p2"}]
+        for error in (RuntimeError("SDK unavailable"),OSError("process unavailable")):
+            with self.subTest(error=type(error).__name__),patch(
+                    "arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+                    "arb.fixture_all_venue_signed_quotes.quote_leg",side_effect=error):
+                result=signed_net_economics(SignedStartMintEconomicsTests().receipt(),
+                    start_mint="RAY",source_slot=42,fixture=self.fixture(),observed_unix=100)
+                self.assertEqual(result["observed_local_fork_gross_delta_start_mint_base_units"],20000)
+                self.assertIsNone(result["estimated_net_delta_start_mint_base_units"])
+                self.assertIsNone(result["estimated_cost_start_mint_base_units"])
+                self.assertIn(type(error).__name__,result["cost_reason"])
+                self.assertFalse(result["net_profit_verified"])
+
+    def test_unavailable_direct_path_does_not_mask_identity_failure(self):
+        from unittest.mock import patch
+        fixture={"route_mints":["RAY",WSOL,"RAY"],"state_accounts_observed_slot":42,**SAFE}
+        rows=[{"venue":"orca","address":"p0"},{"venue":"orca","address":"p1"}]
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+                "arb.fixture_all_venue_signed_quotes.quote_leg",return_value={
+                    "venue":"orca","pool":"p1","source_slot":41,
+                    "quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":25,**SAFE}):
+            with self.assertRaisesRegex(ValueError,"non-authenticated"):
+                signed_net_economics(SignedStartMintEconomicsTests().receipt(),
+                    start_mint="RAY",source_slot=42,fixture=fixture,observed_unix=100)
