@@ -280,3 +280,43 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
         self.assertEqual(result["samples"][0]["reason"],
                          "OPTIONAL_SIZE_MODEL_UNAVAILABLE:RuntimeError")
         self.assertIsNone(result["samples"][2]["estimated_net"])
+
+class PrimarySizeEvidenceSummaryTests(unittest.TestCase):
+    def row(self,rid,accepted):
+        samples=[]
+        for amount,net in ((10000,-5),(100000,20),(1000000,60)):
+            cost=500
+            gross=net+cost
+            samples.append({"amount":amount,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                "output":amount+gross,"gross":gross,"estimated_message_fee":cost,
+                "estimated_net":net,"net_profit_verified":False,**SAFE})
+        return {"id":rid,"start_mint":"A","source_slot":42,"requested_input":100000,
+            "status":"RECOMPUTED_SIZE_PLAN","initial_signed_input":1000000,
+            "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET","samples":samples,
+            "runner_signed_rollback_accepted":accepted,"net_profit_verified":False,**SAFE}
+
+    def test_rejected_positive_models_remain_visible_not_accepted(self):
+        from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+        report=summarize_primary_size_evidence([self.row("a",True),self.row("b",False)],
+            expected_ids=["a","b"],verified_ids=["a"])
+        self.assertEqual(report["grid_samples"],6)
+        self.assertEqual(report["positive_modeled_net_samples"],4)
+        self.assertEqual(report["positive_model_routes_with_independent_signed_acceptance"],1)
+        self.assertEqual(report["positive_model_routes_without_independent_signed_acceptance"],1)
+        self.assertFalse(report["net_profit_verified"])
+
+    def test_invalid_selection_or_acceptance_fails_closed(self):
+        from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+        for corrupt in ({"initial_signed_input":100000},{"runner_signed_rollback_accepted":False},
+                        {"samples":[]},{"net_profit_verified":True}):
+            row={**self.row("a",True),**corrupt}
+            with self.subTest(corrupt=corrupt),self.assertRaises(ValueError):
+                summarize_primary_size_evidence([row],expected_ids=["a"],verified_ids=["a"])
+
+    def test_unavailable_plan_counted_without_imputed_cost(self):
+        from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+        row={**self.row("a",False),"status":"SIZE_PLAN_UNAVAILABLE","samples":[],
+            "initial_signed_input":None,"selection_reason":None}
+        report=summarize_primary_size_evidence([row],expected_ids=["a"],verified_ids=[])
+        self.assertEqual(report["unavailable_size_plans"],1)
+        self.assertEqual(report["grid_samples"],0)

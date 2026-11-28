@@ -231,6 +231,97 @@ def compact_primary_economic_evidence(entry):
         "net_profit_verified":False,**SAFE}
 
 
+def compact_primary_size_evidence(row,fixture,plan,*,fixture_sha256,requested):
+    """Keep pre-sign research distinct from independently accepted receipts."""
+    accepted=row.get("simulation_status")=="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED"
+    status="RECOMPUTED_SIZE_PLAN" if plan is not None else "SIZE_PLAN_UNAVAILABLE"
+    return {"id":row["id"],"fixture_sha256":fixture_sha256,
+        "start_mint":fixture["route_mints"][0],"source_slot":fixture["state_accounts_observed_slot"],
+        "requested_input":requested,"status":status,
+        "initial_signed_input":plan["initial_signed_input"] if plan else None,
+        "selection_reason":plan["selection_reason"] if plan else None,
+        "samples":plan["samples"] if plan else [],
+        "runner_signed_rollback_accepted":accepted,
+        "net_profit_verified":False,**SAFE}
+
+
+def summarize_primary_size_evidence(rows,*,expected_ids,verified_ids):
+    """Aggregate counts, never sums of unlike raw mint denominations."""
+    if (not isinstance(rows,list) or len(rows)!=len(expected_ids)
+            or len({r["id"] for r in rows})!=len(rows)
+            or {r["id"] for r in rows}!=set(expected_ids)
+            or not set(verified_ids)<=set(expected_ids)):
+        raise ValueError("primary size evidence coverage mismatch")
+    verified=set(verified_ids)
+    samples=complete=costed=positive=selected_positive=changed=0
+    accepted_positive=rejected_positive=unavailable=0
+    for r in rows:
+        if (any(r.get(k) is not False for k in SAFE)
+                or r.get("net_profit_verified") is not False
+                or r.get("runner_signed_rollback_accepted") is not (r["id"] in verified)
+                or not isinstance(r.get("start_mint"),str) or not r["start_mint"]
+                or type(r.get("source_slot")) is not int or r["source_slot"]<0
+                or type(r.get("requested_input")) is not int or not 0<r["requested_input"]<2**64):
+            raise ValueError("invalid primary size evidence identity")
+        if r["status"]=="SIZE_PLAN_UNAVAILABLE":
+            if r["samples"] or r["initial_signed_input"] is not None or r["selection_reason"] is not None:
+                raise ValueError("unavailable primary size plan contains model results")
+            unavailable+=1
+            continue
+        if r["status"]!="RECOMPUTED_SIZE_PLAN":
+            raise ValueError("invalid primary size plan status")
+        requested=r["requested_input"]
+        grid=sorted({v for v in (requested//10,requested,requested*10) if 0<v<2**64})
+        if [s.get("amount") for s in r["samples"]]!=grid:
+            raise ValueError("primary size grid coverage mismatch")
+        positives=[]
+        for s in r["samples"]:
+            samples+=1
+            if any(s.get(k) is not False for k in SAFE) or s.get("net_profit_verified") is not False:
+                raise ValueError("unsafe primary size sample")
+            output,gross,cost,net=(s[k] for k in ("output","gross","estimated_message_fee","estimated_net"))
+            if s["status"]=="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE":
+                if any(v is not None for v in (output,gross,cost,net)):
+                    raise ValueError("blocked primary size sample has economic results")
+                continue
+            if (s["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                    or type(output) is not int or not 0<output<2**64
+                    or type(gross) is not int or gross!=output-s["amount"]
+                    or (cost is None and net is not None)
+                    or (cost is not None and (type(cost) is not int or cost<0
+                        or type(net) is not int or net!=gross-cost))):
+                raise ValueError("primary size evidence arithmetic mismatch")
+            complete+=1
+            costed+=int(cost is not None)
+            if type(net) is int and net>0:
+                positive+=1
+                positives.append(s)
+        best=max(positives,key=lambda s:(s["estimated_net"],
+                 s["amount"]==requested,-s["amount"])) if positives else None
+        expected=best["amount"] if best is not None else requested
+        reason="POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"
+        if r["initial_signed_input"]!=expected or r["selection_reason"]!=reason:
+            raise ValueError("primary size selection mismatch")
+        changed+=int(expected!=requested)
+        if best:
+            selected_positive+=1
+            if r["id"] in verified:
+                accepted_positive+=1
+            else:
+                rejected_positive+=1
+    return {"status":"PRIMARY_PRE_SIGN_SIZE_RESEARCH_ONLY",
+        "source_route_count":len(rows),"recomputed_size_plans":len(rows)-unavailable,
+        "unavailable_size_plans":unavailable,"grid_samples":samples,
+        "complete_models":complete,"costed_models":costed,
+        "positive_modeled_net_samples":positive,"positive_model_selected_routes":selected_positive,
+        "initial_size_changed_routes":changed,
+        "positive_model_routes_with_independent_signed_acceptance":accepted_positive,
+        "positive_model_routes_without_independent_signed_acceptance":rejected_positive,
+        "net_profit_verified":False,"priority_cost_included":False,
+        "account_funding_included":False,"cross_mint_economic_ranking":False,
+        "routes":sorted(rows,key=lambda r:r["id"]),**SAFE}
+
+
 def rank_primary_economic_evidence(rows,*,expected_ids):
     """Rank comparable signed controls only; never aggregate token units across mints."""
     from collections import defaultdict

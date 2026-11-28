@@ -434,6 +434,7 @@ jobs:
                    "distinct_packet_signatures":audit["distinct_packet_signatures"],
                    "audited_source_bindings":[{k:x[k] for k in ("id","fixture_sha256","start_mint","pools")} for x in audit["attempts"]],
                    "economic_rows":audit["economic_rows"],
+                   "pre_sign_size_rows":audit["pre_sign_size_rows"],
                    "route_ids":[row["id"] for row in r["routes"]],
                    "verified_route_ids":[row["id"] for row in verified],
                    "selected_start_mints":sorted({row["mints"][0] for row in r["routes"]}),
@@ -587,6 +588,17 @@ jobs:
               for row in report["economic_rows"]:
                   assert row["fixture_sha256"]==bindings[row["id"]]["fixture_sha256"], "economic fixture identity mismatch"
                   assert row["start_mint"]==bindings[row["id"]]["start_mint"], "economic mint identity mismatch"
+          from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+          size_rows=[x for r in reports for x in r["pre_sign_size_rows"]]
+          for report in reports:
+              assert [x["id"] for x in report["pre_sign_size_rows"]]==report["route_ids"], "size research shard coverage mismatch"
+              for row in report["pre_sign_size_rows"]:
+                  original_row=original_rows[row["id"]]
+                  assert row["fixture_sha256"]==original_row["source_fixture_sha256"], "size research fixture differs from original capture"
+                  assert row["start_mint"]==original_row["mints"][0], "size research mint differs"
+          size_report=summarize_primary_size_evidence(size_rows,expected_ids=attempts,verified_ids=verified)
+          (Path(os.environ["RUNNER_TEMP"])/"primary-pre-sign-size-research.json").write_text(json.dumps(size_report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in size_report.items() if k!="routes"}))
           economic_report=rank_primary_economic_evidence(economics,expected_ids=verified)
           (Path(os.environ["RUNNER_TEMP"])/"primary-route-economics.json").write_text(json.dumps(economic_report,indent=2)+"\n")
           print(json.dumps({k:v for k,v in economic_report.items() if k not in ("groups","routes")}))
@@ -637,4 +649,9 @@ jobs:
         with:
           name: m5-primary-route-economics
           path: ${{ runner.temp }}/primary-route-economics.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-primary-pre-sign-size-research
+          path: ${{ runner.temp }}/primary-pre-sign-size-research.json
           if-no-files-found: error

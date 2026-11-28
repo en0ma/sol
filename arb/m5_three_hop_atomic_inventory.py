@@ -812,6 +812,60 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
         (root/"three-hop-inventory.json").write_text(json.dumps(report,indent=2)+"\n")
     return report
 
+def audit_primary_size_plans(root,report):
+    """Recompute recorded size research for accepted AND rejected controls.
+
+    Absent plans are reported explicitly. A failed signed attempt never
+    becomes accepted because its pre-sign economics were positive.
+    """
+    import hashlib,re
+    from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+    from arb.source_snapshot_manifest import verify
+    from arb.m5_signed_start_mint_economics import compact_primary_size_evidence
+    rows=[]
+    requested=report.get("requested_exact_input_base_units")
+    if type(requested) is not int or not 0<requested<2**64:
+        raise ValueError("invalid primary requested size inventory")
+    for row in report["routes"]:
+        rid=row["id"];name=row["fixture"]
+        if (not re.fullmatch(r"3H-[0-9]{2,}",rid)
+                or not re.fullmatch(r"source-[0-9]{2,}\\.json",name)
+                or int(rid.split("-")[1])!=int(name[7:-5])+1
+                or row.get("source_status")!="CAPTURED"
+                or any(row.get(k) is not False for k in SAFE)):
+            raise ValueError("invalid primary size research source identity")
+        raw=(root/name).read_bytes()
+        digest=hashlib.sha256(raw).hexdigest()
+        if digest!=row.get("source_fixture_sha256"):
+            raise ValueError("primary size research source digest mismatch")
+        fixture=json.loads(raw)
+        verify(fixture)
+        if (fixture["route_mints"]!=row["mints"]
+                or fixture["route_venues"]!=row["venues"]
+                or fixture["route_pool_addresses"]!=row["pools"]
+                or any(fixture.get(k) is not False for k in SAFE)):
+            raise ValueError("primary size research route mismatch")
+        recorded=row.get("pre_sign_economic_size_plan")
+        if recorded is None:
+            if (fixture.get("contextual_source_clock") is not None
+                    and (row.get("signed_exact_input_attempts") or
+                         row.get("simulation_status")=="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED")):
+                raise ValueError("missing primary pre-sign size research")
+            plan=None
+        else:
+            if fixture.get("contextual_source_clock") is None:
+                raise ValueError("size research without contextual source clock")
+            plan=primary_economic_size_plan(fixture,amount_in=requested)
+            if recorded!=plan:
+                raise ValueError("primary size research differs on recomputation")
+            attempts=row.get("signed_exact_input_attempts")
+            if not attempts or attempts[0].get("amount_base_units")!=plan["initial_signed_input"]:
+                raise ValueError("first primary signed attempt differs from size plan")
+        rows.append(compact_primary_size_evidence(row,fixture,plan,
+                    fixture_sha256=digest,requested=requested))
+    return rows
+
+
 def audit_primary_shard(directory):
     """Re-decode retained primary packets using the shared independent audit.
 
@@ -829,6 +883,8 @@ def audit_primary_shard(directory):
     routes=report["routes"]
     if len(routes)!=14 or len({r["id"] for r in routes})!=len(routes):
         raise ValueError("invalid primary shard route coverage")
+    size_rows=audit_primary_size_plans(root,report)
+    size_by_id={r["id"]:r for r in size_rows}
     seen=set();accepted=[]
     for row in routes:
         if row.get("simulation_status")!="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED":
@@ -871,15 +927,10 @@ def audit_primary_shard(directory):
         audit["signed_economics"]=signed_net_economics(receipt,start_mint=mints[0],
             source_slot=source_row["source_slot"])
         if fixture.get("contextual_source_clock") is not None:
-            from arb.m5_source_indicative_route_chain import (
-                contextual_economic_model,primary_economic_size_plan)
-            plan=primary_economic_size_plan(fixture,
-                amount_in=report["requested_exact_input_base_units"])
-            if (row.get("pre_sign_economic_size_plan")!=plan
-                    or not row.get("signed_exact_input_attempts")
-                    or row["signed_exact_input_attempts"][0]["amount_base_units"]!=plan["initial_signed_input"]):
-                raise ValueError("primary pre-sign economic size selection differs on recomputation")
-            audit["pre_sign_economic_size_plan"]=plan
+            from arb.m5_source_indicative_route_chain import contextual_economic_model
+            if size_by_id[rid]["status"]!="RECOMPUTED_SIZE_PLAN":
+                raise ValueError("accepted route lacks independent contextual size plan")
+            audit["pre_sign_economic_size_plan"]=row["pre_sign_economic_size_plan"]
             selected=[a for a in row["signed_exact_input_attempts"]
                       if a["amount_base_units"]==amount and a["status"]=="RECEIPT_RETURNED"]
             model=contextual_economic_model(fixture,amount_in=amount)
@@ -905,6 +956,7 @@ def audit_primary_shard(directory):
     economic_rows=[compact_primary_economic_evidence(entry) for entry in accepted]
     return {"status":"PRIMARY_SHARD_RECORDED_PACKETS_INDEPENDENTLY_RECHECKED",
         "economic_rows":economic_rows,
+        "pre_sign_size_rows":size_rows,
         "shard":report["shard_index"],"audited":len(accepted),
         "verified_route_ids":[r["id"] for r in accepted],
         "distinct_packet_signatures":sorted(seen),"attempts":accepted,
