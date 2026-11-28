@@ -637,12 +637,18 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
             from arb.meteora_dlmm_bin_preflight import (
                 verified_bitmap_extension_address,verify_initialized_bitmap_snapshot,
                 BITMAP_PATH_MODE)
+            # These flags are derived here, never trusted from source metadata.
+            proof.pop("authenticated_bitmap_extension",None)
+            proof.pop("bitmap_path_reauthenticated",None)
             extension=verified_bitmap_extension_address(pool,proof,fixture)
             if extension is not None:
                 proof["authenticated_bitmap_extension"]=extension
             directional=proof.get("directional_bin_source")
             if isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE:
-                if (directional.get("input_is_x") is not (mints[i]==state["token_x_mint"])
+                if (proof.get("bitmap_extension_source") is None
+                        or directional.get("bitmap_extension_address")!=extension
+                        or pool not in fixture["state_account_addresses"]
+                        or directional.get("input_is_x") is not (mints[i]==state["token_x_mint"])
                         or any(a not in fixture["state_account_addresses"]
                                for a in directional.get("bin_arrays",[]))):
                     raise ValueError("DLMM bitmap source direction or manifest mismatch")

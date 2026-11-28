@@ -213,31 +213,25 @@ def initialized_bitmap_path(pool,accounts,*,input_is_x,max_arrays=8):
     if ext is not None:
         decode_bitmap_extension(pool,address,ext)
         ext_raw=_source_account_bytes(ext,"bitmap extension")
-    low,high=(-6656,6655) if ext_raw is not None else (-512,511)
-    if not low<=active<=high:
-        raise ValueError("DLMM active index outside authenticated bitmap coverage")
-    from arb.meteora_dlmm_source_bin_decoder import bitmap_initialized
-    step=-1 if input_is_x else 1
-    indexes=[]
-    stop="BITMAP_COVERAGE_END"
-    for index in range(active,low-1 if input_is_x else high+1,step):
-        if bitmap_initialized(raw,index,extension_raw=ext_raw) is True:
-            if len(indexes)==max_arrays:
-                stop="ARRAY_ACCOUNT_BUDGET"
-                break
-            indexes.append(index)
-    if not indexes:
-        raise ValueError("no initialized DLMM array in authenticated direction")
+    from arb.meteora_dlmm_bitmap_path import select_initialized_indexes
+    indexes,coverage,stop=select_initialized_indexes(
+        int.from_bytes(raw[584:712],"little"),
+        int.from_bytes(ext_raw[40:808],"little") if ext_raw is not None else None,
+        int.from_bytes(ext_raw[808:1576],"little") if ext_raw is not None else None,
+        active_index=active,input_is_x=input_is_x,max_arrays=max_arrays)
     return {"mode":BITMAP_PATH_MODE,"active_bin_array_index":active,
             "input_is_x":input_is_x,"max_arrays_checked":max_arrays,
-            "initialized_indexes":indexes,"bitmap_coverage":[low,high],
+            "initialized_indexes":indexes,"bitmap_coverage":coverage,
             "bitmap_extension_address":address if ext_raw is not None else None,
             "stop_reason":stop}
 
 
 def _authenticated_bitmap_array(pool,index,address,account):
     raw=_source_account_bytes(account,"initialized bin array")
-    if (address!=bin_array_pda(pool,index) or len(raw)<56 or raw[:8]!=BIN_ARRAY_DISC
+    from arb.meteora_dlmm_source_bin_decoder import EXPECTED_SIZE
+    if len(raw)!=EXPECTED_SIZE:
+        raise ValueError("DLMM initialized bin array canonical layout size mismatch")
+    if (address!=bin_array_pda(pool,index) or raw[:8]!=BIN_ARRAY_DISC
             or int.from_bytes(raw[8:16],"little",signed=True)!=index
             or str(Pubkey.from_bytes(raw[24:56]))!=pool or raw[16] not in (0,1,2)):
         raise ValueError("DLMM initialized bin array identity mismatch")
@@ -274,7 +268,10 @@ def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
 
 
 def verify_initialized_bitmap_snapshot(pool,source,accounts):
-    if (not isinstance(source,dict) or source.get("mode")!=BITMAP_PATH_MODE
+    if (not isinstance(source,dict) or not isinstance(accounts,dict)
+            or source.get("mode")!=BITMAP_PATH_MODE
+            or type(source.get("source_context_slot")) is not int
+            or source["source_context_slot"]<0
             or source.get("pool")!=pool or source.get("source_authenticated") is not True
             or any(source.get(k) is not False for k in ("actionable","broadcast",
                    "live_execution_approved","executable_liquidity_or_quote_verified"))):

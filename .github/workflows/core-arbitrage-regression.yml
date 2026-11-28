@@ -62,6 +62,7 @@ jobs:
             test_m5_three_hop_mint_diagnostics.py \
             test_m5_orca_liquidity_cliff.py \
             test_m5_dlmm_directional_bin_window.py \
+            test_meteora_dlmm_bitmap_path.py \
             test_m5_dlmm_active_source_retry.py \
             test_m5_dlmm_offline_clock.py \
             test_meteora_dlmm_bin_preflight.py \

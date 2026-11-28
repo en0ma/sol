@@ -45,14 +45,18 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source graph mint/venue continuity absent")
         # Account evidence can be direction-specific (notably Orca tick arrays).
         # Never reuse a pool's forward evidence for its reverse swap.
+        bitmap_dlmm=(venue=="meteora_dlmm" and isinstance(graph.get("full_pool_discovery"),dict)
+                    and "pool_count_limit" in graph["full_pool_discovery"]
+                    and graph["full_pool_discovery"]["pool_count_limit"] is None)
         cache_key=(venue,pool,current,leg["output"])
+        if bitmap_dlmm:
+            # Never reuse legacy adjacent windows for a bitmap-mode capture.
+            cache_key=(*cache_key,"initialized_bitmap_path")
         cached=venue_cache.get(cache_key) if venue_cache is not None else None
         if cached is None:
             proof=snapshot(rpc,pool,venue)
             options={"directional_only":True}
-            if (venue=="meteora_dlmm" and isinstance(graph.get("full_pool_discovery"),dict)
-                    and "pool_count_limit" in graph["full_pool_discovery"]
-                    and graph["full_pool_discovery"]["pool_count_limit"] is None):
+            if bitmap_dlmm:
                 options["bitmap_dlmm"]=True
             extra,aux=venue_accounts(rpc,venue,pool,[current,leg["output"]],**options)
             if venue_cache is not None:

@@ -132,14 +132,20 @@ class DlmmDirectionalWindows(unittest.TestCase):
 
 class InitializedBitmapPathTests(unittest.TestCase):
     setUp=DlmmDirectionalWindows.setUp
-    source=DlmmDirectionalWindows.source
+
+    def source(self,index,**kwargs):
+        from arb.meteora_dlmm_source_bin_decoder import EXPECTED_SIZE
+        account=DlmmDirectionalWindows.source(self,index,**kwargs)
+        raw=base64.b64decode(account["data"][0])
+        account["data"][0]=base64.b64encode(raw.ljust(EXPECTED_SIZE,b"\x00")).decode()
+        return account
 
     def pool_account(self,active,indices):
         from arb.meteora_dlmm import DISC,SIZE
         raw=bytearray(SIZE);raw[:8]=DISC
         raw[76:80]=(active*70).to_bytes(4,"little",signed=True)
         raw[80:82]=(25).to_bytes(2,"little")
-        for offset in (88,120,152,184):
+        for offset in (88,120,152,184,552):
             raw[offset:offset+32]=bytes(Pubkey.new_unique())
         raw[584:712]=sum(1<<(i+512) for i in indices).to_bytes(128,"little")
         return {"owner":PROGRAM,"executable":False,
@@ -164,6 +170,17 @@ class InitializedBitmapPathTests(unittest.TestCase):
             verify_directional_bin_snapshot(self.pool,proof,bad)
         with self.assertRaises(ValueError):
             verify_directional_bin_snapshot(self.pool,proof,{self.pool:account})
+
+    def test_truncated_initialized_array_rejected(self):
+        from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
+        account=self.pool_account(-5,[-20])
+        header=DlmmDirectionalWindows.source(self,-20)
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=[
+                {"value":[account,None]},
+                {"context":{"slot":42},"value":[header]}]):
+            with self.assertRaisesRegex(ValueError,"canonical layout size"):
+                inspect_initialized_bitmap_path("http://127.0.0.1:8899",
+                    self.pool,input_is_x=True)
 
     def test_external_coverage_requires_real_extension(self):
         from arb.meteora_dlmm_bin_preflight import (initialized_bitmap_path,
@@ -211,7 +228,7 @@ class InitializedBitmapPathTests(unittest.TestCase):
 
 class SignedBitmapAccountAuditTests(unittest.TestCase):
     setUp=DlmmDirectionalWindows.setUp
-    source=DlmmDirectionalWindows.source
+    source=InitializedBitmapPathTests.source
     pool_account=InitializedBitmapPathTests.pool_account
 
     def make_fixture(self,with_extension=False):
