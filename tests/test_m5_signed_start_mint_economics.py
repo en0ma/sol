@@ -293,7 +293,9 @@ class PrimarySizeEvidenceSummaryTests(unittest.TestCase):
         return {"id":rid,"start_mint":"A","source_slot":42,"requested_input":100000,
             "status":"RECOMPUTED_SIZE_PLAN","initial_signed_input":1000000,
             "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET","samples":samples,
-            "runner_signed_rollback_accepted":accepted,"net_profit_verified":False,**SAFE}
+            "runner_signed_rollback_accepted":accepted,
+            "accepted_signed_input":1000000 if accepted else None,
+            "net_profit_verified":False,**SAFE}
 
     def test_rejected_positive_models_remain_visible_not_accepted(self):
         from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
@@ -320,3 +322,49 @@ class PrimarySizeEvidenceSummaryTests(unittest.TestCase):
         report=summarize_primary_size_evidence([row],expected_ids=["a"],verified_ids=[])
         self.assertEqual(report["unavailable_size_plans"],1)
         self.assertEqual(report["grid_samples"],0)
+
+    def test_fallback_acceptance_is_not_selected_positive_size_acceptance(self):
+        from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+        rows=[self.row("a",True),{**self.row("b",True),"accepted_signed_input":100000}]
+        report=summarize_primary_size_evidence(rows,expected_ids=["a","b"],verified_ids=["a","b"])
+        self.assertEqual(report["positive_model_routes_accepted_at_selected_size"],1)
+        self.assertEqual(report["positive_model_routes_accepted_at_other_size"],1)
+        self.assertFalse(report["net_profit_verified"])
+        for bad in ({**rows[0],"accepted_signed_input":None},
+                    {**self.row("c",False),"accepted_signed_input":100000}):
+            with self.assertRaisesRegex(ValueError,"accepted input mismatch"):
+                summarize_primary_size_evidence([bad],expected_ids=[bad["id"]],
+                    verified_ids=[bad["id"]] if bad["runner_signed_rollback_accepted"] else [])
+
+    def test_randomized_complete_140_route_inventories(self):
+        import random
+        from copy import deepcopy
+        from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+        rng=random.Random(314)
+        for trial in range(50):
+            rows=[];verified=[];positive=accepted_positive=rejected_positive=0
+            for i in range(140):
+                rid=str(i);accepted=rng.choice([True,False]);r=self.row(rid,accepted)
+                if accepted:
+                    verified.append(rid)
+                for s in r["samples"]:
+                    net=rng.randint(-100,100)
+                    s.update(estimated_net=net,gross=500+net,output=s["amount"]+500+net)
+                p=[s for s in r["samples"] if s["estimated_net"]>0]
+                positive+=len(p)
+                if p:
+                    best=max(p,key=lambda s:(s["estimated_net"],s["amount"]==100000,-s["amount"]))
+                    r["initial_signed_input"]=best["amount"]
+                    accepted_positive+=accepted;rejected_positive+=not accepted
+                else:
+                    r.update(initial_signed_input=100000,selection_reason="REQUESTED_CONTROL")
+                rows.append(r)
+            ids=[r["id"] for r in rows]
+            result=summarize_primary_size_evidence(rows,expected_ids=ids,verified_ids=verified)
+            self.assertEqual(result["positive_modeled_net_samples"],positive)
+            self.assertEqual(result["positive_model_routes_with_independent_signed_acceptance"],accepted_positive)
+            self.assertEqual(result["positive_model_routes_without_independent_signed_acceptance"],rejected_positive)
+            self.assertEqual(result["grid_samples"],420)
+            bad=deepcopy(rows);bad[0]["samples"][0]["estimated_net"]+=1
+            with self.assertRaises(ValueError):
+                summarize_primary_size_evidence(bad,expected_ids=ids,verified_ids=verified)

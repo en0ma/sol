@@ -242,6 +242,7 @@ def compact_primary_size_evidence(row,fixture,plan,*,fixture_sha256,requested):
         "selection_reason":plan["selection_reason"] if plan else None,
         "samples":plan["samples"] if plan else [],
         "runner_signed_rollback_accepted":accepted,
+        "accepted_signed_input":row.get("signed_exact_input_base_units") if accepted else None,
         "net_profit_verified":False,**SAFE}
 
 
@@ -255,6 +256,7 @@ def summarize_primary_size_evidence(rows,*,expected_ids,verified_ids):
     verified=set(verified_ids)
     samples=complete=costed=positive=selected_positive=changed=0
     accepted_positive=rejected_positive=unavailable=0
+    accepted_at_selected_positive_size=accepted_at_other_size=0
     for r in rows:
         if (any(r.get(k) is not False for k in SAFE)
                 or r.get("net_profit_verified") is not False
@@ -263,6 +265,10 @@ def summarize_primary_size_evidence(rows,*,expected_ids,verified_ids):
                 or type(r.get("source_slot")) is not int or r["source_slot"]<0
                 or type(r.get("requested_input")) is not int or not 0<r["requested_input"]<2**64):
             raise ValueError("invalid primary size evidence identity")
+        actual=r.get("accepted_signed_input")
+        if (r["id"] in verified and (type(actual) is not int or not 0<actual<2**64)
+                or r["id"] not in verified and actual is not None):
+            raise ValueError("primary size evidence accepted input mismatch")
         if r["status"]=="SIZE_PLAN_UNAVAILABLE":
             if r["samples"] or r["initial_signed_input"] is not None or r["selection_reason"] is not None:
                 raise ValueError("unavailable primary size plan contains model results")
@@ -307,6 +313,10 @@ def summarize_primary_size_evidence(rows,*,expected_ids,verified_ids):
             selected_positive+=1
             if r["id"] in verified:
                 accepted_positive+=1
+                if actual==expected:
+                    accepted_at_selected_positive_size+=1
+                else:
+                    accepted_at_other_size+=1
             else:
                 rejected_positive+=1
     return {"status":"PRIMARY_PRE_SIGN_SIZE_RESEARCH_ONLY",
@@ -317,6 +327,8 @@ def summarize_primary_size_evidence(rows,*,expected_ids,verified_ids):
         "initial_size_changed_routes":changed,
         "positive_model_routes_with_independent_signed_acceptance":accepted_positive,
         "positive_model_routes_without_independent_signed_acceptance":rejected_positive,
+        "positive_model_routes_accepted_at_selected_size":accepted_at_selected_positive_size,
+        "positive_model_routes_accepted_at_other_size":accepted_at_other_size,
         "net_profit_verified":False,"priority_cost_included":False,
         "account_funding_included":False,"cross_mint_economic_ranking":False,
         "routes":sorted(rows,key=lambda r:r["id"]),**SAFE}

@@ -592,7 +592,10 @@ jobs:
           size_rows=[x for r in reports for x in r["pre_sign_size_rows"]]
           for report in reports:
               assert [x["id"] for x in report["pre_sign_size_rows"]]==report["route_ids"], "size research shard coverage mismatch"
+              signed_amounts={x["id"]:x["amount"] for x in report["economic_rows"]}
               for row in report["pre_sign_size_rows"]:
+                  assert row["requested_input"]==100000, "primary requested control size differs"
+                  assert row["accepted_signed_input"]==signed_amounts.get(row["id"]), "size research differs from independently audited signed input"
                   original_row=original_rows[row["id"]]
                   assert row["fixture_sha256"]==original_row["source_fixture_sha256"], "size research fixture differs from original capture"
                   assert row["start_mint"]==original_row["mints"][0], "size research mint differs"
@@ -646,11 +649,13 @@ jobs:
           path: ${{ runner.temp }}/three-hop-mint-gaps.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: m5-primary-route-economics
           path: ${{ runner.temp }}/primary-route-economics.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: m5-primary-pre-sign-size-research
           path: ${{ runner.temp }}/primary-pre-sign-size-research.json
