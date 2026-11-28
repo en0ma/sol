@@ -83,5 +83,75 @@ class FeeSourceTests(unittest.TestCase):
                 prepare_fee_capture(plan(path),"A",self.base,load_leg=load_leg,optional_addresses=lambda l:[])
 
 
+class ContextualReadTests(unittest.TestCase):
+    setUp=FeeSourceTests.setUp
+
+    def read(self, fn, prepared=None):
+        from arb.m5_fee_conversion_source import read_contextual_accounts
+        return read_contextual_accounts(self.base,
+            self.prepared if prepared is None else prepared, read_accounts=fn)
+
+    def test_combined_read_uses_one_snapshot(self):
+        calls=[]
+        def rpc(keys):
+            calls.append(keys)
+            return {"context":{"slot":44},"value":[self.accounts[k] for k in keys]}
+        keys,response,prepared=self.read(rpc)
+        self.assertEqual(calls,[self.prepared["combined_addresses"]])
+        self.assertEqual(response["context"]["slot"],44)
+        self.assertEqual(prepared,self.prepared)
+
+    def test_transport_or_malformed_envelope_retries_route_only(self):
+        for error in (RuntimeError("RPC unavailable"),OSError("transport unavailable"),
+                      {"context":{"slot":43},"value":[]}):
+            with self.subTest(error=error):
+                calls=[]
+                def rpc(keys):
+                    calls.append(keys)
+                    if len(calls)==1:
+                        if isinstance(error,Exception):
+                            raise error
+                        return error
+                    return {"context":{"slot":44},"value":[{"fresh":k} for k in keys]}
+                keys,response,prepared=self.read(rpc)
+                self.assertEqual(calls,[self.prepared["combined_addresses"],self.base])
+                self.assertEqual(keys,self.base)
+                self.assertEqual(response["value"],[{"fresh":k} for k in self.base])
+                self.assertEqual(prepared["status"],"FEE_ONLY_COMBINED_READ_BLOCKED")
+                self.assertTrue(prepared["route_only_fallback_succeeded"])
+                self.assertFalse(prepared["conversion_quoted"])
+
+    def test_second_transport_failure_is_not_suppressed(self):
+        calls=[]
+        def rpc(keys):
+            calls.append(keys)
+            raise RuntimeError("unavailable")
+        with self.assertRaisesRegex(RuntimeError,"unavailable"):
+            self.read(rpc)
+        self.assertEqual(len(calls),2)
+
+    def test_malformed_fee_only_value_drops_only_optional_partition(self):
+        calls=[]
+        def rpc(keys):
+            calls.append(keys)
+            return {"context":{"slot":44},"value":["bad" if k=="p" else self.accounts[k] for k in keys]}
+        keys,response,prepared=self.read(rpc)
+        self.assertEqual(keys,self.base)
+        self.assertEqual(response["value"],[self.accounts[k] for k in self.base])
+        self.assertEqual(len(calls),1)
+        self.assertEqual(prepared["status"],"FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED")
+
+    def test_malformed_or_missing_signed_account_is_not_repaired(self):
+        for bad in (None,"bad"):
+            calls=[]
+            def rpc(keys):
+                calls.append(keys)
+                return {"context":{"slot":44},"value":[bad if k=="signed-pool" else self.accounts[k] for k in keys]}
+            keys,response,prepared=self.read(rpc)
+            self.assertEqual(response["value"][keys.index("signed-pool")],bad)
+            self.assertEqual(len(calls),1)
+            self.assertEqual(prepared,self.prepared)
+
+
 if __name__ == "__main__":
     unittest.main()

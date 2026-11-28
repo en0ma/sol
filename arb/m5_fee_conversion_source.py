@@ -159,3 +159,69 @@ def verify_fee_capture(parent, envelope):
     if digest(union, list(union), slot) != envelope.get("combined_manifest_sha256"):
         raise ValueError("fee-only combined manifest mismatch")
     return fee
+
+
+def read_contextual_accounts(route_addresses, prepared, *, read_accounts):
+    """Read a combined snapshot, with one isolated route-only transport fallback.
+
+    A malformed combined envelope or transport failure provides no retained
+    account bytes. A missing/malformed required route account is not repaired
+    here: ordinary route authentication must reject it. Optional fee failures
+    never turn into zero cost or a mixed-slot source fixture.
+    """
+    if (not isinstance(route_addresses, list) or not 1 <= len(route_addresses) <= 100
+            or len(route_addresses) != len(set(route_addresses))
+            or any(not isinstance(k, str) or not k for k in route_addresses)):
+        raise ValueError("invalid signed route contextual inventory")
+    active = isinstance(prepared, dict) and prepared.get("status") == "FEE_ONLY_PATH_PREPARED"
+    requested = prepared["combined_addresses"] if active else route_addresses
+    if (not isinstance(requested, list) or not 1 <= len(requested) <= 100
+            or len(requested) != len(set(requested))
+            or any(not isinstance(k, str) or not k for k in requested)
+            or not set(route_addresses) <= set(requested)):
+        raise ValueError("invalid combined contextual inventory")
+
+    def read(keys):
+        result = read_accounts(list(keys))
+        if not isinstance(result, dict) or not isinstance(result.get("context"), dict):
+            raise ValueError("single-slot multi-hop source response malformed")
+        slot = result["context"].get("slot")
+        values = result.get("value")
+        if (type(slot) is not int or slot < 0 or not isinstance(values, list)
+                or len(values) != len(keys)):
+            raise ValueError("single-slot multi-hop source response malformed")
+        return result
+
+    try:
+        response = read(requested)
+    except (RuntimeError, OSError, ValueError) as exc:
+        if not active or requested == route_addresses:
+            raise
+        # Discard the entire first response; the fallback's slot and bytes
+        # are the only source of truth. No fee-only fixture can be bound.
+        prepared = {"status": "FEE_ONLY_COMBINED_READ_BLOCKED",
+                    "candidate_index": prepared["candidate_index"],
+                    "preflight_failures": prepared["preflight_failures"],
+                    "diagnostic": str(exc)[:300],
+                    "route_only_fallback_attempted": True,
+                    "conversion_quoted": False, **SAFE}
+        requested = route_addresses
+        response = read(requested)
+        prepared["route_only_fallback_succeeded"] = True
+        return requested, response, prepared
+    if active:
+        # A valid envelope can contain malformed fee-only values. Retain the
+        # original route snapshot without pretending the fee path is valid.
+        malformed = [key for key, value in zip(requested, response["value"])
+                     if key not in route_addresses and value is not None
+                     and not isinstance(value, dict)]
+        if malformed:
+            prepared = {"status": "FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED",
+                        "candidate_index": prepared["candidate_index"],
+                        "preflight_failures": prepared["preflight_failures"],
+                        "diagnostic": "malformed fee-only contextual account data",
+                        "conversion_quoted": False, **SAFE}
+            by_key = dict(zip(requested, response["value"]))
+            requested = route_addresses
+            response = {**response, "value": [by_key[key] for key in requested]}
+    return requested, response, prepared

@@ -162,7 +162,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     route_addresses=list(addresses)
     fee_prepared=None
     from arb.m5_fee_conversion_paths import WSOL
-    from arb.m5_fee_conversion_source import prepare_fee_capture,bind_fee_capture
+    from arb.m5_fee_conversion_source import (prepare_fee_capture,bind_fee_capture,
+        read_contextual_accounts)
     # First vertical slice: supplemental fees for routes without WSOL.
     # Preserve the signed route and Clock request even if no fee path fits.
     if clock_requested and WSOL not in mints and "fee_conversion_path_candidates" in route:
@@ -189,9 +190,10 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             route_addresses,load_leg=load_fee_leg,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
-        if fee_prepared["status"]=="FEE_ONLY_PATH_PREPARED":
-            addresses=fee_prepared["combined_addresses"]
-    response=call(rpc,"getMultipleAccounts",[addresses,{"encoding":"base64","commitment":"confirmed"}])
+    addresses,response,fee_prepared=read_contextual_accounts(
+        route_addresses,fee_prepared,
+        read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
+            [keys,{"encoding":"base64","commitment":"confirmed"}]))
     slot=response.get("context",{}).get("slot")
     values=response.get("value")
     if (type(slot)is not int or slot<0 or not isinstance(values,list) or
