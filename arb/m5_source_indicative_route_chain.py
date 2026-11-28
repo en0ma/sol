@@ -178,6 +178,71 @@ def contextual_economic_model(fixture,*,amount_in):
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}
 
 
+def primary_economic_size_plan(fixture,*,amount_in):
+    """Compare three sizes for one route, before any signed simulation.
+
+    Only a positive estimated message-fee net can displace the requested
+    control. Gross-only, blocked and unknown-cost models never do so.
+    No cross-mint ranking or assertion of paid fees, priority costs or profit.
+    """
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (any(fixture.get(k) is not False for k in SAFE)
+            or type(amount_in) is not int or not 0<amount_in<2**64):
+        raise ValueError("invalid primary economic size plan")
+    mints=fixture["route_mints"]
+    if not isinstance(mints,list) or not 3<=len(mints)<=7 or mints[0]!=mints[-1]:
+        raise ValueError("closed primary economic size route required")
+    grid=sorted({v for v in (amount_in//10,amount_in,amount_in*10) if 0<v<2**64})
+    samples=[]
+    clock=None
+    for size in grid:
+        model=contextual_economic_model(fixture,amount_in=size)
+        if (not isinstance(model,dict) or any(model.get(k) is not False for k in SAFE)
+                or model.get("net_profit_verified") is not False
+                or model.get("input_base_units")!=size
+                or model.get("start_mint")!=mints[0]
+                or model.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                or model.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]):
+            raise ValueError("primary size model identity mismatch")
+        if not samples:
+            clock=model.get("pricing_clock")
+        elif model.get("pricing_clock")!=clock:
+            raise ValueError("primary size grid clock mismatch")
+        output=model.get("output_base_units")
+        gross=model.get("gross_delta")
+        cost=model.get("estimated_message_fee_base_units")
+        net=model.get("estimated_net_delta")
+        status=model.get("status")
+        if status=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+            if (type(output) is not int or not 0<output<2**64
+                    or type(gross) is not int or gross!=output-size
+                    or (cost is None and net is not None)
+                    or (cost is not None and (type(cost) is not int or cost<0
+                        or type(net) is not int or net!=gross-cost))):
+                raise ValueError("primary size model arithmetic mismatch")
+        elif (status!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+                or any(v is not None for v in (output,gross,cost,net))):
+            raise ValueError("blocked primary size model contains economic results")
+        samples.append({"amount":size,"status":status,"output":output,
+            "gross":gross,"estimated_message_fee":cost,"estimated_net":net,
+            "reason":model.get("reason"),"net_profit_verified":False,**SAFE})
+    positive=[row for row in samples if type(row["estimated_net"]) is int
+              and row["estimated_net"]>0]
+    best=max(positive,key=lambda row:(row["estimated_net"],
+             row["amount"]==amount_in,-row["amount"])) if positive else None
+    return {"status":"PRIMARY_CONTEXTUAL_SIZE_RESEARCH_ONLY",
+        "source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":mints[0],"pricing_clock":clock,
+        "requested_input":amount_in,"grid":grid,"samples":samples,
+        "initial_signed_input":best["amount"] if best is not None else amount_in,
+        "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL",
+        "positive_estimated_net_samples":len(positive),"signed_results_used":False,
+        "priority_cost_included":False,"account_funding_included":False,
+        "net_profit_verified":False,**SAFE}
+
+
 def main():
     import argparse,json
     from pathlib import Path

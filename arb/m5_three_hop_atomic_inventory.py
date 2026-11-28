@@ -694,6 +694,7 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
     report["shard_index"]=shard_index
     report["shard_count"]=shard_count
     report["shard_cycle_count"]=len(report["routes"])
+    report["requested_exact_input_base_units"]=amount
     for row in report["routes"]:
         if row["source_status"]!="CAPTURED":
             continue
@@ -705,7 +706,13 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
             from arb.dlmm_offline_clock import align_permissioned_dlmm_clock
             row["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
             row["signed_exact_input_attempts"]=[]
-            retry_amounts=[amount]
+            initial_amount=amount
+            if fixture.get("contextual_source_clock") is not None:
+                from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+                plan=primary_economic_size_plan(fixture,amount_in=amount)
+                row["pre_sign_economic_size_plan"]=plan
+                initial_amount=plan["initial_signed_input"]
+            retry_amounts=[initial_amount]
             receipt=None
             for amount_index,exact_input in enumerate(retry_amounts):
                 try:
@@ -726,17 +733,17 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                     attempt["diagnostic"]=str(error)[:450]
                     if amount_index==0:
                         retry_amounts.extend(orca_tick_array_input_retries(
-                            error,row["venues"],amount))
+                            error,row["venues"],initial_amount))
                         retry_amounts.extend(zero_output_input_retries(
-                            error,row["venues"],amount))
+                            error,row["venues"],initial_amount))
                         retry_amounts.extend(dlmm_bin_array_input_retries(
-                            error,row["venues"],amount))
+                            error,row["venues"],initial_amount))
                         retry_amounts.extend(dlmm_insufficient_output_input_retries(
-                            error,row["venues"],amount))
+                            error,row["venues"],initial_amount))
                         retry_amounts.extend(raydium_amm_v4_slippage_input_retries(
-                            error,row["venues"],amount))
+                            error,row["venues"],initial_amount))
                         try:
-                            size_plan=first_leg_source_size_plan(fixture,error,amount)
+                            size_plan=first_leg_source_size_plan(fixture,error,initial_amount)
                         except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
                             size_plan=None
                             row["source_size_plan_blocker"]=str(exc)[:180]
@@ -744,12 +751,15 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                             row["source_size_plan"]=size_plan
                             row["source_size_plan_trigger"]=str(error)[:950]
                             if size_plan["candidate_amounts"]:
-                                retry_amounts[:]=[amount,*size_plan["candidate_amounts"]]
+                                retry_amounts[:]=[initial_amount,*size_plan["candidate_amounts"]]
                         # Preserve earlier retry controls when no source-derived
                         # candidate exists. Never relax the output floor.
                         if size_plan is None or not size_plan["candidate_amounts"]:
                             retry_amounts.extend(damm_v2_slippage_input_retries(
-                                error,row["venues"],amount))
+                                error,row["venues"],initial_amount))
+                        if (initial_amount!=amount and
+                                (size_plan is None or not size_plan["candidate_amounts"])):
+                            retry_amounts.insert(1,amount)
                         retry_amounts[:]=list(dict.fromkeys(retry_amounts))
                     if amount_index==len(retry_amounts)-1:
                         raise
@@ -861,7 +871,15 @@ def audit_primary_shard(directory):
         audit["signed_economics"]=signed_net_economics(receipt,start_mint=mints[0],
             source_slot=source_row["source_slot"])
         if fixture.get("contextual_source_clock") is not None:
-            from arb.m5_source_indicative_route_chain import contextual_economic_model
+            from arb.m5_source_indicative_route_chain import (
+                contextual_economic_model,primary_economic_size_plan)
+            plan=primary_economic_size_plan(fixture,
+                amount_in=report["requested_exact_input_base_units"])
+            if (row.get("pre_sign_economic_size_plan")!=plan
+                    or not row.get("signed_exact_input_attempts")
+                    or row["signed_exact_input_attempts"][0]["amount_base_units"]!=plan["initial_signed_input"]):
+                raise ValueError("primary pre-sign economic size selection differs on recomputation")
+            audit["pre_sign_economic_size_plan"]=plan
             selected=[a for a in row["signed_exact_input_attempts"]
                       if a["amount_base_units"]==amount and a["status"]=="RECEIPT_RETURNED"]
             model=contextual_economic_model(fixture,amount_in=amount)

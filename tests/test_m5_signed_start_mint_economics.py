@@ -205,3 +205,56 @@ class SelectedResearchFeeConversionTests(unittest.TestCase):
             "quote_status":"NATIVE_QUOTE_MODELED_NOT_EXACT",
             "predicted_output_base_units":999,"native_fee_envelope":{},**SAFE}
         self.assertIsNone(self.convert(fixture,rows,q)[0])
+
+class PrimaryPreSignSizeTests(unittest.TestCase):
+    def fixture(self):
+        from arb.source_snapshot_manifest import digest
+        accounts={"p":{"test_fixture_only":True}}
+        return {"route_mints":["A","B","C","A"],"state_accounts_observed_slot":42,
+            "accounts":accounts,"state_account_count":1,"state_account_addresses":["p"],
+            "state_account_manifest_sha256":digest(accounts,["p"],42),**SAFE}
+
+    def evaluate(self,fixture,net_by_size,*,amount=100000,corrupt=None):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+        def model(fixture,*,amount_in):
+            net=net_by_size.get(amount_in)
+            cost=500 if net is not None else None
+            gross=net+cost if net is not None else 10000
+            result={"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                "input_base_units":amount_in,"start_mint":"A","source_slot":42,
+                "manifest_sha256":fixture["state_account_manifest_sha256"],
+                "pricing_clock":{"clock":{"unix_timestamp":100}},
+                "output_base_units":amount_in+gross,"gross_delta":gross,
+                "estimated_message_fee_base_units":cost,"estimated_net_delta":net,
+                "net_profit_verified":False,**SAFE}
+            if corrupt is not None:
+                result.update(corrupt)
+            return result
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",
+                   side_effect=model):
+            return primary_economic_size_plan(fixture,amount_in=amount)
+
+    def test_positive_net_preferred_only_with_same_source_cost(self):
+        result=self.evaluate(self.fixture(),{10000:25,100000:-5,1000000:40})
+        self.assertEqual(result["grid"],[10000,100000,1000000])
+        self.assertEqual(result["initial_signed_input"],1000000)
+        self.assertEqual(result["positive_estimated_net_samples"],2)
+        self.assertFalse(result["signed_results_used"])
+        self.assertFalse(result["net_profit_verified"])
+
+    def test_gross_only_and_negative_keep_control(self):
+        result=self.evaluate(self.fixture(),{100000:-10})
+        self.assertEqual(result["initial_signed_input"],100000)
+        self.assertEqual(result["positive_estimated_net_samples"],0)
+        self.assertEqual(result["selection_reason"],"REQUESTED_CONTROL")
+
+    def test_tie_prefers_requested_control(self):
+        result=self.evaluate(self.fixture(),{10000:5,100000:5,1000000:5})
+        self.assertEqual(result["initial_signed_input"],100000)
+
+    def test_invalid_source_and_arithmetic_rejected(self):
+        for corrupt in ({"source_slot":43},{"start_mint":"B"},{"broadcast":True},
+                        {"estimated_net_delta":99},{"net_profit_verified":True}):
+            with self.subTest(corrupt=corrupt),self.assertRaises(ValueError):
+                self.evaluate(self.fixture(),{10000:25},corrupt=corrupt)
