@@ -1,6 +1,6 @@
 """Separate time-budgeted, source-modeled economic research and signed acceptance.
 
-Primary coverage controls are immutable. Capture alternate 3–6-hop routes
+Primary coverage controls are immutable. Capture alternate 2–6-hop routes
 on the source fork, then price and sign only positive modeled net candidates
 on a disconnected fork. Costs are research estimates, never paid fees.
 """
@@ -32,7 +32,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
     excluded = {primary_identity(r) for r in primary_rows}
     seen = set(excluded)
     known_starts = {r["mints"][0] for r in primary_rows}
-    by_length = {h: [] for h in range(3, 7)}
+    by_length = {h: [] for h in range(2, 7)}
     stats = {str(h): {"anchors_searched": 0, "truncated_anchors": 0,
                      "routes": 0} for h in by_length}
     streams = {h: iter(search(pools, anchors=anchors, min_hops=h, max_hops=h,

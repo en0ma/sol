@@ -37,9 +37,11 @@ class EconomicCampaignTests(unittest.TestCase):
             for m in ("A",WSOL):
                 yield m,([old] if h==3 and m=="A" else [])+[route(m,h,str(h)+m)],{"stop_reason":None}
         selected,stats=candidate_routes([{}]*2200,primary,search=search,anchors=["A",WSOL],deadline=1,now=lambda:0)
-        self.assertEqual([r["hops"] for r in selected],[3,4,5,6]*2)
-        self.assertEqual([r["start_mint"] for r in selected],[WSOL]*4+["A"]*4)
+        self.assertEqual([r["hops"] for r in selected],[2,3,4,5,6]*2)
+        self.assertEqual([r["start_mint"] for r in selected],[WSOL]*5+["A"]*5)
         self.assertNotIn(old,selected)
+        self.assertEqual(stats["per_length"]["2"]["routes"],2)
+        self.assertEqual({r["legs"][0]["input"] for r in selected if r["hops"]==2},{"A",WSOL})
         self.assertEqual(stats["primary_routes_excluded"],1)
 
     def test_deadline_and_empty_anchors(self):

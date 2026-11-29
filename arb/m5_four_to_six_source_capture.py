@@ -1,4 +1,4 @@
-"""Capture genuine authenticated 4–6-hop source routes, without signing.
+"""Capture genuine authenticated 2–6-hop source routes, without signing.
 
 Reuses the existing per-venue account exporter and upstream-backed local fork.
 One contextual RPC call binds all legs to a shared source slot. This is source
@@ -99,8 +99,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         raise ValueError("source graph route absent")
     route=routes[route_index]
     legs=route.get("legs")
-    if not isinstance(legs,list) or not 3<=len(legs)<=6 or route.get("hops")!=len(legs):
-        raise ValueError("four to six source hops required")
+    if not isinstance(legs,list) or not 2<=len(legs)<=6 or route.get("hops")!=len(legs):
+        raise ValueError("two to six source hops required")
     if venue_cache is not None and not isinstance(venue_cache,dict):
         raise ValueError("source venue cache must be a per-fork mapping")
     current=route.get("start_mint")
@@ -142,7 +142,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         current=leg["output"]
         mints.append(current)
     if current!=mints[0] or len({leg["pool"] for leg in legs})!=len(legs):
-        raise ValueError("four-to-six route must be closed with distinct pools")
+        raise ValueError("source route must be closed with distinct pools")
     addresses=list(dict.fromkeys(addresses))
     sparse_candidates-=non_tick_required|set(mints)|{l['pool'] for l in legs}
     required_addresses=set(addresses)-sparse_candidates
@@ -341,7 +341,7 @@ def main():
     args=p.parse_args()
     graph=json.loads(Path(args.graph).read_text())
     targets=[i for i,r in enumerate(graph.get("routes",[]))
-             if 3<=r.get("hops",0)<=6]
+             if 2<=r.get("hops",0)<=6]
     result={"status":"NO_AUTHENTICATED_FOUR_TO_SIX_CYCLE",**SAFE}
     failures=[]
     # A candidate graph is not an authenticated fixture. If the first

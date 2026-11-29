@@ -55,6 +55,45 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
         self.assertIn("backward1", legacy)
         self.assertNotIn("oracle", forward)
 
+    def test_two_hop_source_capture_and_native_decoder_share_manifest(self):
+        import json
+        from arb.next_ten_fork_pool_probe import PROGRAMS, DECODERS
+        from arb.fixture_quote_execution_pipeline import extract_pool_states
+        from arb.source_snapshot_manifest import verify
+        from arb.m5_four_to_six_source_capture import SAFE
+        legs=[dict(venue="orca",pool="p1",input="A",output="B"),
+              dict(venue="orca",pool="p2",input="B",output="A")]
+        graph={"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY",
+               "routes":[{"start_mint":"A","hops":2,"legs":legs}],**SAFE}
+        pool_state={"token_mint_a":"A","token_mint_b":"B"}
+        def rpc_read(rpc,method,params):
+            self.assertEqual(method,"getMultipleAccounts")
+            return {"context":{"slot":42},"value":[
+                {"owner":PROGRAMS["orca"],"executable":False,
+                 "data":[base64.b64encode(b"test-only").decode(),"base64"]}
+                for _ in params[0]]}
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/"fixture.json"
+            with patch("arb.m5_four_to_six_source_capture.snapshot",
+                       return_value={"authenticated":True,"mints":["A","B"],"slot":42}),patch(
+                       "arb.m5_four_to_six_source_capture.venue_accounts",
+                       side_effect=lambda rpc,venue,pool,mints,**kw:([pool,*mints],{})),patch(
+                       "arb.m5_four_to_six_source_capture.call",side_effect=rpc_read),patch(
+                       "arb.m5_four_to_six_source_capture.program_data_accounts",return_value={}),patch.dict(
+                       DECODERS,{"orca":lambda raw:pool_state}):
+                result=capture("http://127.0.0.1:8899",graph,0,output)
+                fixture=json.loads(output.read_text())
+                self.assertTrue(verify(fixture))
+                self.assertEqual(result["hops"],2)
+                self.assertEqual(fixture["route_mints"],["A","B","A"])
+                self.assertEqual([r["address"] for r in extract_pool_states(fixture)],["p1","p2"])
+                self.assertFalse(fixture["signed_atomic_simulation_verified"])
+                self.assertFalse(fixture["broadcast"])
+                bad={**graph,"routes":[{"start_mint":"A","hops":2,
+                     "legs":[legs[0],{**legs[1],"pool":"p1"}]}]}
+                with self.assertRaisesRegex(ValueError,"distinct pools"):
+                    capture("http://127.0.0.1:8899",bad,0,output)
+
     def test_missing_required_source_account_fails_with_identity_and_role(self):
         graph = {"status": "SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY",
                  "actionable": False, "live_execution_approved": False,
