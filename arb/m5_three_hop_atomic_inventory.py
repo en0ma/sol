@@ -1109,6 +1109,51 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
         (root/"three-hop-inventory.json").write_text(json.dumps(report,indent=2)+"\n")
     return report
 
+def audit_final_rejected_receipts(root,report):
+    """Authenticate terminal full-packet custom failures separately from retries.
+
+    Prefix exceptions and rollback-only failures are not full positive
+    custom-failure packets. Do not promote them to this evidence category.
+    """
+    import hashlib
+    from arb.m5_primary_source_identity import source_identity
+    evidence=[];seen=set()
+    for row in report["routes"]:
+        if row.get("simulation_status")!="SIGNED_SIMULATION_NOT_VERIFIED":
+            continue
+        rid,name=source_identity(row,require_signed_build=True)
+        raw=(root/("receipt-"+rid+".json")).read_bytes()
+        receipt=json.loads(raw)
+        if receipt.get("recorded_rejected_positive_response") is None:
+            continue
+        fixture_raw=(root/name).read_bytes()
+        fixture_hash=hashlib.sha256(fixture_raw).hexdigest()
+        if fixture_hash!=row.get("source_fixture_sha256"):
+            raise ValueError("terminal rejection source fixture differs")
+        fixture=json.loads(fixture_raw)
+        attempts=row.get("signed_exact_input_attempts")
+        amount=row.get("signed_exact_input_base_units")
+        if (not isinstance(attempts,list) or not attempts
+                or attempts[-1].get("status")!="RECEIPT_RETURNED"
+                or attempts[-1].get("amount_base_units")!=amount
+                or receipt.get("signed_transaction_signature")!=row.get("signed_transaction_signature")):
+            raise ValueError("terminal rejection attempt identity differs")
+        error=recorded_positive_failure(receipt,fixture,amount)
+        if error is None:
+            # Non-custom transaction errors retain their existing rejection
+            # status but do not enter this custom-failure signature set.
+            continue
+        signature=receipt["signed_transaction_signature"]
+        if signature in seen:
+            raise ValueError("duplicate terminal rejected packet signature")
+        seen.add(signature)
+        evidence.append({"id":rid,"fixture_sha256":fixture_hash,
+            "receipt_sha256":hashlib.sha256(raw).hexdigest(),"signature":signature,
+            "source_slot":fixture["state_accounts_observed_slot"],"amount":amount,
+            "failure":failed_instruction_context(row,str(error)),**SAFE})
+    return evidence
+
+
 def audit_primary_size_plans(root,report):
     """Recompute recorded size research for accepted AND rejected controls.
 
@@ -1213,6 +1258,10 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
     fee_rows=[r.pop("fee_source_audit") for r in size_rows]
     size_by_id={r["id"]:r for r in size_rows}
     rejected_signatures=audit_rejected_retry_receipts(root,report)
+    terminal_rejections=audit_final_rejected_receipts(root,report)
+    terminal_signatures={r["signature"] for r in terminal_rejections}
+    if terminal_signatures&rejected_signatures:
+        raise ValueError("terminal rejected packet reuses retry signature")
     seen=set();accepted=[]
     for row in routes:
         if row.get("simulation_status")!="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED":
@@ -1271,8 +1320,8 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
             "source_slot":source_row["source_slot"],"amount":amount,
             "fixture_sha256":fixture_hash,
             "receipt_sha256":hashlib.sha256(receipt_raw).hexdigest(),"audit":audit})
-    if seen & rejected_signatures:
-        raise ValueError("accepted packet reuses rejected retry signature")
+    if seen & (rejected_signatures|terminal_signatures):
+        raise ValueError("accepted packet reuses rejected packet signature")
     if len(accepted)!=report["simulations_verified"] or len(seen)!=2*len(accepted):
         raise ValueError("primary independent acceptance count mismatch")
     from arb.m5_signed_start_mint_economics import compact_primary_economic_evidence
@@ -1285,6 +1334,8 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
         "verified_route_ids":[r["id"] for r in accepted],
         "distinct_packet_signatures":sorted(seen),"attempts":accepted,
         "distinct_rejected_retry_packet_signatures":sorted(rejected_signatures),
+        "distinct_final_rejected_packet_signatures":sorted(terminal_signatures),
+        "final_rejected_packet_evidence":terminal_rejections,
         "rpc_response_cryptographically_attested":False,**SAFE}
 
 

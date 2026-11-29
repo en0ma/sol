@@ -129,7 +129,8 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
     audit=_audit_primary_inventory(root,expected_count=len(rows),expected_ids=expected_ids)
     if [r["id"] for r in report["routes"]]!=expected_ids:
         raise ValueError("historical recovery attempted route inventory differs")
-    fresh=set(audit["distinct_packet_signatures"])|set(audit["distinct_rejected_retry_packet_signatures"])
+    fresh=(set(audit["distinct_packet_signatures"])|set(audit["distinct_rejected_retry_packet_signatures"])
+           |set(audit["distinct_final_rejected_packet_signatures"]))
     if fresh&old_signatures:
         raise ValueError("historical recovery reuses accepted prior signature")
     write_json(root/"historical-independent-audit.json",audit)
@@ -140,6 +141,7 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
         "independently_recovered":len(accepted),"accepted_ids":audit["verified_route_ids"],
         "new_accepted_packet_signatures":audit["distinct_packet_signatures"],
         "new_rejected_retry_packet_signatures":audit["distinct_rejected_retry_packet_signatures"],
+        "new_final_rejected_packet_signatures":audit["distinct_final_rejected_packet_signatures"],
         "rows":[{"id":r["id"],"prior_failure":failures[r["id"]],
             "fixture_sha256":r["source_fixture_sha256"],
             "replay_status":r["simulation_status"],
@@ -149,6 +151,124 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
         "net_profit_verified":False,**SAFE}
     write_json(root/"historical-recovery-summary.json",result)
     return result
+
+
+def aggregate_replays(original_path,metrics_directory,replays_directory):
+    """Reconcile every original rejection with independently audited shards.
+
+    Reopen downloaded source fixtures and accepted/terminal receipt hashes;
+    the shard-local auditor already decoded and checked the signed messages.
+    No fresh source, RPC or replay acceptance is inferred from aggregation.
+    """
+    from collections import Counter
+    original=read_json(original_path)
+    paths=sorted(Path(metrics_directory).glob("*/three-hop-shard-metrics.json"))
+    rejected,failures,prior_signatures=validate_baseline(original,[read_json(p) for p in paths])
+    identity={"original_sha256":file_sha(original_path),
+        "metrics_sha256":{p.parent.name:file_sha(p) for p in paths}}
+    roots=sorted(Path(replays_directory).glob("*/historical-replay"))
+    if len(roots)!=REPLAY_SHARDS:
+        raise ValueError("missing historical recovery artifact shards")
+    seen_shards=set();seen=set();accepted=[];rows=[];venue_counts=Counter();recovered_counts=Counter()
+    slots=[];packet_counts=Counter()
+    for root in roots:
+        summary=read_json(root/"historical-recovery-summary.json")
+        audit=read_json(root/"historical-independent-audit.json")
+        report=read_json(root/"three-hop-inventory.json")
+        shard=summary.get("shard")
+        if (type(shard) is not int or not 0<=shard<REPLAY_SHARDS or shard in seen_shards
+                or summary.get("status")!="HISTORICAL_REJECTED_CONTROL_REPLAY_ONLY"
+                or summary.get("baseline_run")!=BASELINE_RUN or summary.get("baseline_sha")!=BASELINE_SHA
+                or summary.get("excluded_from_primary_inventory") is not True
+                or any(summary.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))
+                or any(summary.get(k)!=v for k,v in identity.items())
+                or audit.get("status")!="PRIMARY_SHARD_RECORDED_PACKETS_INDEPENDENTLY_RECHECKED"
+                or any(audit.get(k) is not False for k in SAFE)):
+            raise ValueError("historical replay artifact identity mismatch")
+        seen_shards.add(shard)
+        expected=rejected[shard::REPLAY_SHARDS]
+        ids=[r["id"] for r in expected]
+        if (summary.get("expected_ids")!=ids or summary.get("attempted")!=len(ids)
+                or [r["id"] for r in summary["rows"]]!=ids
+                or [r["id"] for r in report["routes"]]!=ids):
+            raise ValueError("historical replay artifact route coverage differs")
+        verified=audit["verified_route_ids"]
+        if (summary.get("accepted_ids")!=verified or summary.get("independently_recovered")!=len(verified)
+                or audit.get("audited")!=len(verified) or len(set(verified))!=len(verified)
+                or not set(verified)<=set(ids) or [r["id"] for r in audit["attempts"]]!=verified):
+            raise ValueError("historical replay acceptance coverage differs")
+        accepted.extend(verified)
+        signature_sets={}
+        for kind,field in (("accepted","distinct_packet_signatures"),
+                ("rejected_retry","distinct_rejected_retry_packet_signatures"),
+                ("final_rejected","distinct_final_rejected_packet_signatures")):
+            sigs=audit[field]
+            summary_field={"accepted":"new_accepted_packet_signatures",
+                "rejected_retry":"new_rejected_retry_packet_signatures",
+                "final_rejected":"new_final_rejected_packet_signatures"}[kind]
+            if (not isinstance(sigs,list) or any(not isinstance(s,str) or not s for s in sigs)
+                    or len(sigs)!=len(set(sigs)) or summary.get(summary_field)!=sigs
+                    or set(sigs)&(seen|prior_signatures)
+                    or (kind=="accepted" and len(sigs)!=2*len(verified))):
+                raise ValueError("historical replay cross-shard packet signature mismatch")
+            signature_sets[kind]=set(sigs);seen.update(sigs);packet_counts[kind]+=len(sigs)
+        accepted_by_id={r["id"]:r for r in audit["attempts"]}
+        terminal_by_id={r["id"]:r for r in audit["final_rejected_packet_evidence"]}
+        if (len(terminal_by_id)!=len(audit["final_rejected_packet_evidence"])
+                or set(terminal_by_id)&set(verified) or not set(terminal_by_id)<=set(ids)
+                or {r["signature"] for r in terminal_by_id.values()}!=signature_sets["final_rejected"]):
+            raise ValueError("historical terminal rejection coverage differs")
+        observed_accepted=set();observed_retry=set()
+        for source,result,recorded in zip(expected,summary["rows"],report["routes"]):
+            rid=source["id"];path=source_fixture(root,source);fixture=read_json(path)
+            slot=fixture["state_accounts_observed_slot"];slots.append(slot)
+            success=rid in accepted_by_id
+            if (result.get("prior_failure")!=failures[rid] or result.get("fixture_sha256")!=source["source_fixture_sha256"]
+                    or result.get("recovered") is not success
+                    or result.get("replay_status")!=recorded["simulation_status"]
+                    or success!=(recorded["simulation_status"]=="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED")
+                    or result.get("attempted_amounts")!=[a["amount_base_units"] for a in recorded.get("signed_exact_input_attempts",[])]):
+                raise ValueError("historical recovery row differs from original or audited result")
+            if success or rid in terminal_by_id:
+                binding=accepted_by_id[rid] if success else terminal_by_id[rid]
+                receipt_path=root/("receipt-"+rid+".json")
+                receipt=read_json(receipt_path)
+                if (binding.get("fixture_sha256")!=source["source_fixture_sha256"]
+                        or binding.get("receipt_sha256")!=file_sha(receipt_path)
+                        or binding.get("source_slot")!=slot or binding.get("amount")!=recorded["signed_exact_input_base_units"]):
+                    raise ValueError("historical audited receipt differs from retained evidence")
+                if success:
+                    if not (receipt.get("signed_atomic_simulation_verified") is True and receipt.get("rollback_failure_case_verified") is True):
+                        raise ValueError("historical accepted packet flags differ")
+                    observed_accepted.update((receipt["signed_transaction_signature"],receipt["negative_signed_transaction_signature"]))
+                elif receipt["signed_transaction_signature"]!=binding["signature"]:
+                    raise ValueError("historical terminal rejected signature differs")
+            for i,attempt in enumerate(recorded.get("signed_exact_input_attempts",[])):
+                if attempt.get("status")!="RECEIPT_REJECTED_RETRY":
+                    continue
+                name="rejected-retry-%s-%02d.json"%(rid,i+1)
+                retry_path=root/name
+                if attempt.get("rejected_receipt")!=name or attempt.get("rejected_receipt_sha256")!=file_sha(retry_path):
+                    raise ValueError("historical retained retry receipt differs")
+                signature=read_json(retry_path)["signed_transaction_signature"]
+                if signature in observed_retry:
+                    raise ValueError("historical duplicate raw retry signature")
+                observed_retry.add(signature)
+            venue=failures[rid].get("venue") or "UNATTRIBUTED"
+            venue_counts[venue]+=1;recovered_counts[venue]+=int(success)
+            rows.append({**result,"source_slot":slot,**SAFE})
+        if observed_accepted!=signature_sets["accepted"] or observed_retry!=signature_sets["rejected_retry"]:
+            raise ValueError("historical retained packet signature inventory differs")
+    if len(rows)!=len(rejected) or len({r["id"] for r in rows})!=len(rejected):
+        raise ValueError("historical replay global rejected route coverage differs")
+    return {"status":"HISTORICAL_REPLAY_ARTIFACT_PARTITIONS_RECONCILED",
+        "baseline_run":BASELINE_RUN,"baseline_sha":BASELINE_SHA,**identity,
+        "attempted":len(rows),"independently_recovered":len(accepted),
+        "accepted_ids":sorted(accepted),"source_slot_range":[min(slots),max(slots)],
+        "packet_counts":dict(packet_counts),"distinct_audited_signatures":len(seen),
+        "prior_failed_venue_counts":dict(venue_counts),"recovered_by_prior_venue":dict(recovered_counts),
+        "rows":sorted(rows,key=lambda r:r["id"]),"excluded_from_primary_inventory":True,
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
 def main():

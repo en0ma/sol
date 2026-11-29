@@ -38,4 +38,35 @@ class HistoricalRecoveryTests(unittest.TestCase):
             if mutation=="failure":bad[0]["failures"].pop()
             with self.assertRaises(ValueError):validate_baseline(original,bad)
 
+    def test_terminal_rejection_source_and_packet_binding(self):
+        import hashlib,json,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from arb.m5_three_hop_atomic_inventory import audit_final_rejected_receipts
+        original,_=self.baseline()
+        row=original["routes"][0].copy()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            fixture={"state_accounts_observed_slot":42}
+            raw=json.dumps(fixture).encode()
+            (root/row["fixture"]).write_bytes(raw)
+            row.update(source_fixture_sha256=hashlib.sha256(raw).hexdigest(),
+                atomic_build_status="SIGNED_ATOMIC_PACKET_BUILT",
+                simulation_status="SIGNED_SIMULATION_NOT_VERIFIED",
+                signed_transaction_signature="terminal-test",signed_exact_input_base_units=100,
+                venues=["orca","raydium_cpmm","meteora_damm_v2"],
+                signed_exact_input_attempts=[{"amount_base_units":100,"status":"RECEIPT_RETURNED"}])
+            receipt={"recorded_rejected_positive_response":{"test":True},"signed_transaction_signature":"terminal-test"}
+            path=root/("receipt-"+row["id"]+".json");path.write_text(json.dumps(receipt))
+            with patch("arb.m5_three_hop_atomic_inventory.recorded_positive_failure",
+                    return_value=ValueError("signed atomic simulation failed: {'InstructionError': [2, {'Custom': 6002}]}")):
+                result=audit_final_rejected_receipts(root,{"routes":[row]})
+                self.assertEqual(result[0]["signature"],"terminal-test")
+                self.assertEqual(result[0]["source_slot"],42)
+                self.assertFalse(result[0]["broadcast"])
+                with self.assertRaises(ValueError):
+                    audit_final_rejected_receipts(root,{"routes":[row,{**row,"source_fixture_sha256":"bad"}]})
+                with self.assertRaisesRegex(ValueError,"duplicate"):
+                    audit_final_rejected_receipts(root,{"routes":[row,row]})
+
 if __name__=="__main__":unittest.main()

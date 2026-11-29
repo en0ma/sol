@@ -248,7 +248,9 @@ class EconomicCampaignTests(unittest.TestCase):
         result=audit_signature_partition(primary,economic)
         self.assertEqual(result["distinct_audited_packet_count"],32)
         self.assertFalse(result["net_profit_verified"])
-        for replay in ("p0","n9","r4"):
+        primary[0]["distinct_final_rejected_packet_signatures"]=["terminal"]
+        self.assertEqual(audit_signature_partition(primary,economic)["distinct_audited_packet_count"],33)
+        for replay in ("p0","n9","r4","terminal"):
             with self.assertRaisesRegex(ValueError,"reuses primary"):
                 audit_signature_partition(primary,{**economic,"packet_signatures":[replay,"en"]})
         bad=deepcopy(primary);bad[4]["distinct_packet_signatures"][0]="r3"

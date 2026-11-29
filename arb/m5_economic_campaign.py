@@ -755,24 +755,26 @@ def audit_signature_partition(primary_reports,economic_audit):
                 or len(items)!=len(set(items)) or (expected is not None and len(items)!=expected)):
             raise ValueError("invalid or duplicate audited signature inventory")
         return set(items)
-    accepted=set();rejected=set()
+    accepted=set();rejected=set();terminal=set()
     for report in primary_reports:
         count=report.get("verified")
         if type(count) is not int or not 0<=count<=14 or report.get("independently_audited")!=count:
             raise ValueError("primary independently audited count differs")
         a=signatures(report.get("distinct_packet_signatures"),2*count)
         r=signatures(report.get("distinct_rejected_retry_packet_signatures"))
-        if a&r or (accepted|rejected)&(a|r):
+        t=signatures(report.get("distinct_final_rejected_packet_signatures",[]))
+        if a&r or (a|r)&t or (accepted|rejected|terminal)&(a|r|t):
             raise ValueError("duplicate packet between primary audit shards")
-        accepted.update(a);rejected.update(r)
+        accepted.update(a);rejected.update(r);terminal.update(t)
     count=economic_audit.get("independently_accepted")
     if type(count) is not int or count<0:
         raise ValueError("invalid independent economic accepted count")
     economic=signatures(economic_audit.get("packet_signatures"),2*count)
-    if economic&(accepted|rejected):
+    if economic&(accepted|rejected|terminal):
         raise ValueError("economic packet reuses primary signature")
     return {"status":"PRIMARY_AND_ECONOMIC_SIGNATURE_PARTITION_RECHECKED",
         "primary_accepted_packet_count":len(accepted),"primary_rejected_retry_packet_count":len(rejected),
-        "economic_accepted_packet_count":len(economic),"distinct_audited_packet_count":len(accepted|rejected|economic),
+        "primary_final_rejected_packet_count":len(terminal),
+        "economic_accepted_packet_count":len(economic),"distinct_audited_packet_count":len(accepted|rejected|terminal|economic),
         "primary_and_economic_routes_counted_separately":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

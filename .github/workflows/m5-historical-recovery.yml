@@ -88,3 +88,44 @@ jobs:
             ${{ runner.temp }}/historical-replay/
             ${{ runner.temp }}/historical-offline.log
           if-no-files-found: error
+
+  verify-historical-partition:
+    needs: historical-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          pattern: m5-three-hop-metrics-*
+          path: ${{ runner.temp }}/metrics
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m5-historical-recovery-*
+          path: ${{ runner.temp }}/replays
+          merge-multiple: false
+      - name: Independently reconcile historical replay artifact partitions
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_historical_recovery import aggregate_replays,write_json
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=aggregate_replays(root/"original/three-hop-inventory.json",root/"metrics",root/"replays")
+          write_json(root/"historical-recovery-global-audit.json",report)
+          print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-historical-recovery-global-audit
+          path: ${{ runner.temp }}/historical-recovery-global-audit.json
+          if-no-files-found: error
