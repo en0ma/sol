@@ -95,6 +95,35 @@ class AuthenticatedSourceMintFeeConversionTests(unittest.TestCase):
             self.assertFalse(conversion["paid_fee_verified"])
             self.assertFalse(conversion["broadcast"])
 
+    def test_source_fee_acquisition_scenario_never_scales_dust_or_credits_excess(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import source_fee_acquisition_scenario
+        fixture={"route_mints":["RAY",WSOL,"RAY"],"state_accounts_observed_slot":42,
+                 "state_account_manifest_sha256":"x"*64,**SAFE}
+        rows=[{"venue":"meteora_damm_v2","address":"p0"}]
+        clock={"clock":{"unix_timestamp":100}}
+        def quote(f,*,leg_index,amount_in,observed_unix):
+            self.assertEqual(leg_index,0)
+            return {"venue":"meteora_damm_v2","pool":"p0","source_slot":42,
+                "quote_status":"BLOCKED" if amount_in==1 else "SOURCE_BOUND_INDICATIVE",
+                "predicted_output_base_units":None if amount_in==1 else amount_in*1000,**SAFE}
+        kw=dict(start_mint="RAY",source_slot=42,fee_lamports=5000,observed_unix=100)
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+             "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+             "arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+             "arb.m5_economic_campaign.source_size_grid",return_value={"additional_size_bound_base_units":100}),patch(
+             "arb.fixture_all_venue_signed_quotes.quote_leg",side_effect=quote):
+            result=source_fee_acquisition_scenario(fixture,**kw)
+            self.assertEqual(result["modeled_start_mint_fee_units"],10)
+            self.assertEqual(result["modeled_acquired_lamports"],10000)
+            self.assertEqual(result["extra_lamports_not_credited"],5000)
+            self.assertFalse(result["minimum_cost_verified"])
+            self.assertFalse(result["additional_swap_cost_included"])
+            self.assertIsNone(result["samples"][0]["output_lamports"])
+            self.assertIsNone(source_fee_acquisition_scenario(fixture,**{**kw,"fee_lamports":1000000}))
+            with self.assertRaises(ValueError):
+                source_fee_acquisition_scenario(fixture,**{**kw,"source_slot":43})
+
     def test_cross_slot_fee_conversion_rejected(self):
         fixture={"route_mints":["RAY",WSOL,"RAY"],
                  "state_accounts_observed_slot":41,**SAFE}

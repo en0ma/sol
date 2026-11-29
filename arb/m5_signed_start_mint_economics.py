@@ -7,6 +7,72 @@ start-mint costs require an independently authenticated conversion quote.
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 WSOL="So11111111111111111111111111111111111111112"
 
+def source_fee_acquisition_scenario(fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
+    """Quote retained forward start-mint -> WSOL for a separate fee scenario.
+
+    A successful probe pays whole start-mint units for at least the
+    requested WSOL. Never rescale a dust quote, assume a reciprocal rate,
+    claim minimum cost, or attach extra swaps to the arbitrage packet.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.fixture_all_venue_signed_quotes import quote_leg
+    from arb.m5_source_indicative_route_chain import source_model_output
+    from arb.m5_economic_campaign import source_size_grid
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    verify(fixture)
+    if (any(fixture.get(k) is not False for k in SAFE)
+            or type(fee_lamports) is not int or not 0<fee_lamports<2**64
+            or fixture.get("state_accounts_observed_slot")!=source_slot
+            or fixture.get("route_mints",[])[:2]!=[start_mint,WSOL]
+            or start_mint==WSOL):
+        raise ValueError("invalid direct source fee acquisition identity")
+    clock=contextual_pricing_clock(fixture)
+    if clock is None or clock["clock"]["unix_timestamp"]!=observed_unix:
+        return None
+    row=extract_pool_states(fixture)[0]
+    sizing=source_size_grid(fixture)
+    upper=sizing["additional_size_bound_base_units"]
+    if upper<1:
+        return None
+    amounts=sorted({min(upper,10**i) for i in range(9)}|{upper})
+    samples=[]
+    for amount in amounts:
+        try:
+            q=quote_leg(fixture,leg_index=0,amount_in=amount,observed_unix=observed_unix)
+        except (RuntimeError,OSError) as exc:
+            samples.append({"amount":amount,"status":"NATIVE_RUNTIME_UNAVAILABLE",
+                "error_class":type(exc).__name__,"output_lamports":None})
+            continue
+        if (not isinstance(q,dict) or any(q.get(k) is not False for k in SAFE)
+                or q.get("source_slot")!=source_slot or q.get("venue")!=row["venue"]
+                or q.get("pool")!=row["address"]):
+            raise ValueError("fee acquisition native quote identity differs")
+        status,output,modeled=source_model_output(fixture,row,0,amount,observed_unix,q,
+            allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+        if status!="SOURCE_BOUND_INDICATIVE" and not modeled:
+            samples.append({"amount":amount,"status":"SOURCE_NATIVE_QUOTE_BLOCKED",
+                "output_lamports":None})
+            continue
+        if type(output) is not int or not 0<output<2**64:
+            raise ValueError("fee acquisition native amount invalid")
+        samples.append({"amount":amount,"status":"SOURCE_NATIVE_FEE_ACQUISITION_MODEL_ONLY",
+            "output_lamports":output,"quote_status":status,
+            "uses_unverified_dynamic_fee_model":modeled})
+        if output>=fee_lamports:
+            return {"status":"SOURCE_NATIVE_START_MINT_FEE_ACQUISITION_SCENARIO_ONLY",
+                "source_slot":source_slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+                "start_mint":start_mint,"leg_index":0,"venue":row["venue"],"pool":row["address"],
+                "pricing_clock":clock,"source_fee_lamports":fee_lamports,
+                "modeled_start_mint_fee_units":amount,"modeled_acquired_lamports":output,
+                "extra_lamports_not_credited":output-fee_lamports,
+                "input_bound_base_units":upper,"samples":samples,
+                "minimum_cost_verified":False,"additional_swap_cost_included":False,
+                "conversion_is_guaranteed_upper_bound":False,
+                "protocol_exact_verified":False,"paid_fee_verified":False,**SAFE}
+    return None
+
+
 def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix,
                                  supplemental_only=False):
     """Model a fee-denominated exact-input conversion on the captured forward path.
