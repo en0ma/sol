@@ -14,6 +14,96 @@ SAFE = {"actionable": False, "broadcast": False, "live_execution_approved": Fals
 WSOL = "So11111111111111111111111111111111111111112"
 GRID = (10000, 30000, 100000, 300000, 1000000, 3000000, 10000000, 30000000)
 BASE = 100000
+SIZE_GRID_POLICY = "SOURCE_MINT_DECIMALS_AND_INPUT_VAULT_V1"
+
+
+def denominated_amounts(decimals, input_vault_base_units):
+    """Extend historical raw controls by source-denominated integer probes.
+
+    The additional sizes are nominal token quantities, NOT comparable USD
+    notionals. The one-percent input vault research bound is a sampling
+    heuristic, not executable capacity or an inventory/pool-count limit.
+    Keep the existing eight controls unchanged for historical comparison.
+    """
+    if (type(decimals) is not int or not 0<=decimals<=255
+            or type(input_vault_base_units) is not int
+            or not 0<input_vault_base_units<2**64):
+        raise ValueError("invalid source-denominated size inputs")
+    scale=10**decimals
+    upper=min(input_vault_base_units//100,2**64-1)
+    extras={scale//1000,scale//100,scale//10,scale,3*scale,
+            10*scale,30*scale,100*scale}
+    return sorted(set(GRID)|{v for v in extras if 0<v<=upper})
+
+
+def source_size_grid(fixture):
+    """Read classic SPL mint decimals and a bound from original vault bytes."""
+    import base64
+    from arb.source_snapshot_manifest import verify
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.fixture_pool_fundamentals import VAULTS
+    from arb.token_vaults import TOKEN_PROGRAM,decode_token_account
+    verify(fixture)
+    if any(fixture.get(k) is not False for k in SAFE):
+        raise ValueError("unsafe source economic sizing fixture")
+    rows=extract_pool_states(fixture)
+    mint=fixture["route_mints"][0]; first=rows[0]
+    if mint not in first["mints"]:
+        raise ValueError("source size mint differs from first pool")
+    accounts=fixture["accounts"]; inventory=set(fixture["state_account_addresses"])
+    def token_bytes(address):
+        account=accounts.get(address)
+        if (address not in inventory or not isinstance(account,dict)
+                or account.get("owner")!=TOKEN_PROGRAM or account.get("executable") is not False):
+            raise ValueError("source size token account absent or owner mismatch")
+        data=account.get("data")
+        if not isinstance(data,list) or len(data)!=2 or data[1]!="base64":
+            raise ValueError("source size token encoding mismatch")
+        return base64.b64decode(data[0],validate=True)
+    raw=token_bytes(mint)
+    # Classic SPL Mint layout: COption<Pubkey>, supply u64, decimals u8,
+    # initialized bool, COption<Pubkey>. Token-2022 is deliberately excluded.
+    if (len(raw)!=82 or raw[45]!=1
+            or int.from_bytes(raw[:4],"little") not in (0,1)
+            or int.from_bytes(raw[46:50],"little") not in (0,1)):
+        raise ValueError("source sizing requires initialized classic SPL mint")
+    decimals=raw[44]
+    if mint==WSOL and decimals!=9:
+        raise ValueError("wrapped SOL mint decimals mismatch")
+    state=first["decoded_pool_state"]
+    vault=state[VAULTS[first["venue"]][first["mints"].index(mint)]]
+    reserve=decode_token_account(token_bytes(vault))
+    if reserve["mint"]!=mint:
+        raise ValueError("source sizing vault mint mismatch")
+    balance=reserve["amount_base_units"]
+    amounts=denominated_amounts(decimals,balance)
+    return {"policy":SIZE_GRID_POLICY,"start_mint":mint,
+            "source_slot":fixture["state_accounts_observed_slot"],
+            "manifest_sha256":fixture["state_account_manifest_sha256"],
+            "first_venue":first["venue"],"first_pool":first["address"],
+            "input_vault":vault,"input_vault_base_units":balance,"mint_decimals":decimals,
+            "additional_size_bound_base_units":min(balance//100,2**64-1),
+            "amounts":amounts,"liquidity_bound_verified":False,**SAFE}
+
+
+def expected_size_grid(row):
+    """Validate the plan metadata; the independent audit rederives from bytes."""
+    grid=row.get("size_grid")
+    if grid is None:
+        return list(GRID)
+    if (not isinstance(grid,dict) or grid.get("policy")!=SIZE_GRID_POLICY
+            or any(grid.get(k) is not False for k in (*SAFE,"liquidity_bound_verified"))
+            or any(grid.get(k)!=row.get(k) for k in ("start_mint","source_slot","manifest_sha256"))
+            or not isinstance(row.get("legs"),list) or not row["legs"]
+            or grid.get("first_pool")!=row["legs"][0]["pool"]
+            or grid.get("first_venue")!=row["legs"][0]["venue"]
+            or not isinstance(grid.get("input_vault"),str) or not grid["input_vault"]):
+        raise ValueError("economic source size grid identity mismatch")
+    expected=denominated_amounts(grid.get("mint_decimals"),grid.get("input_vault_base_units"))
+    if (grid.get("amounts")!=expected
+            or grid.get("additional_size_bound_base_units")!=min(grid["input_vault_base_units"]//100,2**64-1)):
+        raise ValueError("economic source size grid arithmetic mismatch")
+    return expected
 
 
 def identity(legs):
@@ -109,6 +199,7 @@ def rank_positive(rows):
         plan = r.get("size_plan")
         if plan is None:
             continue
+        expected_grid=expected_size_grid(r)
         if (plan.get("status") != "PRIMARY_CONTEXTUAL_SIZE_RESEARCH_ONLY"
                 or any(plan.get(k) is not False for k in SAFE)
                 or any(plan.get(k) is not False for k in ("signed_results_used",
@@ -116,8 +207,8 @@ def rank_positive(rows):
                 or plan.get("start_mint") != r["start_mint"]
                 or plan.get("source_slot") != r["source_slot"]
                 or plan.get("manifest_sha256") != r["manifest_sha256"]
-                or plan.get("requested_input") != BASE or plan.get("grid") != list(GRID)
-                or [s.get("amount") for s in plan["samples"]] != list(GRID)):
+                or plan.get("requested_input") != BASE or plan.get("grid") != expected_grid
+                or [s.get("amount") for s in plan["samples"]] != expected_grid):
             raise ValueError("economic candidate size plan identity mismatch")
         positives = []
         for sample in plan["samples"]:
@@ -394,7 +485,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         f = _fixture(root,r)
         row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
         try:
-            row["size_plan"] = primary_economic_size_plan(f,amount_in=BASE,amounts=GRID)
+            row["size_grid"]=source_size_grid(f)
+            row["size_plan"] = primary_economic_size_plan(f,amount_in=BASE,amounts=row["size_grid"]["amounts"])
         except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
             row["pricing_error_class"] = type(exc).__name__
         rows.append(row)
@@ -412,8 +504,12 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if time.monotonic() >= deadline:
             break
         r = originals[candidate["id"]]; f = _fixture(root,r)
-        recorded = next(x["size_plan"] for x in rows if x["id"]==r["id"])
-        if primary_economic_size_plan(f,amount_in=BASE,amounts=GRID) != recorded:
+        priced=next(x for x in rows if x["id"]==r["id"])
+        grid=source_size_grid(f)
+        if grid!=priced["size_grid"]:
+            raise ValueError("economic source size grid differs on independent recomputation")
+        recorded=priced["size_plan"]
+        if primary_economic_size_plan(f,amount_in=BASE,amounts=grid["amounts"]) != recorded:
             raise ValueError("economic size plan differs on independent recomputation")
         amount = candidate["amount"]
         attempt = {**candidate,"status":"SIGNED_PREPARATION_BLOCKED","net_profit_verified":False, **SAFE}

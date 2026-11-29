@@ -136,4 +136,46 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):cycles(pools,anchors=["A","B"],anchor_order=["B"],
                          per_anchor=True)
 
+    def test_source_decimal_grid_keeps_controls_and_bounds_additions(self):
+        from arb.m5_economic_campaign import denominated_amounts
+        sizes=denominated_amounts(9,100_000_000_000)
+        self.assertTrue(set(GRID)<=set(sizes))
+        self.assertIn(1_000_000_000,sizes)
+        self.assertNotIn(10_000_000_000,sizes)
+        self.assertLessEqual(len(sizes),16)
+        self.assertEqual(denominated_amounts(255,100),list(GRID))
+        for decimals,balance in ((True,100),(9,True),(256,100),(9,0)):
+            with self.assertRaises(ValueError):denominated_amounts(decimals,balance)
+
+    def test_source_grid_uses_mint_bytes_and_first_vault(self):
+        import base64
+        from unittest.mock import patch
+        from solders.pubkey import Pubkey
+        from arb.token_vaults import TOKEN_PROGRAM
+        from arb.source_snapshot_manifest import digest
+        from arb.m5_economic_campaign import source_size_grid,expected_size_grid
+        a,b,vault,pool=[str(Pubkey.new_unique()) for _ in range(4)]
+        mint_data=bytearray(82);mint_data[44]=9;mint_data[45]=1
+        token=bytearray(165);token[:32]=bytes(Pubkey.from_string(a))
+        token[64:72]=(100_000_000_000).to_bytes(8,"little");token[108]=1
+        def account(raw):
+            return {"owner":TOKEN_PROGRAM,"executable":False,
+                    "data":[base64.b64encode(raw).decode(),"base64"]}
+        accounts={a:account(mint_data),vault:account(token)};keys=list(accounts)
+        fixture={"accounts":accounts,"state_account_addresses":keys,"state_account_count":2,
+                 "state_accounts_observed_slot":42,"state_account_manifest_sha256":digest(accounts,keys,42),
+                 "route_mints":[a,b,a],**SAFE}
+        first={"venue":"orca","address":pool,"mints":[a,b],"decoded_pool_state":{"token_vault_a":vault}}
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=[first]):
+            grid=source_size_grid(fixture)
+            r={"start_mint":a,"source_slot":42,"manifest_sha256":fixture["state_account_manifest_sha256"],
+               "legs":[{"venue":"orca","pool":pool}],"size_grid":grid}
+            self.assertEqual(expected_size_grid(r),grid["amounts"])
+            self.assertIn(1_000_000_000,grid["amounts"])
+            altered={**grid,"mint_decimals":6}
+            with self.assertRaises(ValueError):expected_size_grid({**r,"size_grid":altered})
+            accounts[vault]["owner"]="not-token"
+            fixture["state_account_manifest_sha256"]=digest(accounts,keys,42)
+            with self.assertRaises(ValueError):source_size_grid(fixture)
+
 if __name__=="__main__":unittest.main()
