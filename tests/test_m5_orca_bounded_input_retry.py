@@ -524,6 +524,33 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         self.assertEqual(result["routes"][0]["simulation_status"],
                          "NOT_ATTEMPTED_OR_ABORTED_DURING_PREPARATION")
 
+    def test_damm_price_range_recovery_only_native_complete_smaller_sizes(self):
+        from arb.meteora_damm_v2_native_quote import source_range_size_plan
+        from arb.m5_three_hop_atomic_inventory import first_leg_source_size_plan,SAFE
+        fixture={"route_venues":["meteora_damm_v2","orca","raydium_cpmm"],
+                 "route_pool_addresses":["p","q","r"],"route_mints":["A","B","C","A"],
+                 "accounts":{"p":{}},"state_account_manifest_sha256":"x"*64,**SAFE}
+        rows=[{"venue":"meteora_damm_v2","address":"p","mints":["A","B"],"snapshot_slot":42}]
+        clock={"clock":{"unix_timestamp":100,"slot":42}}
+        error=ValueError("signed prefix simulation failed: {'InstructionError': [0, {'Custom': 6015}]}; Error Code: PriceRangeViolation. Error Number: 6015.")
+        def quote(account,*,amount_in,**kw):
+            if amount_in>=1000:
+                raise ValueError("PriceRangeViolation 6015")
+            return {"amount_in":amount_in,"amount_out":amount_in*2}
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+            "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.meteora_damm_v2_native_quote.quote_pool_account",side_effect=quote) as sdk:
+            plan=first_leg_source_size_plan(fixture,error,100000)
+            self.assertEqual(plan["candidate_amounts"],[100,10])
+            self.assertEqual([s["amount"] for s in plan["samples"]],[10000,1000,100,10])
+            self.assertFalse(plan["protocol_exact_verified"])
+            self.assertEqual(sdk.call_count,4)
+            self.assertIsNone(first_leg_source_size_plan(fixture,ValueError(str(error).replace("PriceRangeViolation","other")),100000))
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+            "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.meteora_damm_v2_native_quote.quote_pool_account",side_effect=ValueError("PriceRangeViolation 6015")):
+            self.assertEqual(source_range_size_plan(fixture,amount_in=100000)["candidate_amounts"],[])
+
     def test_source_damm_dust_sizes_use_real_price_and_bounded_reserve(self):
         from arb.meteora_damm_v2_native_quote import bounded_dust_input_candidates
         # Primary #310 source-05, slot 474981954, C2C8RFRL pool.

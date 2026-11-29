@@ -101,3 +101,50 @@ def source_dust_size_plan(fixture,*,amount_in):
         "input_mint":mint,"input_base_units":amount_in,"input_vault":vault,
         "input_vault_base_units":reserve["amount_base_units"],"sqrt_price":str(state["sqrt_price"]),
         "candidate_amounts":candidates,"protocol_exact_verified":False,**safe}
+
+
+def source_range_size_plan(fixture,*,amount_in):
+    """Probe smaller inputs through the pinned native SDK, not a new curve.
+
+    Intended for an observed first-leg PriceRangeViolation (6015).
+    No assumed liquidity beyond the captured pool, no binary search across
+    a potentially nonmonotonic dust/fee boundary, and no larger trial.
+    """
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+    if (type(amount_in) is not int or not 0<amount_in<2**64
+            or any(fixture.get(k) is not False for k in safe)):
+        raise ValueError("invalid DAMM price-range research input")
+    rows=extract_pool_states(fixture)
+    if not rows or rows[0]["venue"]!="meteora_damm_v2":
+        raise ValueError("first-leg authenticated DAMM source required")
+    row=rows[0];pool=row["address"];mint=fixture["route_mints"][0]
+    if mint not in row["mints"]:
+        raise ValueError("DAMM range-sizing mint mismatch")
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        raise ValueError("DAMM range sizing requires contextual source Clock")
+    timestamp=clock["clock"]["unix_timestamp"];slot=clock["clock"]["slot"]
+    samples=[];candidates=[]
+    for amount in dict.fromkeys(amount_in//f for f in (10,100,1000,10000)):
+        if not 0<amount<amount_in:
+            continue
+        try:
+            quote=quote_pool_account(fixture["accounts"][pool],mint_in=mint,
+                amount_in=amount,fork_unix_timestamp=timestamp,fork_clock_slot=slot)
+        except ValueError as exc:
+            # A native rejection is not evidence of a usable amount.
+            reason="PRICE_RANGE_VIOLATION" if "PriceRangeViolation" in str(exc) and "6015" in str(exc) else "NATIVE_QUOTE_UNAVAILABLE_OR_BLOCKED"
+            samples.append({"amount":amount,"status":reason,"output":None})
+            continue
+        output=quote["amount_out"]
+        if type(output) is not int or not 0<output<2**64 or quote["amount_in"]!=amount:
+            raise ValueError("DAMM range quote amount mismatch")
+        samples.append({"amount":amount,"status":"OFFICIAL_NATIVE_MODEL_ONLY","output":output})
+        candidates.append(amount)
+    return {"status":"SOURCE_DAMM_RANGE_SIZE_HINT_ONLY","pool":pool,
+        "source_slot":row["snapshot_slot"],"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "input_mint":mint,"input_base_units":amount_in,"pricing_clock":clock,
+        "samples":samples,"candidate_amounts":candidates[:3],
+        "protocol_exact_verified":False,**safe}
