@@ -237,6 +237,32 @@ class EconomicCampaignTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"receipt inventory"):
                     audit_economic_campaign(root,primary_rows=[],results_directory=results)
 
+    def test_economic_rejected_packet_binding_and_signature_partition(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import audit_economic_rejected_packet,reserve_economic_rejected_signature
+        original={"source_slot":42,"manifest_sha256":"x"*64,"start_mint":"A",
+            "legs":[{"venue":"orca","pool":"p","input":"A","output":"B"},
+                    {"venue":"raydium_cpmm","pool":"q","input":"B","output":"A"}]}
+        fixture={"route_mints":["A","B","A"],"route_pool_addresses":["p","q"],
+                 "route_venues":["orca","raydium_cpmm"]}
+        receipt={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,
+                 "signed_transaction_signature":"rejected",**SAFE}
+        error=ValueError("signed atomic simulation failed: {'InstructionError': [1, {'Custom': 2505}]}")
+        with patch("arb.m5_three_hop_atomic_inventory.recorded_positive_failure",return_value=error):
+            evidence=audit_economic_rejected_packet(receipt,fixture,original,100)
+            self.assertEqual(evidence["failure"]["program_error_code"],2505)
+            self.assertEqual(evidence["signature"],"rejected")
+            self.assertFalse(evidence["independent_svm_replay"])
+            with self.assertRaises(ValueError):audit_economic_rejected_packet(receipt,{**fixture,"route_pool_addresses":["q","p"]},original,100)
+            with self.assertRaises(ValueError):audit_economic_rejected_packet({**receipt,"state_accounts_observed_slot":43},fixture,original,100)
+        seen=set()
+        reserve_economic_rejected_signature(evidence,set(),seen)
+        self.assertEqual(seen,{"rejected"})
+        with self.assertRaises(ValueError):reserve_economic_rejected_signature(evidence,set(),seen)
+        with self.assertRaises(ValueError):reserve_economic_rejected_signature(evidence,{"rejected"},set())
+        with patch("arb.m5_three_hop_atomic_inventory.recorded_positive_failure",return_value=None):
+            self.assertIsNone(audit_economic_rejected_packet(receipt,fixture,original,100))
+
     def test_cross_campaign_signature_partition_rejects_replay(self):
         from arb.m5_economic_campaign import audit_signature_partition
         primary=[dict(shard=i,verified=1,independently_audited=1,
@@ -250,6 +276,10 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertFalse(result["net_profit_verified"])
         primary[0]["distinct_final_rejected_packet_signatures"]=["terminal"]
         self.assertEqual(audit_signature_partition(primary,economic)["distinct_audited_packet_count"],33)
+        economic["rejected_packet_signatures"]=["er"]
+        self.assertEqual(audit_signature_partition(primary,economic)["distinct_audited_packet_count"],34)
+        with self.assertRaisesRegex(ValueError,"reuses rejected"):audit_signature_partition(primary,{**economic,"rejected_packet_signatures":["ep"]})
+        with self.assertRaisesRegex(ValueError,"reuses primary"):audit_signature_partition(primary,{**economic,"rejected_packet_signatures":["r0"]})
         for replay in ("p0","n9","r4","terminal"):
             with self.assertRaisesRegex(ValueError,"reuses primary"):
                 audit_signature_partition(primary,{**economic,"packet_signatures":[replay,"en"]})
