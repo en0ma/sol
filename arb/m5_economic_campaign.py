@@ -152,6 +152,104 @@ def expected_size_grid(row):
     return expected
 
 
+REFINEMENT_POLICY="POSITIVE_GROSS_NEIGHBOR_INTERVAL_V1"
+
+
+def refinement_amounts(base_samples,*,upper):
+    """Bounded extra samples, not a monotonicity or profitability assumption.
+
+    Use observed positive gross sizes and adjacent intervals only. Rank
+    seeds within one starting mint. Never compare gross across currencies
+    or treat an unknown fee as zero. Preserve every original grid size.
+    """
+    if (type(upper) is not int or not 0<=upper<2**64
+            or not isinstance(base_samples,list) or not 1<=len(base_samples)<=16
+            or any(not isinstance(s,dict) or type(s.get("amount")) is not int
+                   or not 0<s["amount"]<2**64 for s in base_samples)):
+        raise ValueError("invalid economic refinement input")
+    amounts=[s["amount"] for s in base_samples]
+    if amounts!=sorted(set(amounts)):
+        raise ValueError("invalid economic refinement grid order")
+    seeds=[]
+    for i,s in enumerate(base_samples):
+        gross=s.get("gross")
+        if (s.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                and type(gross) is int and gross>0 and s["amount"]<=upper):
+            seeds.append((i,gross))
+    seeds.sort(key=lambda item:(-item[1],amounts[item[0]]))
+    chosen=[]
+    original=set(amounts)
+    for i,_ in seeds:
+        size=amounts[i]
+        lo=amounts[i-1] if i else max(1,size//4)
+        hi=min(upper,amounts[i+1] if i+1<len(amounts) else size*4)
+        # Integer midpoints and quarter points on either side of each
+        # observed gross-positive size; do not extrapolate beyond upper.
+        for a,b in ((lo,size),(size,hi)):
+            if a>=b:
+                continue
+            for numerator in (2,1,3):
+                n=a+(b-a)*numerator//4
+                if 0<n<=upper and n not in original and n not in chosen:
+                    chosen.append(n)
+                    if len(chosen)==8:
+                        return sorted(chosen)
+    return sorted(chosen)
+
+
+def refinement_metadata(base_samples,upper):
+    return {"policy":REFINEMENT_POLICY,"base_grid":[s["amount"] for s in base_samples],
+        "additional_amounts":refinement_amounts(base_samples,upper=upper),
+        "upper_input_base_units":upper,"interpolated_prices_used":False,
+        "liquidity_bound_verified":False,**SAFE}
+
+
+def economic_size_plan(fixture,grid):
+    """Independently price extra sizes; keep all original observations."""
+    from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+    base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"])
+    meta=refinement_metadata(base["samples"],grid["additional_size_bound_base_units"])
+    extras=meta["additional_amounts"]
+    if not extras:
+        return base,None
+    refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}))
+    if any(refined.get(k)!=base.get(k) for k in ("source_slot","manifest_sha256","start_mint",
+            "pricing_clock","requested_input","status",*SAFE)):
+        raise ValueError("refined economic plan source identity differs")
+    base_control=next(s for s in base["samples"] if s["amount"]==BASE)
+    new_control=next(s for s in refined["samples"] if s["amount"]==BASE)
+    if base_control!=new_control:
+        raise ValueError("refined economic control differs on repricing")
+    samples=sorted([*base["samples"],*(s for s in refined["samples"] if s["amount"]!=BASE)],
+                   key=lambda s:s["amount"])
+    positive=[s for s in samples if type(s["estimated_net"]) is int and s["estimated_net"]>0]
+    best=max(positive,key=lambda s:(s["estimated_net"],s["amount"]==BASE,-s["amount"])) if positive else None
+    plan={**base,"grid":[s["amount"] for s in samples],"samples":samples,
+        "positive_estimated_net_samples":len(positive),
+        "initial_signed_input":best["amount"] if best else BASE,
+        "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
+    return plan,meta
+
+
+def validate_refined_grid(row,base_grid):
+    plan=row["size_plan"]
+    meta=row.get("size_refinement")
+    if meta is None:
+        return base_grid
+    if row.get("size_grid") is None:
+        raise ValueError("refined plan lacks original source sizing bound")
+    samples=plan.get("samples")
+    if not isinstance(samples,list):
+        raise ValueError("invalid refined sample inventory")
+    original=[s for s in samples if s.get("amount") in base_grid]
+    if [s["amount"] for s in original]!=base_grid:
+        raise ValueError("refined plan lacks original grid coverage")
+    expected=refinement_metadata(original,row["size_grid"]["additional_size_bound_base_units"])
+    if meta!=expected or not expected["additional_amounts"]:
+        raise ValueError("economic refinement selection differs")
+    return sorted([*base_grid,*expected["additional_amounts"]])
+
+
 def identity(legs):
     return tuple((l["venue"], l["pool"], l["input"], l["output"]) for l in legs)
 
@@ -245,7 +343,7 @@ def rank_positive(rows):
         plan = r.get("size_plan")
         if plan is None:
             continue
-        expected_grid=expected_size_grid(r)
+        expected_grid=validate_refined_grid(r,expected_size_grid(r))
         if (plan.get("status") != "PRIMARY_CONTEXTUAL_SIZE_RESEARCH_ONLY"
                 or any(plan.get(k) is not False for k in SAFE)
                 or any(plan.get(k) is not False for k in ("signed_results_used",
@@ -621,7 +719,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
         try:
             row["size_grid"]=source_size_grid(f)
-            row["size_plan"] = primary_economic_size_plan(f,amount_in=BASE,amounts=row["size_grid"]["amounts"])
+            row["size_plan"],refinement=economic_size_plan(f,row["size_grid"])
+            if refinement is not None:
+                row["size_refinement"]=refinement
         except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
             row["pricing_error_class"] = type(exc).__name__
         rows.append(row)
@@ -649,7 +749,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if grid!=priced["size_grid"]:
             raise ValueError("economic source size grid differs on independent recomputation")
         recorded=priced["size_plan"]
-        if primary_economic_size_plan(f,amount_in=BASE,amounts=grid["amounts"]) != recorded:
+        plan,refinement=economic_size_plan(f,grid)
+        if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic size plan differs on independent recomputation")
         amount = candidate["amount"]
         attempt = {**candidate,"status":"SIGNED_PREPARATION_BLOCKED","net_profit_verified":False, **SAFE}
@@ -777,8 +878,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         grid=source_size_grid(f)
         if grid!=priced.get("size_grid"):
             raise ValueError("economic independently derived size grid differs")
-        plan=primary_economic_size_plan(f,amount_in=BASE,amounts=grid["amounts"])
-        if plan!=recorded:
+        plan,refinement=economic_size_plan(f,grid)
+        if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic independently recomputed native size plan differs")
         plans+=1
     seen=set();rejected_signatures=set();rejected_packet_evidence=[]

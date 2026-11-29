@@ -59,6 +59,43 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in ranked],["b","c","a"])
         self.assertEqual(ranked[0]["amount"],300000)
 
+    def test_refinement_retains_base_samples_and_ranks_only_costed_net(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import (economic_size_plan,refinement_amounts,
+            validate_refined_grid,denominated_amounts,SIZE_GRID_POLICY)
+        grid={"amounts":list(GRID),"additional_size_bound_base_units":150000}
+        orig=row("a","A",-1)["size_plan"]
+        for s in orig["samples"]:
+            if s["amount"]==BASE:
+                s.update(output=BASE+321,gross=321,estimated_message_fee=35879,estimated_net=-35558)
+            else:
+                s.update(output=s["amount"]-1,gross=-1,estimated_message_fee=35879,estimated_net=-35880)
+        extra=refinement_amounts(orig["samples"],upper=150000)
+        self.assertTrue(extra)
+        self.assertLessEqual(len(extra),8)
+        self.assertTrue(all(a<=150000 and a not in GRID for a in extra))
+        def price(fixture,*,amount_in,amounts):
+            if amounts==list(GRID):
+                return deepcopy(orig)
+            p=deepcopy(orig)
+            p["grid"]=amounts
+            p["samples"]=[deepcopy(next(s for s in orig["samples"] if s["amount"]==BASE))
+                if a==BASE else dict(amount=a,status="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                    output=a+7,gross=7,estimated_message_fee=None,estimated_net=None,
+                    net_profit_verified=False,**SAFE) for a in amounts]
+            return p
+        with patch("arb.m5_source_indicative_route_chain.primary_economic_size_plan",side_effect=price):
+            plan,meta=economic_size_plan({},grid)
+        self.assertEqual([s for s in plan["samples"] if s["amount"] in GRID],orig["samples"])
+        self.assertEqual(plan["positive_estimated_net_samples"],0)
+        self.assertEqual(plan["initial_signed_input"],BASE)
+        r=row("a","A",-1)
+        r.update(size_grid=grid,size_plan=plan,size_refinement=meta)
+        self.assertEqual(validate_refined_grid(r,list(GRID)),sorted([*GRID,*extra]))
+        r["size_refinement"]["additional_amounts"].append(1)
+        with self.assertRaises(ValueError):validate_refined_grid(r,list(GRID))
+        self.assertEqual(refinement_amounts(orig["samples"],upper=0),[])
+
     def test_unknown_cost_never_positive(self):
         r=row("a","A",100)
         p=r["size_plan"]
