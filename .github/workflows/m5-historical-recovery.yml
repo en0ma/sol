@@ -6,6 +6,7 @@ on:
       - ".github/workflows/m5-historical-recovery.yml"
       - "arb/m5_historical_recovery.py"
       - "arb/meteora_damm_v2_native_quote.py"
+      - "arb/meteora_dlmm_source_bin_decoder.py"
       - "arb/m5_source_indicative_route_chain.py"
       - "arb/m5_three_hop_atomic_inventory.py"
   workflow_dispatch:

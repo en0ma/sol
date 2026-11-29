@@ -45,6 +45,20 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual({r["legs"][0]["input"] for r in selected if r["hops"]==2},{"A",WSOL})
         self.assertEqual(stats["primary_routes_excluded"],1)
 
+    def test_wsol_sample_all_precedes_other_starts_with_length_interleave(self):
+        def search(pools,**kw):
+            h=kw["max_hops"]
+            for m in (WSOL,"A","B"):
+                yield m,[route(m,h,str(h)+m+str(i)) for i in range(4)],{"stop_reason":None}
+        selected,stats=candidate_routes([],[],search=search,anchors=["A","B",WSOL],
+            deadline=1,now=lambda:0)
+        self.assertEqual(len(selected),60)
+        self.assertEqual([r["hops"] for r in selected[:20]],[2,3,4,5,6]*4)
+        self.assertTrue(all(r["start_mint"]==WSOL for r in selected[:20]))
+        self.assertEqual([r["start_mint"] for r in selected[20:30]],["A"]*5+["B"]*5)
+        self.assertIsNone(stats["candidate_pool_count_limit"])
+        self.assertEqual(stats["per_anchor_cycle_sample"],4)
+
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):

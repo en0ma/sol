@@ -363,6 +363,13 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
             groups[r["start_mint"]].append(r)
         order = sorted(groups, key=lambda m: (m != WSOL, m in known_starts, m))
         q = deque()
+        # The four-cycle per-anchor sample is already bounded. Preserve
+        # that budget but evaluate every directly denominated WSOL control
+        # before the much larger non-WSOL start population. Interleaving
+        # lengths below remains unchanged.
+        if WSOL in groups:
+            q.extend(groups[WSOL])
+            order.remove(WSOL)
         while order:
             following = []
             for mint in order:
@@ -378,6 +385,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
                 selected.append(q.popleft())
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
         "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
+        "capture_order":"ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
         "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
 
