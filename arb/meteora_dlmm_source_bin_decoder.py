@@ -426,6 +426,7 @@ def source_directional_mm_coverage(fixture, leg_index):
         "active_bin_id":state["active_id"],"array_indexes":[a["array_index"] for a in walk["arrays"]],
         "coverage_status":walk["coverage_status"],"bitmap_path_stop_reason":source.get("stop_reason"),
         "walked_bins":len(walk["bins"]),"funded_bins":cap["funded_bins"],
+        "verified_empty_arrays":walk["verified_empty_arrays"],
         "zero_fee_input_capacity":str(cap["zero_fee_input_capacity"]),
         "gross_output_capacity":str(cap["gross_output_capacity"]),
         "matching_orders_blocked":cap["matching_orders_blocked"],
@@ -434,12 +435,89 @@ def source_directional_mm_coverage(fixture, leg_index):
     return evidence,walk["bins"]
 
 
+def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limit_order_support):
+    """Model exactly draining one captured MM output unit, without overshoot.
+
+    Zero/max fee endpoint intersection cannot cover this integer boundary:
+    a positive output necessarily drains the whole retained output. Use
+    only the source-clock dynamic fee model and the ordinary bin engine.
+    This is a fragile modeled boundary, not protocol parity or executable
+    capacity; do not infer any remaining liquidity beyond the observed bin.
+    """
+    from arb.meteora_dlmm_bin_quote import quote_bins,DEN,Q
+    from arb.meteora_dlmm_source_fee_decoder import MAX_FEE_NUMERATOR
+    if (type(amount_in) is not int or not 0<amount_in<2**64
+            or type(fee_on_input) is not bool):
+        raise ValueError("invalid DLMM singleton boundary input")
+    coverage=directional_mm_capacity(bins,x_to_y=x_to_y,limit_order_support=limit_order_support)
+    if (not fee_on_input or coverage["matching_orders_blocked"]
+            or coverage["funded_bins"]!=1 or coverage["gross_output_capacity"]!=1):
+        return None
+    if (not isinstance(rates,list) or len(rates)!=len(bins)
+            or any(not isinstance(r,dict) or r.get("bin_id")!=b["bin_id"]
+                or type(r.get("effective_fee_rate")) is not int
+                or not 0<=r["effective_fee_rate"]<=MAX_FEE_NUMERATOR
+                for b,r in zip(bins,rates))):
+        raise ValueError("DLMM singleton dynamic fee trajectory mismatch")
+    output_key="amount_y" if x_to_y else "amount_x"
+    index=next(i for i,b in enumerate(bins) if b[output_key])
+    b=bins[index];rate=rates[index]["effective_fee_rate"];price=b["price_q64"]
+    net=(Q+price-1)//price if x_to_y else (price+Q-1)//Q
+    fee=(net*rate+DEN-rate-1)//(DEN-rate)
+    exact=net+fee
+    if not 0<exact<amount_in:
+        return None
+    enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]} for b,r in zip(bins,rates)]
+    try:
+        quote=quote_bins(amount_in=exact,swap_x_for_y=x_to_y,bins=enriched,
+            total_fee_rate=0,max_bins=len(enriched),fee_on_input=True,
+            limit_order_support=limit_order_support)
+    except ValueError:
+        return None
+    consumed=quote["bins_traversed"]
+    if (quote["exact_input_filled"] is not True or quote["amount_out"]!=1
+            or quote["fee_input_base_units"]!=fee or len(consumed)!=1
+            or consumed[0]["bin_id"]!=b["bin_id"]
+            or consumed[0]["gross_input_base_units"]!=exact
+            or consumed[0]["gross_output_base_units"]!=1):
+        raise ValueError("DLMM singleton boundary model reconciliation failed")
+    return {"amount":exact,"net_input":net,"fee_input":fee,"output":1,
+            "bin_id":b["bin_id"],"effective_fee_rate":rate,
+            "entire_retained_output_consumed":True,"protocol_exact_verified":False,**SAFE}
+
+
+def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm import decode
+    from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
+    if (evidence["gross_output_capacity"]!="1" or not evidence["fee_on_input"]
+            or evidence["matching_orders_blocked"]):
+        return None
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        return None
+    raw=base64.b64decode(fixture["accounts"][evidence["pool"]]["data"][0],validate=True)
+    state=decode(raw)
+    direction=evidence["input_is_x"]
+    schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
+        observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
+        visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=direction,
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"])
+    if schedule["fee_on_input"] is not True:
+        raise ValueError("DLMM singleton source fee denomination differs")
+    model=single_output_boundary_input(bins,schedule["rates"],amount_in=amount_in,
+        x_to_y=direction,fee_on_input=True,limit_order_support=evidence["limit_order_support"])
+    return None if model is None else {**model,"pricing_clock":clock}
+
+
 def source_directional_bin_size_plan(fixture, *, amount_in):
     """First-leg fallback when the old active-bin-only plan has no trial."""
     evidence,bins=source_directional_mm_coverage(fixture,0)
     candidates=directional_mm_input_candidates(bins,amount_in=amount_in,
         x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
         limit_order_support=evidence["limit_order_support"])
+    singleton=source_single_output_boundary(fixture,evidence,bins,amount_in=amount_in) if not candidates else None
     return {**evidence,"status":"SOURCE_DLMM_DIRECTIONAL_SIZE_HINT_ONLY",
-        "input_base_units":amount_in,"candidate_amounts":[c["amount"] for c in candidates],
-        "candidate_fee_endpoint_models":candidates}
+        "input_base_units":amount_in,"candidate_amounts":[c["amount"] for c in candidates]+
+            ([singleton["amount"]] if singleton is not None else []),
+        "candidate_fee_endpoint_models":candidates,"single_output_boundary_model":singleton}

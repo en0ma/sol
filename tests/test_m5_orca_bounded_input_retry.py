@@ -598,6 +598,27 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         self.assertEqual(bounded_dust_input_candidates(sqrt_price=price,input_is_a=False,
             amount_in=100000,input_vault_balance=14893286255086409),[])
 
+    def test_dlmm_single_output_boundary_requires_exact_source_fee(self):
+        from arb.meteora_dlmm_source_bin_decoder import single_output_boundary_input
+        # Historical #318 3H-29 captured gross directional output capacity=1,
+        # zero-fee input capacity=3786. This is a test vector matching that
+        # capacity; the chosen fee rate is synthetic, not observed parity.
+        b={"bin_id":-828,"price_q64":((1<<64)+3785)//3786,
+            "amount_x":1000000,"amount_y":1,"open_order_amount":0,
+            "processed_order_remaining_amount":0,"limit_order_ask_side":0}
+        rates=[{"bin_id":-828,"effective_fee_rate":10000000}]
+        kw=dict(amount_in=100000,x_to_y=True,fee_on_input=True,limit_order_support=True)
+        model=single_output_boundary_input([b],rates,**kw)
+        self.assertEqual(model["net_input"],3786)
+        self.assertEqual(model["amount"],3825)
+        self.assertEqual(model["output"],1)
+        self.assertTrue(model["entire_retained_output_consumed"])
+        self.assertFalse(model["protocol_exact_verified"])
+        self.assertIsNone(single_output_boundary_input([b],rates,**{**kw,"amount_in":3825}))
+        self.assertIsNone(single_output_boundary_input([b],rates,**{**kw,"fee_on_input":False}))
+        self.assertIsNone(single_output_boundary_input([{**b,"open_order_amount":1}],rates,**kw))
+        with self.assertRaises(ValueError):single_output_boundary_input([b],[{"bin_id":-829,"effective_fee_rate":1}],**kw)
+
     def test_source_dlmm_active_capacity_sizing(self):
         from arb.meteora_dlmm_source_bin_decoder import bounded_active_bin_input_candidates
         # Primary #310 source-35, active -904: five output units, no orders.
