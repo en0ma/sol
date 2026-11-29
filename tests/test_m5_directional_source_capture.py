@@ -55,6 +55,34 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
         self.assertIn("backward1", legacy)
         self.assertNotIn("oracle", forward)
 
+    def test_clock_recapture_never_combines_snapshots_or_relaxes_tolerance(self):
+        from arb.m5_four_to_six_source_capture import read_pricing_context
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR
+        keys=["p",CLOCK_SYSVAR]
+        def response(slot,delta,value):
+            raw=bytearray(40);raw[:8]=(slot+delta).to_bytes(8,"little")
+            raw[32:40]=(100).to_bytes(8,"little",signed=True)
+            return {"context":{"slot":slot},"value":[value,{"owner":"Sysvar1111111111111111111111111111111111111",
+                "executable":False,"data":[base64.b64encode(raw).decode(),"base64"]}]}
+        first=response(42,2,{"first":True})
+        second=response(43,1,{"second":True})
+        for next_value,expected,selected in ((second,second,True),
+                (response(43,2,{"new":True}),first,False),
+                (response(41,0,{"older":True}),first,False),
+                (response(43,1,None),first,False),
+                (RuntimeError("blocked"),first,False)):
+            with patch("arb.m5_four_to_six_source_capture.call",side_effect=[first,next_value]) as read:
+                k,result,fee,evidence=read_pricing_context(keys,None,required_addresses={"p"},
+                    read_accounts=lambda keys:read(keys))
+                self.assertEqual(result,expected)
+                self.assertEqual(evidence["recapture_selected"],selected)
+                self.assertFalse(evidence["mixed_context_bytes"])
+                self.assertEqual(read.call_count,2)
+        with patch("arb.m5_four_to_six_source_capture.call",return_value=second) as read:
+            self.assertEqual(read_pricing_context(keys,None,required_addresses={"p"},
+                read_accounts=lambda keys:read(keys))[1],second)
+            read.assert_called_once()
+
     def test_preflight_reuses_only_exact_fresh_exporter_proof(self):
         from arb.m5_four_to_six_source_capture import source_leg_preflight,SAFE
         leg={"venue":"orca","pool":"p","input":"A","output":"B"}

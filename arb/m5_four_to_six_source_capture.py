@@ -119,6 +119,54 @@ def source_leg_preflight(rpc,graph,leg):
     return proof,tuple(extras),aux
 
 
+def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts):
+    """Retry a divergent Clock once using an entirely new contextual read.
+
+    Preserve the existing route-only fallback, 100-key maximum and pricing
+    tolerance. Never borrow Clock bytes from a later RPC or replace a
+    subset of the original accounts. A second failed read is not a new
+    pricing observation; retain the first complete response unchanged.
+    """
+    from arb.m5_fee_conversion_source import read_contextual_accounts
+    from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,decode_source_clock_account
+    first=read_contextual_accounts(route_addresses,prepared,read_accounts=read_accounts)
+    keys,response,selected=first
+    def clock_delta(keys,response):
+        if CLOCK_SYSVAR not in keys:
+            return None
+        info=response["value"][keys.index(CLOCK_SYSVAR)]
+        if info is None:
+            return None
+        return decode_source_clock_account(info)["slot"]-response["context"]["slot"]
+    def intact(keys,response):
+        values=dict(zip(keys,response["value"]))
+        return all(isinstance(values.get(k),dict) for k in required_addresses)
+    delta=clock_delta(keys,response)
+    evidence={"status":"SOURCE_CONTEXT_CLOCK_NO_RECAPTURE","initial_slot":response["context"]["slot"],
+        "initial_clock_slot_delta":delta,"selected_slot":response["context"]["slot"],
+        "selected_clock_slot_delta":delta,"recapture_attempted":False,"recapture_selected":False,
+        "mixed_context_bytes":False,**SAFE}
+    if delta is None or delta in (0,1) or not intact(keys,response):
+        return (*first,evidence)
+    evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_BLOCKED",recapture_attempted=True)
+    try:
+        # Repeat the actual selected key inventory. If the fee path was
+        # already discarded, it is not reintroduced on the second read.
+        second=read_contextual_accounts(route_addresses,selected,read_accounts=read_accounts)
+        new_keys,new_response,new_selected=second
+        new_delta=clock_delta(new_keys,new_response)
+    except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+        evidence["recapture_diagnostic"]=str(exc)[:240]
+        return (*first,evidence)
+    evidence.update(recapture_slot=new_response["context"]["slot"],recapture_clock_slot_delta=new_delta)
+    if (new_delta not in (0,1) or not intact(new_keys,new_response)
+            or new_response["context"]["slot"]<response["context"]["slot"]):
+        return (*first,evidence)
+    evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED",recapture_selected=True,
+        selected_slot=new_response["context"]["slot"],selected_clock_slot_delta=new_delta)
+    return (*second,evidence)
+
+
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
             capture_context_clock=False,allow_sparse_orca=False):
     local_rpc_only(rpc)
@@ -219,8 +267,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             prefer_external=WSOL in mints,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
-    addresses,response,fee_prepared=read_contextual_accounts(
-        route_addresses,fee_prepared,
+    addresses,response,fee_prepared,clock_recapture=read_pricing_context(
+        route_addresses,fee_prepared,required_addresses=required_addresses,
         read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
             [keys,{"encoding":"base64","commitment":"confirmed"}]))
     slot=response.get("context",{}).get("slot")
@@ -313,6 +361,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             "rollback_failure_case_verified":False,**SAFE}
     if clock_proof is not None:
         result["contextual_source_clock"]=clock_proof
+        result["contextual_clock_recapture"]=clock_recapture
     verify(result)
     if allow_sparse_orca:
         from arb.whirlpool_ticks import verify_sparse_tick_fixture
