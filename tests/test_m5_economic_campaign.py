@@ -59,6 +59,19 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertIsNone(stats["candidate_pool_count_limit"])
         self.assertEqual(stats["per_anchor_cycle_sample"],4)
 
+    def test_unequal_wsol_counts_still_complete_global_first_phase(self):
+        def search(pools,**kw):
+            h=kw["max_hops"]
+            for m in ("A",WSOL):
+                count=4 if m==WSOL and h in (4,6) else 1
+                yield m,[route(m,h,str(h)+m+str(i)) for i in range(count)],{"stop_reason":None}
+        selected,stats=candidate_routes([],[],search=search,anchors=["A",WSOL],
+            deadline=1,now=lambda:0)
+        self.assertEqual([r["hops"] for r in selected[:11]],[2,3,4,5,6,4,6,4,6,4,6])
+        self.assertEqual([r["start_mint"] for r in selected], [WSOL]*11+["A"]*5)
+        self.assertEqual([r["hops"] for r in selected[11:]],[2,3,4,5,6])
+        self.assertEqual(stats["per_length"]["4"]["routes"],5)
+
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):
@@ -293,7 +306,8 @@ class EconomicCampaignTests(unittest.TestCase):
             results=root/"independent-results";results.mkdir()
             path=results/"economic-offline-report.json"
             path.write_text(json.dumps(report))
-            with patch("arb.m5_economic_campaign._fixture",return_value={}),patch(
+            with patch("arb.m5_economic_campaign._fixture",return_value={
+                "route_mints":["A",captured["legs"][0]["output"],"A"]}),patch(
                 "arb.m5_economic_campaign.audit_economic_fee_topology",return_value={"status":"NOT_CAPTURED"}),patch(
                 "arb.m5_economic_campaign.source_size_grid",return_value=grid),patch(
                 "arb.m5_source_indicative_route_chain.primary_economic_size_plan",

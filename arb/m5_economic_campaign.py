@@ -355,6 +355,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
                 by_length[h].append({**route, **SAFE})
                 stat["routes"] += 1
     queues = {}
+    wsol_queues={}
     for h, routes in by_length.items():
         # First pass visits one route per start within each length. Wrapped
         # SOL has directly comparable lamport costs; other mints remain eligible.
@@ -367,8 +368,8 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
         # that budget but evaluate every directly denominated WSOL control
         # before the much larger non-WSOL start population. Interleaving
         # lengths below remains unchanged.
-        if WSOL in groups:
-            q.extend(groups[WSOL])
+        wsol_queues[h]=groups.pop(WSOL,deque())
+        if WSOL in order:
             order.remove(WSOL)
         while order:
             following = []
@@ -379,10 +380,14 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
             order = following
         queues[h] = q
     selected = []
-    while any(queues.values()):
-        for q in queues.values():
-            if q:
-                selected.append(q.popleft())
+    # Global phases matter when lengths have unequal WSOL sample counts.
+    # Drain every directly denominated queue before starting other mints;
+    # preserve round-robin length order within each phase.
+    for phase in (wsol_queues,queues):
+        while any(phase.values()):
+            for q in phase.values():
+                if q:
+                    selected.append(q.popleft())
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
         "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
         "capture_order":"ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
