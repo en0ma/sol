@@ -620,6 +620,42 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"continuity"):
                 source_dust_route_size_plan(fixture,amount_in=100000,failed_leg=1,excluded=[100000])
 
+    def test_prefix_retry_schedule_recomputed_even_without_native_size_plan(self):
+        from arb.m5_three_hop_atomic_inventory import record_retry_schedule,audit_retry_schedule
+        row={"venues":["orca","raydium_cpmm","meteora_damm_v2"]}
+        error=ValueError(ORCA_6038)
+        fixture={}
+        planned=record_retry_schedule(row,fixture,error,100000,100000)
+        self.assertEqual(planned,[100000,10000,1000])
+        row["signed_exact_input_attempts"]=[
+            {"amount_base_units":100000,"status":"PREFIX_OR_PREPARATION_REJECTED","diagnostic":str(error)},
+            {"amount_base_units":10000,"status":"RECEIPT_RETURNED"}]
+        audit=audit_retry_schedule(row,fixture,100000)
+        self.assertFalse(audit["prefix_exception_cryptographically_attested"])
+        self.assertEqual(audit["attempted_amounts"],[100000,10000])
+        with self.assertRaises(ValueError):record_retry_schedule(row,fixture,error,100000,100000)
+        bad={**row,"signed_exact_input_attempts":[*row["signed_exact_input_attempts"],
+            {"amount_base_units":1000,"status":"RECEIPT_RETURNED"}]}
+        with self.assertRaisesRegex(ValueError,"after returned"):audit_retry_schedule(bad,fixture,100000)
+        bad={**row,"signed_retry_schedule":{**row["signed_retry_schedule"],"planned_amounts":[100000,10000]}}
+        with self.assertRaisesRegex(ValueError,"amounts differ"):audit_retry_schedule(bad,fixture,100000)
+        bad={k:v for k,v in row.items() if k!="signed_retry_schedule"}
+        with self.assertRaisesRegex(ValueError,"without original"):audit_retry_schedule(bad,fixture,100000)
+
+    def test_pump_zero_output_dust_requires_native_model_and_exact_log(self):
+        from arb.m5_three_hop_atomic_inventory import dust_route_retry_plan
+        msg=("signed prefix simulation failed: {'InstructionError': [1, {'Custom': 6004}]}; "
+             "Error Code: ExceededSlippage. Error Number: 6004. Left: 0 Right: 1")
+        fixture={"contextual_source_clock":{"test":True}}
+        venues=["orca","pumpswap","raydium_cpmm"]
+        with patch("arb.m5_source_indicative_route_chain.source_dust_route_size_plan",
+                   return_value={"candidate_amounts":[300000]}) as model:
+            self.assertEqual(dust_route_retry_plan(fixture,ValueError(msg),venues,100000,[100000]),
+                             {"candidate_amounts":[300000]})
+            model.assert_called_once()
+            self.assertIsNone(dust_route_retry_plan(fixture,ValueError(msg.replace("Left: 0","Left: 2")),venues,100000,[100000]))
+            self.assertIsNone(dust_route_retry_plan(fixture,ValueError(msg),["orca","raydium_cpmm","pumpswap"],100000,[100000]))
+
     def test_source_damm_dust_sizes_use_real_price_and_bounded_reserve(self):
         from arb.meteora_damm_v2_native_quote import bounded_dust_input_candidates
         # Primary #310 source-05, slot 474981954, C2C8RFRL pool.

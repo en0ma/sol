@@ -271,6 +271,48 @@ def aggregate_replays(original_path,metrics_directory,replays_directory):
         "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+def compare_historical_replays(previous,current):
+    """Compare only identical original fixtures and baseline assignments."""
+    status="HISTORICAL_REPLAY_ARTIFACT_PARTITIONS_RECONCILED"
+    for report in (previous,current):
+        if (not isinstance(report,dict) or report.get("status")!=status
+                or report.get("baseline_run")!=BASELINE_RUN
+                or report.get("baseline_sha")!=BASELINE_SHA
+                or report.get("excluded_from_primary_inventory") is not True
+                or report.get("attempted")!=BASELINE_COUNT-BASELINE_ACCEPTED
+                or any(report.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))):
+            raise ValueError("invalid historical replay comparison report")
+    for key in ("original_sha256","metrics_sha256","source_slot_range"):
+        if previous[key]!=current[key]:
+            raise ValueError("historical replay comparison baseline differs")
+    def index(report):
+        rows=report["rows"]
+        if (not isinstance(rows,list) or len(rows)!=report["attempted"]
+                or len({r["id"] for r in rows})!=len(rows)
+                or any(type(r.get("recovered")) is not bool for r in rows)):
+            raise ValueError("invalid historical comparison route inventory")
+        by={r["id"]:r for r in rows}
+        accepted=sorted(rid for rid,r in by.items() if r["recovered"])
+        if accepted!=report["accepted_ids"] or len(accepted)!=report["independently_recovered"]:
+            raise ValueError("historical comparison acceptance differs")
+        return by
+    before=index(previous);after=index(current)
+    if set(before)!=set(after):
+        raise ValueError("historical comparison route IDs differ")
+    for rid,r in before.items():
+        if any(r[k]!=after[rid][k] for k in ("fixture_sha256","source_slot","prior_failure")):
+            raise ValueError("historical comparison source identity differs")
+    gains=sorted(rid for rid,r in after.items() if r["recovered"] and not before[rid]["recovered"])
+    losses=sorted(rid for rid,r in after.items() if not r["recovered"] and before[rid]["recovered"])
+    retained=sorted(rid for rid,r in after.items() if r["recovered"] and before[rid]["recovered"])
+    return {"status":"SAME_SOURCE_HISTORICAL_RECOVERY_COMPARISON_ONLY",
+        "baseline_run":BASELINE_RUN,"previous_accepted":len(retained)+len(losses),
+        "current_accepted":len(retained)+len(gains),"newly_recovered_ids":gains,
+        "no_longer_recovered_ids":losses,"retained_recovered_ids":retained,
+        "runtime_variability_excluded":False,"fresh_source_capture":False,
+        "excluded_from_primary_inventory":True,"net_profit_verified":False,**SAFE}
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--source",required=True);p.add_argument("--original",required=True)

@@ -38,6 +38,25 @@ class HistoricalRecoveryTests(unittest.TestCase):
             if mutation=="failure":bad[0]["failures"].pop()
             with self.assertRaises(ValueError):validate_baseline(original,bad)
 
+    def test_historical_comparison_requires_same_source_and_reports_losses(self):
+        from arb.m5_historical_recovery import compare_historical_replays,BASELINE_RUN,BASELINE_SHA
+        original,metrics=self.baseline()
+        rejected,failures,_=validate_baseline(original,metrics)
+        rows=[dict(id=r["id"],source_slot=42,fixture_sha256=r["source_fixture_sha256"],
+                   prior_failure=failures[r["id"]],recovered=i<2) for i,r in enumerate(rejected)]
+        report=dict(status="HISTORICAL_REPLAY_ARTIFACT_PARTITIONS_RECONCILED",
+            baseline_run=BASELINE_RUN,baseline_sha=BASELINE_SHA,attempted=29,
+            independently_recovered=2,accepted_ids=sorted(r["id"] for r in rows if r["recovered"]),
+            rows=rows,original_sha256="a",metrics_sha256={"test":"b"},source_slot_range=[42,42],
+            excluded_from_primary_inventory=True,fresh_source_capture=False,net_profit_verified=False,**SAFE)
+        changed=deepcopy(report);changed["rows"][0]["recovered"]=False;changed["rows"][2]["recovered"]=True
+        changed["accepted_ids"]=sorted(r["id"] for r in changed["rows"] if r["recovered"])
+        result=compare_historical_replays(report,changed)
+        self.assertEqual(result["newly_recovered_ids"],[rows[2]["id"]])
+        self.assertEqual(result["no_longer_recovered_ids"],[rows[0]["id"]])
+        changed["rows"][2]["fixture_sha256"]="bad"
+        with self.assertRaisesRegex(ValueError,"source identity"):compare_historical_replays(report,changed)
+
     def test_terminal_rejection_source_and_packet_binding(self):
         import hashlib,json,tempfile
         from pathlib import Path

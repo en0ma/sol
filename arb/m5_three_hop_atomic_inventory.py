@@ -934,7 +934,9 @@ def dust_route_retry_plan(fixture,error,venues,initial,excluded):
         or (venue=="raydium_clmm" and code==6022 and "Error Code: TooSmallInputOrOutputAmount." in message)
         or (venue=="raydium_cpmm" and code==2505 and "Left: 0" in message and "Right: 0" in message)
         or (venue=="meteora_dlmm" and code==6039 and "Error Code: InsufficientOutAmount." in message)
-        or (venue=="orca" and code==6036 and "Error Code: AmountOutBelowMinimum." in message))
+        or (venue=="orca" and code==6036 and "Error Code: AmountOutBelowMinimum." in message)
+        or (venue=="pumpswap" and code==6004 and "Error Code: ExceededSlippage." in message
+            and "Error Number: 6004." in message and "Left: 0" in message and "Right: 1" in message))
     if not dust or not isinstance(fixture,dict) or fixture.get("contextual_source_clock") is None:
         return None
     from arb.m5_source_indicative_route_chain import source_dust_route_size_plan
@@ -979,6 +981,69 @@ def primary_retry_amounts(row,fixture,error,initial,requested):
             row["source_dust_route_plan_trigger"]=str(error)
             amounts.extend(extra["candidate_amounts"])
     return list(dict.fromkeys(amounts))
+
+
+def record_retry_schedule(row,fixture,error,initial,requested):
+    """Bind the immutable first-failure schedule before another signed trial."""
+    if not signed_swap_failure(error):
+        raise ValueError("retry schedule requires recorded signed failure")
+    if "signed_retry_schedule" in row:
+        raise ValueError("retry schedule cannot change after first rejection")
+    amounts=primary_retry_amounts(row,fixture,error,initial,requested)
+    row["signed_retry_schedule"]={"policy":"FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1",
+        "trigger":str(error),"initial_amount":initial,"requested_amount":requested,
+        "planned_amounts":amounts,"prefix_exception_cryptographically_attested":False,**SAFE}
+    return amounts
+
+
+def audit_retry_schedule(row,fixture,requested):
+    """Recompute all tried amounts, including schedules triggered by prefixes.
+
+    A recorded prefix exception is NOT a retained signed packet. The audit
+    checks schedule policy and source sizing, not the authenticity of a
+    prefix RPC error. Full rejected packet evidence is checked separately.
+    """
+    attempts=row.get("signed_exact_input_attempts",[])
+    if not isinstance(attempts,list) or any(not isinstance(a,dict)
+            or type(a.get("amount_base_units")) is not int
+            or not 0<a["amount_base_units"]<2**64 for a in attempts):
+        raise ValueError("invalid signed retry attempt inventory")
+    tried=[a["amount_base_units"] for a in attempts]
+    if len(tried)!=len(set(tried)):
+        raise ValueError("duplicate signed retry input")
+    schedule=row.get("signed_retry_schedule")
+    if schedule is None:
+        if len(tried)>1:
+            raise ValueError("multiple signed inputs without original retry schedule")
+        return None
+    if (not tried or not isinstance(schedule,dict)
+            or schedule.get("policy")!="FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1"
+            or schedule.get("initial_amount")!=tried[0]
+            or schedule.get("requested_amount")!=requested
+            or any(schedule.get(k) is not False for k in (*SAFE,"prefix_exception_cryptographically_attested"))):
+        raise ValueError("signed retry schedule identity differs")
+    trigger=schedule.get("trigger")
+    diagnostic=attempts[0].get("diagnostic")
+    status=attempts[0].get("status")
+    if (not isinstance(trigger,str) or not signed_swap_failure(ValueError(trigger))
+            or status not in ("PREFIX_OR_PREPARATION_REJECTED","RECEIPT_REJECTED_RETRY","RECEIPT_RETURNED")
+            or (status!="RECEIPT_RETURNED" and (not isinstance(diagnostic,str) or not diagnostic
+                or diagnostic!=trigger[:450 if status=="PREFIX_OR_PREPARATION_REJECTED" else 950]))
+            or (status=="RECEIPT_RETURNED" and (len(tried)!=1
+                or row.get("simulation_status")!="SIGNED_SIMULATION_NOT_VERIFIED"))):
+        raise ValueError("signed retry schedule first failure differs")
+    scratch={"venues":row["venues"]}
+    expected=primary_retry_amounts(scratch,fixture,ValueError(trigger),tried[0],requested)
+    if schedule.get("planned_amounts")!=expected or tried!=expected[:len(tried)]:
+        raise ValueError("signed retry schedule amounts differ")
+    for key in ("source_size_plan","source_size_plan_trigger","source_dust_route_plan","source_dust_route_plan_trigger"):
+        if scratch.get(key)!=row.get(key):
+            raise ValueError("signed retry schedule source model differs")
+    if any(a.get("status")=="RECEIPT_RETURNED" for a in attempts[:-1]):
+        raise ValueError("additional signed retry after returned receipt")
+    return {"status":"SOURCE_RETRY_SCHEDULE_RECOMPUTED","attempted_amounts":tried,
+        "planned_amounts":expected,"first_failure_status":status,
+        "prefix_exception_cryptographically_attested":False,**SAFE}
 
 
 def retain_rejected_retry(root,row,attempt,receipt,error):
@@ -1094,7 +1159,7 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                     error=recorded_positive_failure(receipt,fixture,exact_input)
                     if error is not None:
                         if amount_index==0:
-                            retry_amounts[:]=primary_retry_amounts(
+                            retry_amounts[:]=record_retry_schedule(
                                 row,fixture,error,initial_amount,amount)
                         if amount_index<len(retry_amounts)-1:
                             retain_rejected_retry(root,row,attempt,receipt,error)
@@ -1106,7 +1171,7 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                     attempt["status"]="PREFIX_OR_PREPARATION_REJECTED"
                     attempt["diagnostic"]=str(error)[:450]
                     if amount_index==0 and signed_swap_failure(error):
-                        retry_amounts[:]=primary_retry_amounts(
+                        retry_amounts[:]=record_retry_schedule(
                             row,fixture,error,initial_amount,amount)
                     if amount_index==len(retry_amounts)-1:
                         raise
@@ -1269,8 +1334,10 @@ def audit_primary_size_plans(root,report):
                     or attempts[0].get("status") not in ("PREFIX_OR_PREPARATION_REJECTED","RECEIPT_REJECTED_RETRY")
                     or not trigger.startswith(attempts[0].get("diagnostic",""))):
                 raise ValueError("source dust retry schedule differs on independent recomputation")
+        retry_audit=audit_retry_schedule(row,fixture,requested)
         evidence=compact_primary_size_evidence(row,fixture,plan,
                     fixture_sha256=digest,requested=requested)
+        evidence["retry_schedule_audit"]=retry_audit
         evidence["fee_source_audit"]=audit_fee_source(row,fixture,
             fixture_sha256=digest,fee_lamports=MESSAGE_FEE_SCENARIO,
             pricing_clock=contextual_pricing_clock(fixture),

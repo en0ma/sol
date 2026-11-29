@@ -113,19 +113,30 @@ jobs:
           pattern: m5-historical-recovery-*
           path: ${{ runner.temp }}/replays
           merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46258354724
+          github-token: ${{ github.token }}
+          name: m5-historical-recovery-global-audit
+          path: ${{ runner.temp }}/previous-replay
       - name: Independently reconcile historical replay artifact partitions
         run: |
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_historical_recovery import aggregate_replays,write_json
+          from arb.m5_historical_recovery import aggregate_replays,write_json,read_json,compare_historical_replays
           root=Path(os.environ["RUNNER_TEMP"])
           report=aggregate_replays(root/"original/three-hop-inventory.json",root/"metrics",root/"replays")
           write_json(root/"historical-recovery-global-audit.json",report)
+          comparison=compare_historical_replays(read_json(root/"previous-replay/historical-recovery-global-audit.json"),report)
+          write_json(root/"historical-recovery-comparison.json",comparison)
           print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
+          print(json.dumps(comparison))
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: m5-historical-recovery-global-audit
-          path: ${{ runner.temp }}/historical-recovery-global-audit.json
+          path: |
+            ${{ runner.temp }}/historical-recovery-global-audit.json
+            ${{ runner.temp }}/historical-recovery-comparison.json
           if-no-files-found: error
