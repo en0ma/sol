@@ -551,6 +551,39 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             "arb.meteora_damm_v2_native_quote.quote_pool_account",side_effect=ValueError("PriceRangeViolation 6015")):
             self.assertEqual(source_range_size_plan(fixture,amount_in=100000)["candidate_amounts"],[])
 
+    def test_later_damm_range_recovery_requires_complete_source_chain(self):
+        from arb.m5_three_hop_atomic_inventory import first_leg_source_size_plan,SAFE
+        from arb.source_snapshot_manifest import digest
+        venues=["orca","meteora_damm_v2","raydium_cpmm"]
+        pools=["p","q","r"]; accounts={p:{"test":p} for p in pools}
+        fixture={"route_venues":venues,"route_pool_addresses":pools,"route_mints":["A","B","C","A"],
+                 "state_account_addresses":pools,"state_account_count":3,"state_accounts_observed_slot":42,
+                 "accounts":accounts,"state_account_manifest_sha256":digest(accounts,pools,42),**SAFE}
+        error=ValueError("signed prefix simulation failed: {'InstructionError': [1, {'Custom': 6015}]}; Error Code: PriceRangeViolation. Error Number: 6015.")
+        def chain(f,*,amount_in,**kw):
+            if amount_in>=1000:
+                return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED","blocked_leg_index":1,"blocked_venue":venues[1],**SAFE}
+            trace=[dict(index=i,venue=v,pool=p,source_slot=42,input_base_units=amount_in+i,
+                        output_base_units=amount_in+i+1) for i,(v,p) in enumerate(zip(venues,pools))]
+            return {"status":"SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED",
+                "input_base_units":amount_in,"output_base_units":amount_in+3,
+                "gross_delta_start_mint_base_units":3,"quoted_legs":trace,
+                "signed_simulation_verified":False,"net_profit_verified":False,**SAFE}
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"unix_timestamp":100}}),patch(
+            "arb.m5_source_indicative_route_chain.research_chain",side_effect=chain):
+            plan=first_leg_source_size_plan(fixture,error,100000)
+            self.assertEqual(plan["candidate_amounts"],[100,10])
+            self.assertEqual(plan["samples"][2]["failed_leg_input"],101)
+            self.assertFalse(plan["net_profit_verified"])
+        def bad(f,**kw):
+            result=chain(f,**kw)
+            if "quoted_legs" in result:result["quoted_legs"][1]["input_base_units"]+=1
+            return result
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"unix_timestamp":100}}),patch(
+            "arb.m5_source_indicative_route_chain.research_chain",side_effect=bad):
+            with self.assertRaisesRegex(ValueError,"continuity"):
+                first_leg_source_size_plan(fixture,error,100000)
+
     def test_source_damm_dust_sizes_use_real_price_and_bounded_reserve(self):
         from arb.meteora_damm_v2_native_quote import bounded_dust_input_candidates
         # Primary #310 source-05, slot 474981954, C2C8RFRL pool.

@@ -831,14 +831,18 @@ def first_leg_source_size_plan(fixture,error,amount):
         return None
     venues=fixture.get("route_venues",[]);pools=fixture.get("route_pool_addresses",[])
     context=failed_instruction_context({"venues":venues,"pools":pools},str(error))
-    if context.get("failed_instruction_index")!=0:
-        return None
     if (context.get("failed_venue")=="meteora_damm_v2"
             and context.get("program_error_code")==6015
             and "Error Code: PriceRangeViolation." in str(error)
             and "Error Number: 6015." in str(error)):
-        from arb.meteora_damm_v2_native_quote import source_range_size_plan
-        return source_range_size_plan(fixture,amount_in=amount)
+        if context.get("failed_instruction_index")==0:
+            from arb.meteora_damm_v2_native_quote import source_range_size_plan
+            return source_range_size_plan(fixture,amount_in=amount)
+        from arb.m5_source_indicative_route_chain import source_range_route_size_plan
+        return source_range_route_size_plan(fixture,amount_in=amount,
+            failed_leg=context["failed_instruction_index"])
+    if context.get("failed_instruction_index")!=0:
+        return None
     if context.get("failed_venue")=="meteora_damm_v2" and context.get("program_error_code")==6002:
         from arb.meteora_damm_v2_native_quote import source_dust_size_plan
         return source_dust_size_plan(fixture,amount_in=amount)

@@ -219,6 +219,73 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}
 
 
+def source_range_route_size_plan(fixture,*,amount_in,failed_leg):
+    """Reprice the whole closed route for a later-leg DAMM range rejection.
+
+    A smaller starting amount is only a candidate when exact-input chaining
+    through every earlier and later source-native adapter succeeds. It is
+    not a liquidity guarantee or an estimate of paid fees.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    verify(fixture)
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    if (any(fixture.get(k) is not False for k in SAFE)
+            or type(amount_in) is not int or not 0<amount_in<2**64
+            or type(failed_leg) is not int or not 0<failed_leg<len(venues)
+            or venues[failed_leg]!="meteora_damm_v2"):
+        raise ValueError("invalid later-leg DAMM range sizing route")
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        raise ValueError("later-leg DAMM range sizing requires source Clock")
+    timestamp=clock["clock"]["unix_timestamp"]
+    samples=[];candidates=[]
+    for amount in dict.fromkeys(amount_in//f for f in (10,100,1000,10000)):
+        if not 0<amount<amount_in:
+            continue
+        try:
+            chain=research_chain(fixture,amount_in=amount,observed_unix=timestamp,
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+        except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
+            samples.append({"amount":amount,"status":"NATIVE_ROUTE_MODEL_UNAVAILABLE",
+                "error_class":type(exc).__name__,"output":None,"failed_leg_input":None})
+            continue
+        if not isinstance(chain,dict) or any(chain.get(k) is not False for k in SAFE):
+            raise ValueError("unsafe later-leg range model")
+        if chain.get("status") not in ("SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED",
+                "SOURCE_BOUND_MODELED_CHAIN_NOT_EXECUTION_VERIFIED"):
+            samples.append({"amount":amount,"status":"NATIVE_ROUTE_MODEL_BLOCKED",
+                "blocked_leg":chain.get("blocked_leg_index"),"blocked_venue":chain.get("blocked_venue"),
+                "output":None,"failed_leg_input":None})
+            continue
+        trace=chain.get("quoted_legs")
+        if (not isinstance(trace,list) or len(trace)!=len(venues)
+                or chain.get("input_base_units")!=amount
+                or chain.get("signed_simulation_verified") is not False
+                or chain.get("net_profit_verified") is not False):
+            raise ValueError("later-leg range model identity mismatch")
+        current=amount
+        for i,leg in enumerate(trace):
+            out=leg.get("output_base_units")
+            if (leg.get("index")!=i or leg.get("venue")!=venues[i] or leg.get("pool")!=pools[i]
+                    or leg.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                    or leg.get("input_base_units")!=current or type(out) is not int or not 0<out<2**64):
+                raise ValueError("later-leg range model amount continuity mismatch")
+            current=out
+        if chain.get("output_base_units")!=current or chain.get("gross_delta_start_mint_base_units")!=current-amount:
+            raise ValueError("later-leg range model terminal mismatch")
+        samples.append({"amount":amount,"status":"COMPLETE_SOURCE_NATIVE_MODEL_ONLY",
+            "output":current,"failed_leg_input":trace[failed_leg]["input_base_units"]})
+        candidates.append(amount)
+    return {"status":"SOURCE_DAMM_LATER_LEG_RANGE_SIZE_HINT_ONLY",
+        "pool":pools[failed_leg],"failed_leg_index":failed_leg,
+        "source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "input_mint":fixture["route_mints"][0],"input_base_units":amount_in,
+        "pricing_clock":clock,"samples":samples,"candidate_amounts":candidates[:3],
+        "protocol_exact_verified":False,"net_profit_verified":False,**SAFE}
+
+
 def primary_economic_size_plan(fixture,*,amount_in,amounts=None):
     """Compare three sizes for one route, before any signed simulation.
 
