@@ -144,6 +144,31 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in ranked],["b","c","a"])
         self.assertEqual(ranked[0]["amount"],300000)
 
+    def test_fixture_decode_scope_rechecks_manifest_and_isolates_mutation(self):
+        from unittest.mock import patch
+        from arb.fixture_quote_execution_pipeline import fixture_decode_scope,extract_pool_states
+        f={"route_mints":["A","B","A"],"state_account_manifest_sha256":"x"*64}
+        other=deepcopy(f)
+        rows=[{"decoded_pool_state":{"reserve":10}}]
+        with patch("arb.fixture_quote_execution_pipeline.verify") as verify,patch(
+                "arb.fixture_quote_execution_pipeline._decode_verified_pool_states",return_value=rows) as decode:
+            with fixture_decode_scope(f):
+                first=extract_pool_states(f)
+                first[0]["decoded_pool_state"]["reserve"]=99
+                self.assertEqual(extract_pool_states(f),rows)
+                self.assertEqual(decode.call_count,1)
+                self.assertEqual(verify.call_count,2)
+                extract_pool_states(other)
+                self.assertEqual(decode.call_count,2)
+                f["route_mints"][1]="C"
+                with self.assertRaises(ValueError):extract_pool_states(f)
+                f["route_mints"][1]="B"
+                verify.side_effect=ValueError("bad manifest")
+                with self.assertRaises(ValueError):extract_pool_states(f)
+                verify.side_effect=None
+            extract_pool_states(f)
+            self.assertEqual(decode.call_count,3)
+
     def test_refinement_retains_base_samples_and_ranks_only_costed_net(self):
         from unittest.mock import patch
         from arb.m5_economic_campaign import (economic_size_plan,refinement_amounts,

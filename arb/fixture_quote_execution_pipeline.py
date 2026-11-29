@@ -14,8 +14,49 @@ from arb.fixture_quote_binding import bind
 from arb.quote_simulation_reconciliation import reconcile
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
+from contextvars import ContextVar
+from contextlib import contextmanager
+from copy import deepcopy
+
+_decoded_scope=ContextVar("source_native_decoded_scope",default=None)
+
+
+@contextmanager
+def fixture_decode_scope(fixture):
+    """Reuse decoded immutable source rows only inside a single pricing grid.
+
+    A scope cannot authorize another fixture. Recheck the source manifest
+    before each lookup; the manifest does not cover topology metadata, so
+    include route identity as well. Return independent copies because
+    downstream native adapters may modify their working dictionaries.
+    No process-global or cross-audit quote cache.
+    """
+    token=_decoded_scope.set({"fixture":fixture,"binding":None,"rows":None})
+    try:
+        yield
+    finally:
+        _decoded_scope.reset(token)
+
+
 def extract_pool_states(fixture):
     verify(fixture)
+    scope=_decoded_scope.get()
+    if scope is None or scope["fixture"] is not fixture:
+        return _decode_verified_pool_states(fixture)
+    binding=deepcopy(tuple(fixture.get(k) for k in (
+        "source","fixture_kind","state_accounts_observed_slot","state_account_manifest_sha256",
+        "route_venues","route_pool_addresses","route_mints","first_venue","first_pool",
+        "second_venue","second_pool","signed_atomic_simulation_verified",
+        "rollback_failure_case_verified",*SAFE)))
+    if scope["binding"] is not None and binding!=scope["binding"]:
+        raise ValueError("pricing grid source topology changed")
+    if scope["rows"] is None:
+        scope["rows"]=_decode_verified_pool_states(fixture)
+        scope["binding"]=binding
+    return deepcopy(scope["rows"])
+
+
+def _decode_verified_pool_states(fixture):
     if fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL":
         raise ValueError("unsupported source")
     addresses=fixture["state_account_addresses"]

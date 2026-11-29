@@ -205,7 +205,13 @@ def refinement_metadata(base_samples,upper):
 
 
 def economic_size_plan(fixture,grid):
-    """Independently price extra sizes; keep all original observations."""
+    """Reuse only decoded source rows; all amounts still use native models."""
+    from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+    with fixture_decode_scope(fixture):
+        return _economic_size_plan(fixture,grid)
+
+
+def _economic_size_plan(fixture,grid):
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
     base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"])
     meta=refinement_metadata(base["samples"],grid["additional_size_bound_base_units"])
