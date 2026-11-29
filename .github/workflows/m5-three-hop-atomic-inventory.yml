@@ -48,6 +48,10 @@ on:
         description: "Additional public-index exploration time in minutes"
         default: "20"
         type: string
+      economic_source_seconds:
+        description: "Separate economic source-capture budget in seconds (60–1800)"
+        default: "1200"
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -77,6 +81,7 @@ jobs:
       RAYDIUM_INDEX_PAGES: ${{ inputs.raydium_index_pages || '10' }}
       METEORA_INDEX_PAGES: ${{ inputs.meteora_index_pages || '8' }}
       CROSS_VENUE_INDEX_MINUTES: ${{ inputs.cross_venue_index_minutes || '20' }}
+      ECONOMIC_SOURCE_SECONDS: ${{ inputs.economic_source_seconds || '1200' }}
       SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
       # Optional independent GPA-capable endpoint; candidate addresses must
       # still be reauthenticated against the locally source-backed fork.
@@ -381,8 +386,8 @@ jobs:
           readiness=json.loads((root/"full-authenticated-pool-inventory.json").read_text())
           primary=json.loads((root/"three-hop-inventory.json").read_text())
           report=prepare("http://127.0.0.1:8899",Path(os.environ["RUNNER_TEMP"])/"economic-campaign",readiness,
-              primary["routes"],seconds=720)
-          print(json.dumps({k:v for k,v in report.items() if k!="routes"}))
+              primary["routes"],seconds=int(os.environ["ECONOMIC_SOURCE_SECONDS"]))
+          print(json.dumps({k:v for k,v in report.items() if k not in ("routes","candidate_routes")}))
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -609,6 +614,10 @@ jobs:
           path: ${{ runner.temp }}/economic-campaign
       - uses: actions/download-artifact@v4
         with:
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/economic-primary-original
+      - uses: actions/download-artifact@v4
+        with:
           name: m5-primary-native-sdk
           path: ${{ runner.temp }}/primary-sdk
       - name: Install and checksum pinned native reference
@@ -634,7 +643,10 @@ jobs:
                   time.sleep(1)
           else:raise SystemExit("economic offline fork unavailable")
           root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
-          report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900)
+          original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
+                               "three-hop-inventory.json").read_text())
+          report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900,
+                         primary_rows=original["routes"])
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
           PY

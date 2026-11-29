@@ -17,7 +17,7 @@ MAX_CYCLES=2000
 
 def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=False,min_hops=2,hint_only=False,required_first_pool=None,
            max_edge_visits=None,search_stats=None,venue_priority=None,maximum_pools=MAX_POOLS,
-           per_anchor=False):
+           per_anchor=False,anchor_order=None):
     """Discover cycles; optionally stream independent search results per anchor.
 
     In per-anchor mode, each yielded (anchor, routes, stats) has its own
@@ -75,6 +75,11 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
             closing[(src,edge["output"])].append(edge)
     anchors=set(anchors) if anchors is not None else set(edges)
     if not anchors:raise ValueError("empty anchors")
+    if anchor_order is not None and (not per_anchor or not isinstance(anchor_order,(list,tuple))
+            or any(not isinstance(m,str) or not m for m in anchor_order)
+            or len(anchor_order)!=len(anchors) or set(anchor_order)!=anchors):
+        raise ValueError("explicit anchor order must cover per-anchor search exactly")
+    ordered_anchors=sorted(anchors) if anchor_order is None else list(anchor_order)
     def search(anchor_set,stats):
         found=[];identities=set()
         edge_visits=0;stop_reason=None
@@ -124,7 +129,7 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
         return found
     if per_anchor:
         def stream():
-            for anchor in sorted(anchors):
+            for anchor in ordered_anchors:
                 stats={}
                 routes=search({anchor},stats)
                 # Search results share index edge objects. Isolate yielded

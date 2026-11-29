@@ -33,6 +33,7 @@ class EconomicCampaignTests(unittest.TestCase):
         def search(pools,**kw):
             self.assertIsNone(kw["maximum_pools"])
             self.assertTrue(kw["per_anchor"])
+            self.assertEqual(kw["anchor_order"],[WSOL,"A"])
             h=kw["max_hops"]
             for m in ("A",WSOL):
                 yield m,([old] if h==3 and m=="A" else [])+[route(m,h,str(h)+m)],{"stop_reason":None}
@@ -88,5 +89,51 @@ class EconomicCampaignTests(unittest.TestCase):
                           ("stop_reason",None),("excluded_from_primary_inventory",False)):
             with self.assertRaises(ValueError):validate_source_inventory({**source,key:value})
         with self.assertRaises(ValueError):validate_source_inventory({**source,"routes":[{**r,"id":"EC-00001"}]})
+
+    def test_candidate_manifest_covers_unattempted_and_primary_exclusion(self):
+        from arb.m5_economic_campaign import candidate_manifest,validate_candidate_manifest
+        rows=[route("A",2,"a"),route("B",6,"b")]
+        manifest,checksum=candidate_manifest(rows)
+        original=route("C",3,"old")
+        primary=[dict(mints=["C"]+[l["output"] for l in original["legs"]],
+                      venues=[l["venue"] for l in original["legs"]],
+                      pools=[l["pool"] for l in original["legs"]])]
+        source=dict(candidate_routes=manifest,candidate_inventory_sha256=checksum,
+                    candidate_count=2,routes=[{**manifest[0],"status":"SOURCE_CAPTURE_BLOCKED"}],
+                    search=dict(primary_routes_excluded=1,per_length={
+                        str(h):{"routes":int(h in (2,6))} for h in range(2,7)}))
+        self.assertEqual(validate_candidate_manifest(source,primary),manifest)
+        for key,value in (("candidate_count",1),("candidate_inventory_sha256","0"*64)):
+            with self.assertRaises(ValueError):validate_candidate_manifest({**source,key:value},primary)
+        changed=deepcopy(source);changed["routes"][0]["legs"][0]["pool"]="tampered"
+        with self.assertRaises(ValueError):validate_candidate_manifest(changed,primary)
+        with self.assertRaises(ValueError):candidate_manifest([rows[0],rows[0]])
+        overlap=[dict(mints=["A"]+[l["output"] for l in rows[0]["legs"]],
+                      venues=[l["venue"] for l in rows[0]["legs"]],
+                      pools=[l["pool"] for l in rows[0]["legs"]])]
+        with self.assertRaisesRegex(ValueError,"duplicates original"):
+            validate_candidate_manifest(source,overlap)
+
+    def test_pricing_coverage_distinguishes_blocked_from_complete(self):
+        from arb.m5_economic_campaign import pricing_coverage
+        captured=[dict(id="a",hops=2),dict(id="b",hops=4),dict(id="c",hops=6)]
+        priced={**row("a","A",1),"hops":2}
+        blocked={**row("b","B",0),"hops":4,"size_plan":None}
+        report=pricing_coverage(captured,[priced,blocked])
+        self.assertEqual((report["pricing_attempted_candidates"],report["priced_candidates"],
+            report["unpriced_candidates"],report["unattempted_pricing_candidates"]),(2,1,2,1))
+        self.assertEqual(report["pricing_coverage_by_hops"]["2"]["positive"],1)
+        with self.assertRaises(ValueError):pricing_coverage(captured,[blocked])
+
+    def test_explicit_graph_anchor_order(self):
+        from arb.opportunity_graph import cycles
+        pools=[dict(venue="orca",address="p1",mints=["A","B"],verified=True),
+               dict(venue="raydium_cpmm",address="p2",mints=["A","B"],verified=True)]
+        result=list(cycles(pools,anchors=["A","B"],anchor_order=["B","A"],
+                         min_hops=2,max_hops=2,per_anchor=True))
+        self.assertEqual([x[0] for x in result],["B","A"])
+        self.assertTrue(all(len(x[1])==2 for x in result))
+        with self.assertRaises(ValueError):cycles(pools,anchors=["A","B"],anchor_order=["B"],
+                         per_anchor=True)
 
 if __name__=="__main__":unittest.main()

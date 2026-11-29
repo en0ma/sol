@@ -35,7 +35,13 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
     by_length = {h: [] for h in range(2, 7)}
     stats = {str(h): {"anchors_searched": 0, "truncated_anchors": 0,
                      "routes": 0} for h in by_length}
-    streams = {h: iter(search(pools, anchors=anchors, min_hops=h, max_hops=h,
+    if (not isinstance(anchors,(list,tuple)) or len(set(anchors))!=len(anchors)
+            or any(not isinstance(m,str) or not m for m in anchors)):
+        raise ValueError("invalid economic search anchors")
+    # Search, not merely later capture, prioritizes directly denominated
+    # WSOL and starts absent from the primary controls when time is short.
+    ordered_anchors=sorted(anchors,key=lambda m:(m!=WSOL,m in known_starts,m))
+    streams = {h: iter(search(pools, anchors=anchors, anchor_order=ordered_anchors, min_hops=h, max_hops=h,
         max_cycles=4, max_edge_visits=10000, truncate=True,
         maximum_pools=None, per_anchor=True)) for h in by_length} if anchors else {}
     while streams and now() < deadline:
@@ -86,6 +92,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
             if q:
                 selected.append(q.popleft())
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
+        "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
         "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
 
@@ -154,6 +161,98 @@ def _write(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True)+"\n")
 
 
+def candidate_manifest(rows):
+    """Canonical hash of the full sampled candidate population, not a bank root."""
+    from arb.m5_fee_conversion_paths import VENUES
+    if not isinstance(rows,list):
+        raise ValueError("invalid economic candidate manifest")
+    result=[];seen=set()
+    for i,row in enumerate(rows):
+        if not isinstance(row,dict) or any(row.get(k) is not False for k in SAFE):
+            raise ValueError("unsafe economic candidate manifest row")
+        legs=row.get("legs");hops=row.get("hops");mint=row.get("start_mint")
+        if (type(hops) is not int or not 2<=hops<=6 or not isinstance(legs,list)
+                or len(legs)!=hops or not isinstance(mint,str) or not mint
+                or any(not isinstance(l,dict) or l.get("venue") not in VENUES
+                    or any(not isinstance(l.get(k),str) or not l[k]
+                           for k in ("pool","input","output")) or l["input"]==l["output"]
+                    for l in legs)
+                or legs[0]["input"]!=mint or legs[-1]["output"]!=mint
+                or len({l["pool"] for l in legs})!=hops
+                or any(a["output"]!=b["input"] for a,b in zip(legs,legs[1:]))):
+            raise ValueError("invalid economic candidate manifest topology")
+        key=identity(legs)
+        if key in seen:
+            raise ValueError("duplicate economic candidate route")
+        seen.add(key)
+        result.append({"id":"EC-%05d"%i,"fixture":"economic-source-%05d.json"%i,
+                       "hops":hops,"start_mint":mint,
+                       "legs":[dict(zip(("venue","pool","input","output"),leg)) for leg in key],**SAFE})
+    raw=json.dumps(result,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
+    return result,hashlib.sha256(raw).hexdigest()
+
+
+def validate_candidate_manifest(source, primary_rows=None):
+    rows=source.get("candidate_routes")
+    canonical,checksum=candidate_manifest(rows)
+    if (rows!=canonical or source.get("candidate_inventory_sha256")!=checksum
+            or source.get("candidate_count")!=len(canonical)):
+        raise ValueError("economic candidate inventory digest or identity mismatch")
+    search=source.get("search",{})
+    lengths=search.get("per_length",{})
+    if set(lengths)!={str(h) for h in range(2,7)} or any(
+            type(lengths[str(h)].get("routes")) is not int or
+            lengths[str(h)]["routes"]!=sum(r["hops"]==h for r in canonical)
+            for h in range(2,7)):
+        raise ValueError("economic candidate length coverage mismatch")
+    if primary_rows is not None:
+        if not isinstance(primary_rows,list):
+            raise ValueError("invalid original primary inventory")
+        excluded={primary_identity(r) for r in primary_rows}
+        if len(excluded)!=len(primary_rows) or search.get("primary_routes_excluded")!=len(excluded):
+            raise ValueError("economic primary exclusion coverage mismatch")
+        if any(identity(r["legs"]) in excluded for r in canonical):
+            raise ValueError("economic candidate duplicates original primary control")
+    for actual,expected in zip(source["routes"],canonical):
+        if any(actual.get(k)!=v for k,v in expected.items()):
+            raise ValueError("economic attempted route differs from original candidate")
+    return canonical
+
+
+def pricing_coverage(captured,rows):
+    """Count actual complete and costed models, not just attempted calls."""
+    if len(rows)>len(captured) or [r["id"] for r in rows]!=[r["id"] for r in captured[:len(rows)]]:
+        raise ValueError("economic pricing attempt coverage mismatch")
+    counts={str(h):{"captured":0,"attempted":0,"complete":0,"costed":0,
+                    "positive":0,"samples":0,"complete_samples":0,"costed_samples":0}
+            for h in range(2,7)}
+    for r in captured:
+        counts[str(r["hops"])]["captured"]+=1
+    for r in rows:
+        count=counts[str(r["hops"])]
+        count["attempted"]+=1
+        plan=r.get("size_plan")
+        if plan is None:
+            continue
+        samples=plan["samples"]
+        full=[s for s in samples if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"]
+        costed=[s for s in full if type(s["estimated_net"]) is int]
+        count["samples"]+=len(samples)
+        count["complete_samples"]+=len(full)
+        count["costed_samples"]+=len(costed)
+        count["complete"]+=int(bool(full))
+        count["costed"]+=int(bool(costed))
+        count["positive"]+=int(any(s["estimated_net"]>0 for s in costed))
+    total=lambda k:sum(c[k] for c in counts.values())
+    return {"pricing_attempted_candidates":len(rows),"priced_candidates":total("complete"),
+            "costed_candidates":total("costed"),"unpriced_candidates":len(captured)-total("complete"),
+            "unattempted_pricing_candidates":len(captured)-len(rows),
+            "attempted_without_complete_model":len(rows)-total("complete"),
+            "pricing_grid_samples":total("samples"),"complete_model_samples":total("complete_samples"),
+            "costed_model_samples":total("costed_samples"),"pricing_coverage_by_hops":counts}
+
+
+
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
@@ -185,17 +284,17 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
         "full_pool_discovery":{"pool_count_limit":None}, **SAFE}
+    candidate_rows,candidate_checksum=candidate_manifest(routes)
     report = {"status":"ECONOMIC_SOURCE_RESEARCH_ONLY", "source_pool_count":len(pools),
         "source_runtime_budget_seconds":seconds,"search":search_report,"candidate_count":len(routes),
+        "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     cache = {}
     for i, route in enumerate(routes):
         if time.monotonic() >= deadline:
             break
-        name = "economic-source-%05d.json" % i
-        rid = "EC-%05d" % i
-        row = {"id":rid,"fixture":name,"hops":route["hops"],"legs":route["legs"],
-               "start_mint":route["start_mint"],"status":"SOURCE_CAPTURE_BLOCKED", **SAFE}
+        row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
+        name=row["fixture"]
         route["fee_conversion_path_candidates"] = index.candidates(route["start_mint"], route["legs"])
         try:
             refresh = {}
@@ -208,11 +307,13 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
                 manifest_sha256=fixture["state_account_manifest_sha256"],source_context_refresh=refresh)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             row["error_class"] = type(exc).__name__
+            row["diagnostic"]=str(exc)[:400]
         report["routes"].append(row)
         _write(root/"economic-source-inventory.json", report)
     report["source_captured"] = sum(r["status"]=="SOURCE_CAPTURED" for r in report["routes"])
     report["unattempted_candidates"] = len(routes)-len(report["routes"])
     report["stop_reason"] = "TIME_BUDGET_REACHED" if report["unattempted_candidates"] else "CANDIDATES_EXHAUSTED"
+    validate_candidate_manifest(report,primary_rows)
     _write(root/"economic-source-inventory.json", report)
     return report
 
@@ -264,7 +365,7 @@ def validate_source_inventory(source):
     return captured
 
 
-def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900):
+def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None):
     import os
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
@@ -282,6 +383,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900):
     raw = (root/"economic-source-inventory.json").read_bytes()
     source = json.loads(raw)
     captured = validate_source_inventory(source)
+    validate_candidate_manifest(source,primary_rows)
     rows = []; originals = {r["id"]:r for r in captured}
     if len(originals) != len(captured):
         raise ValueError("duplicate economic source candidate identity")
@@ -298,7 +400,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900):
         rows.append(row)
     ranked = rank_positive(rows)
     report = {"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY", "source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
-        "source_captured":len(captured),"priced_candidates":len(rows),"unpriced_candidates":len(captured)-len(rows),
+        "source_captured":len(captured),**pricing_coverage(captured,rows),
+        "candidate_inventory_sha256":source["candidate_inventory_sha256"],
+        "primary_exclusion_rechecked":primary_rows is not None,
         "positive_modeled_candidates":len(ranked),"ranked_positive":ranked,"pricing_rows":rows,
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
     _write(root/"economic-offline-report.json",report)

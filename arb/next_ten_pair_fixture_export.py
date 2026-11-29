@@ -17,8 +17,15 @@ from arb.source_snapshot_manifest import digest
 
 def program_data_accounts(rpc, programs):
     found={}
-    for program in sorted(programs):
-        account=_fetch(rpc,[program])[program]
+    ordered=sorted(set(programs))
+    if not ordered or len(ordered)>100:
+        raise ValueError("invalid executable program inventory")
+    # Batch the small upgradeable executable pointers in one RPC. Keep the
+    # multi-megabyte ProgramData ELF reads separate to bound response size.
+    # No cached executable or ProgramData bytes are reused across fixtures.
+    headers=_fetch(rpc,ordered)
+    for program in ordered:
+        account=headers[program]
         raw=base64.b64decode(account["data"][0],validate=True)
         if (account["owner"]!=LOADER or account.get("executable") is not True
                 or raw[:4]!=bytes([2,0,0,0]) or len(raw)<36):
