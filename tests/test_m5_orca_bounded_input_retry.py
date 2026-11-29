@@ -378,6 +378,106 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"source digest mismatch"):
                 audit_primary_shard(root)
 
+    def test_clmm_dust_retry_requires_observed_exact_error(self):
+        from arb.m5_three_hop_atomic_inventory import clmm_small_output_input_retries
+        observed=("signed prefix simulation failed: "
+                  "{'InstructionError': [0, {'Custom': 6022}]}; "
+                  "Error Code: TooSmallInputOrOutputAmount. Error Number: 6022.")
+        self.assertEqual(clmm_small_output_input_retries(ValueError(observed),
+            ["raydium_clmm"],100000),[1000000,10000000,100000000])
+        self.assertEqual(clmm_small_output_input_retries(ValueError(observed),["orca"],100000),[])
+        self.assertEqual(clmm_small_output_input_retries(ValueError(observed),["raydium_clmm"],True),[])
+        self.assertEqual(clmm_small_output_input_retries(ValueError(observed),["raydium_clmm"],2**63),[])
+        self.assertEqual(clmm_small_output_input_retries(ValueError(observed.replace("Error Code: TooSmallInputOrOutputAmount.","unknown")),
+            ["raydium_clmm"],100000),[])
+
+    def test_rejected_positive_packet_redecodes_signed_route_and_failure(self):
+        import base64,hashlib
+        from solders.pubkey import Pubkey
+        from solders.keypair import Keypair
+        from solders.hash import Hash
+        from solders.instruction import Instruction,AccountMeta
+        from solders.transaction import Transaction
+        from arb.next_ten_fork_pool_probe import PROGRAMS
+        from arb.m5_three_hop_atomic_inventory import recorded_positive_failure,SAFE
+        from arb.source_snapshot_manifest import digest
+        from copy import deepcopy
+        signer=Keypair()
+        venues=["orca","raydium_cpmm","meteora_damm_v2"]
+        pools=[str(Pubkey.new_unique()) for _ in venues]
+        tokens=[str(Pubkey.new_unique()) for _ in range(4)]
+        mints=["A","B","C","A"]
+        accounts={p:{"synthetic_test_only":p} for p in pools}
+        fixture={"route_venues":venues,"route_pool_addresses":pools,"route_mints":mints,
+                 "state_accounts_observed_slot":42,"state_account_count":3,
+                 "state_account_addresses":pools,"accounts":accounts,
+                 "state_account_manifest_sha256":digest(accounts,pools,42),**SAFE}
+        programs=[PROGRAMS[v] for v in venues]
+        instructions=[Instruction(Pubkey.from_string(programs[i]),b"test-only",
+            [AccountMeta(Pubkey.from_string(k),False,True)
+             for k in (pools[i],tokens[i],tokens[i+1])]) for i in range(3)]
+        tx=Transaction.new_signed_with_payer(instructions,signer.pubkey(),[signer],Hash.new_unique())
+        raw=bytes(tx)
+        err={"InstructionError":[2,{"Custom":6002}]}
+        logs=[line for p in programs[:-1] for line in
+              ("Program "+p+" invoke [1]","Program "+p+" success")]
+        logs.extend(("Program "+programs[-1]+" invoke [1]",
+                     "Program "+programs[-1]+" failed: custom program error: 0x1772"))
+        receipt={"status":"UNVERIFIED","execution_environment":"ISOLATED_SURFPOOL_OFFLINE",
+            "signed_packet_crypto_bound":True,"signed_atomic_simulation_verified":False,
+            "rollback_failure_case_verified":False,"signed_cpi_per_leg_verified":False,
+            "positive_error":str(err),"route_venues":venues,"route_pool_addresses":pools,
+            "route_mints":mints,"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":fixture["state_account_manifest_sha256"],
+            "initial_balances_base_units":[100,0,0,0],"planned_inputs":[100,99,98],
+            "signed_transaction_wire_base64":base64.b64encode(raw).decode(),
+            "signed_transaction_sha256":hashlib.sha256(raw).hexdigest(),
+            "signed_transaction_signature":str(tx.signatures[0]),
+            "recorded_rejected_positive_response":{"err":err,"logs":logs},
+            "recorded_rejected_packet_evidence":{"ephemeral_authority":str(signer.pubkey()),
+                "ephemeral_token_accounts":tokens,"isolated_lookup_account":None,
+                "persistent_before":[100,0,0,0],"persistent_after_rejected":[100,0,0,0]},**SAFE}
+        self.assertIn("signed atomic simulation failed",str(recorded_positive_failure(receipt,fixture,100)))
+        for key,value in (("state_accounts_observed_slot",43),("signed_transaction_sha256","bad"),
+                          ("broadcast",True),("planned_inputs",[100,True,98])):
+            with self.assertRaises(ValueError):
+                recorded_positive_failure({**receipt,key:value},fixture,100)
+        bad=deepcopy(receipt);bad["recorded_rejected_packet_evidence"]["persistent_after_rejected"][0]=99
+        with self.assertRaisesRegex(ValueError,"persistent balances"):
+            recorded_positive_failure(bad,fixture,100)
+        bad=deepcopy(receipt);bad["recorded_rejected_positive_response"]["logs"].pop()
+        with self.assertRaisesRegex(ValueError,"program trace"):
+            recorded_positive_failure(bad,fixture,100)
+
+    def test_returned_positive_rejection_is_retained_and_retried(self):
+        from arb.m5_three_hop_atomic_inventory import SAFE
+        import hashlib
+        error=ValueError("signed atomic simulation failed: {'InstructionError': [2, {'Custom': 6002}]}")
+        rejected={"status":"UNVERIFIED","signed_packet_crypto_bound":True,
+                  "signed_transaction_signature":"rejected-test-only",**SAFE}
+        for rollback in (True,False):
+            with self.subTest(rollback=rollback),tempfile.TemporaryDirectory() as directory:
+                root=self.report(directory)
+                with patch.dict(os.environ,{"SURFPOOL_EXPLICITLY_OFFLINE":"1",
+                                            "SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
+                    "arb.pumpswap_local_simulation.local_rpc_only"),patch(
+                    "arb.dlmm_offline_clock.align_permissioned_dlmm_clock",return_value={}),patch(
+                    "arb.m5_three_hop_atomic_inventory.recorded_positive_failure",
+                    side_effect=[error,None]),patch(
+                    "arb.next_ten_signed_atomic_offline.run_four_to_six_venue",
+                    side_effect=[rejected,dict(self.signed_receipt(),rollback_failure_case_verified=rollback)]) as sign:
+                    result=offline_simulate("http://127.0.0.1:8899",root,amount=100000)
+                row=result["routes"][0]
+                self.assertEqual([c.kwargs["amount_in"] for c in sign.call_args_list],[100000,1000000])
+                self.assertEqual(result["simulations_verified"],int(rollback))
+                first=row["signed_exact_input_attempts"][0]
+                self.assertEqual(first["status"],"RECEIPT_REJECTED_RETRY")
+                self.assertEqual(first["rejected_receipt"],"rejected-retry-3H-01-01.json")
+                raw=(root/first["rejected_receipt"]).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(),first["rejected_receipt_sha256"])
+                self.assertEqual(json.loads(raw),rejected)
+                self.assertFalse(row["broadcast"])
+
     def test_other_venue_failure_does_not_trigger_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.report(directory)

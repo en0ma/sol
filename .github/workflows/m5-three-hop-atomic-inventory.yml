@@ -485,6 +485,7 @@ jobs:
           summary={"shard":r["shard_index"],"attempted":len(r["routes"]),
                    "verified":len(verified),"independently_audited":audit["audited"],
                    "distinct_packet_signatures":audit["distinct_packet_signatures"],
+                   "distinct_rejected_retry_packet_signatures":audit["distinct_rejected_retry_packet_signatures"],
                    "audited_source_bindings":[{k:x[k] for k in ("id","fixture_sha256","start_mint","pools")} for x in audit["attempts"]],
                    "economic_rows":audit["economic_rows"],
                    "pre_sign_size_rows":audit["pre_sign_size_rows"],
@@ -736,6 +737,10 @@ jobs:
           print(json.dumps({k:v for k,v in economic_report.items() if k not in ("groups","routes")}))
           signatures=[s for r in reports for s in r["distinct_packet_signatures"]]
           assert len(signatures)==2*len(verified)==len(set(signatures)), "duplicate primary packet signature across shards"
+          rejected_signatures=[s for r in reports for s in r["distinct_rejected_retry_packet_signatures"]]
+          assert len(rejected_signatures)==len(set(rejected_signatures)), "duplicate rejected retry packet across shards"
+          assert not set(signatures)&set(rejected_signatures), "accepted signature reuses rejected retry packet"
+          print(json.dumps({"independently_rechecked_rejected_retry_packets":len(rejected_signatures)}))
           assert len(attempts)==140 and len(set(attempts))==140, "duplicate or missing attempted routes"
           assert len(verified)==len(set(verified)) and set(verified)<=set(attempts), "invalid verified route identities"
           selected_starts={mint for r in reports for mint in r["selected_start_mints"]}

@@ -555,6 +555,79 @@ def source_capture_gap_summary(report):
         "not_signed_simulation_evidence":True,**SAFE}
 
 
+def signed_swap_failure(error):
+    return (isinstance(error,ValueError) and any(prefix in str(error) for prefix in
+                ("signed prefix simulation failed","signed atomic simulation failed")))
+
+
+def recorded_positive_failure(receipt,fixture,amount):
+    """Re-decode a rejected positive packet before allowing a research retry.
+
+    No RPC, no new signing and no acceptance: the response is retained local
+    simulation evidence, not a cryptographically attested SVM execution.
+    """
+    if not isinstance(receipt,dict) or receipt.get("status")!="UNVERIFIED":
+        return None
+    response=receipt.get("recorded_rejected_positive_response")
+    if not isinstance(response,dict):
+        return None
+    err=response.get("err")
+    details=err.get("InstructionError") if isinstance(err,dict) else None
+    if (not isinstance(details,list) or len(details)!=2
+            or type(details[0]) is not int or not isinstance(details[1],dict)
+            or type(details[1].get("Custom")) is not int):
+        return None
+    from arb.blockzilla_multihop import decode_packet
+    from arb.next_ten_fork_pool_probe import PROGRAMS
+    from arb.next_ten_signed_atomic_offline import top_level_events
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"];mints=fixture["route_mints"]
+    n=len(venues);index=details[0]
+    if (type(amount) is not int or not 0<amount<2**64 or not 0<=index<n
+            or receipt.get("execution_environment")!="ISOLATED_SURFPOOL_OFFLINE"
+            or any(fixture.get(k) is not False for k in SAFE)
+            or any(receipt.get(k) is not False for k in (*SAFE,"signed_atomic_simulation_verified",
+                "rollback_failure_case_verified","signed_cpi_per_leg_verified"))
+            or receipt.get("signed_packet_crypto_bound") is not True
+            or receipt.get("positive_error")!=str(err)
+            or receipt.get("route_venues")!=venues or receipt.get("route_pool_addresses")!=pools
+            or receipt.get("route_mints")!=mints
+            or receipt.get("state_accounts_observed_slot")!=fixture["state_accounts_observed_slot"]
+            or receipt.get("state_account_manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or receipt.get("initial_balances_base_units")!=[amount]+[0]*n
+            or not isinstance(receipt.get("planned_inputs"),list)
+            or len(receipt["planned_inputs"])!=n or receipt["planned_inputs"][0]!=amount
+            or any(type(a) is not int or not 0<a<2**64 for a in receipt["planned_inputs"])):
+        raise ValueError("rejected positive receipt identity mismatch")
+    context=receipt["recorded_rejected_packet_evidence"]
+    if (context.get("persistent_before")!=[amount]+[0]*n
+            or context.get("persistent_after_rejected")!=context["persistent_before"]):
+        raise ValueError("rejected positive persistent balances mismatch")
+    tx,_,keys=decode_packet(receipt["signed_transaction_wire_base64"],
+        receipt["signed_transaction_sha256"],receipt["signed_transaction_signature"],
+        context["isolated_lookup_account"])
+    programs=[PROGRAMS[v] for v in venues]
+    accounts=context["ephemeral_token_accounts"]
+    if (len(accounts)!=n+1 or len(set(accounts))!=n+1
+            or str(keys[0])!=context["ephemeral_authority"]
+            or len(tx.message.instructions)!=n):
+        raise ValueError("rejected positive packet account identity mismatch")
+    for i,ix in enumerate(tx.message.instructions):
+        metas={str(keys[k]) for k in ix.accounts}
+        if (str(keys[ix.program_id_index])!=programs[i] or pools[i] not in metas
+                or not set(accounts[i:i+2])<=metas):
+            raise ValueError("rejected positive packet route mismatch")
+    logs=response.get("logs")
+    expected=[event for p in programs[:index] for event in ([p,"invoke"],[p,"success"])]
+    expected.extend(([programs[index],"invoke"],[programs[index],"failed"]))
+    if (not isinstance(logs,list) or any(not isinstance(l,str) for l in logs)
+            or top_level_events(logs,set(programs))!=expected):
+        raise ValueError("rejected positive program trace mismatch")
+    return ValueError("signed atomic simulation failed: "+str(err)+
+                      "; program_log_tail="+repr(logs[-8:]))
+
+
 def orca_tick_array_input_retries(error, venues, amount):
     """Bounded smaller-input hypotheses for isolated Orca prefix error 6038.
 
@@ -564,7 +637,7 @@ def orca_tick_array_input_retries(error, venues, amount):
     context=failed_instruction_context({"venues":venues,
                                         "pools":[""]*len(venues)},str(error))
     if (not isinstance(error,ValueError) or
-            "signed prefix simulation failed" not in str(error) or
+            not signed_swap_failure(error) or
             context.get("failed_venue")!="orca" or
             context.get("program_error_code")!=6038):
         return []
@@ -583,7 +656,7 @@ def zero_output_input_retries(error, venues, amount):
     """
     context=failed_instruction_context({"venues":venues,
                                         "pools":[""]*len(venues)},str(error))
-    if not isinstance(error,ValueError) or "signed prefix simulation failed" not in str(error):
+    if not isinstance(error,ValueError) or not signed_swap_failure(error):
         return []
     venue,code=context.get("failed_venue"),context.get("program_error_code")
     if (venue,code) not in (("orca",6036),("raydium_cpmm",2505)):
@@ -609,7 +682,7 @@ def dlmm_bin_array_input_retries(error, venues, amount):
         {"venues":venues,"pools":[""]*len(venues)},str(error))
     message=str(error)
     if (not isinstance(error,ValueError) or
-            "signed prefix simulation failed" not in message or
+            not signed_swap_failure(error) or
             context.get("failed_venue")!="meteora_dlmm" or
             context.get("program_error_code")!=3005 or
             "account: bin_array" not in message or
@@ -630,7 +703,7 @@ def dlmm_insufficient_output_input_retries(error, venues, amount):
     message=str(error)
     if (not isinstance(error,ValueError)
             or type(amount) is not int or not 0<amount<2**64
-            or "signed prefix simulation failed" not in message
+            or not signed_swap_failure(error)
             or "Error Code: InsufficientOutAmount." not in message
             or "Error Number: 6039." not in message):
         return []
@@ -655,7 +728,7 @@ def raydium_amm_v4_slippage_input_retries(error, venues, amount):
     context=failed_instruction_context(
         {"venues":venues,"pools":[""]*len(venues)},message)
     if (not isinstance(error,ValueError) or
-            "signed prefix simulation failed" not in message or
+            not signed_swap_failure(error) or
             context.get("failed_venue")!="raydium_amm_v4" or
             context.get("program_error_code")!=30 or
             "AMM error: Exceeded desired slippage limit." not in message):
@@ -677,7 +750,7 @@ def damm_v2_slippage_input_retries(error,venues,amount):
     context=failed_instruction_context({"venues":venues,"pools":[""]*len(venues)},message)
     if (not isinstance(error,ValueError)
             or type(amount) is not int or not 0<amount<2**64
-            or "signed prefix simulation failed" not in message
+            or not signed_swap_failure(error)
             or context.get("failed_venue")!="meteora_damm_v2"
             or context.get("program_error_code")!=6002):
         return []
@@ -685,8 +758,40 @@ def damm_v2_slippage_input_retries(error,venues,amount):
             if 0<candidate<2**64 and candidate!=amount]
 
 
+def clmm_small_output_input_retries(error,venues,amount):
+    """Bounded dust hypothesis for observed CLMM TooSmallInputOrOutputAmount."""
+    if (not signed_swap_failure(error) or type(amount) is not int or not 0<amount<2**64
+            or "Error Code: TooSmallInputOrOutputAmount." not in str(error)
+            or "Error Number: 6022." not in str(error)):
+        return []
+    ctx=failed_instruction_context({"venues":venues,"pools":[""]*len(venues)},str(error))
+    if (ctx.get("failed_venue"),ctx.get("program_error_code"))!=("raydium_clmm",6022):
+        return []
+    return [amount*f for f in (10,100,1000) if amount*f<2**64]
+
+
+def dlmm_directional_exhaustion_retries(fixture,error,venues,amount):
+    """Try smaller input only with real captured directional MM output depth."""
+    if not signed_swap_failure(error) or type(amount) is not int or not 0<amount<2**64:
+        return []
+    ctx=failed_instruction_context({"venues":venues,"pools":[""]*len(venues)},str(error))
+    code=ctx.get("program_error_code")
+    if (ctx.get("failed_venue")!="meteora_dlmm" or code not in (6036,6037)
+            or ("Error Code: BitmapExtensionAccountIsNotProvided." if code==6036 else
+                "Error Code: CannotFindNonZeroLiquidityBinArrayId.") not in str(error)):
+        return []
+    from arb.meteora_dlmm_source_bin_decoder import source_directional_mm_coverage
+    try:
+        coverage,_=source_directional_mm_coverage(fixture,ctx["failed_instruction_index"])
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        return []
+    if not coverage["funded_bins"] or coverage["matching_orders_blocked"]:
+        return []
+    return [a for a in (amount//10,amount//100,amount//1000) if a>0]
+
+
 def first_leg_source_size_plan(fixture,error,amount):
-    if not isinstance(error,ValueError) or "signed prefix simulation failed" not in str(error):
+    if not isinstance(error,ValueError) or not signed_swap_failure(error):
         return None
     venues=fixture.get("route_venues",[]);pools=fixture.get("route_pool_addresses",[])
     context=failed_instruction_context({"venues":venues,"pools":pools},str(error))
@@ -718,6 +823,88 @@ def first_leg_source_size_plan(fixture,error,amount):
             raise
         return directional
     return None
+
+
+def primary_retry_amounts(row,fixture,error,initial,requested):
+    """Apply one bounded retry schedule to either a signed prefix or full rejection."""
+    venues=row["venues"]
+    amounts=[initial]
+    for fn in (orca_tick_array_input_retries,zero_output_input_retries,
+               dlmm_bin_array_input_retries,dlmm_insufficient_output_input_retries,
+               raydium_amm_v4_slippage_input_retries,clmm_small_output_input_retries):
+        amounts.extend(fn(error,venues,initial))
+    amounts.extend(dlmm_directional_exhaustion_retries(fixture,error,venues,initial))
+    try:
+        size_plan=first_leg_source_size_plan(fixture,error,initial)
+    except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
+        size_plan=None
+        row["source_size_plan_blocker"]=str(exc)[:180]
+    if size_plan is not None:
+        row["source_size_plan"]=size_plan
+        row["source_size_plan_trigger"]=str(error)[:950]
+        if size_plan["candidate_amounts"]:
+            amounts=[initial,*size_plan["candidate_amounts"]]
+    if size_plan is None or not size_plan["candidate_amounts"]:
+        amounts.extend(damm_v2_slippage_input_retries(error,venues,initial))
+        if initial!=requested:
+            amounts.insert(1,requested)
+    return list(dict.fromkeys(amounts))
+
+
+def retain_rejected_retry(root,row,attempt,receipt,error):
+    import hashlib
+    rid=row["id"]
+    from arb.m5_primary_source_identity import source_identity
+    # The route's canonical source name prevents an attacker-controlled path.
+    source_identity(row)
+    number=len(row["signed_exact_input_attempts"])
+    name="rejected-retry-%s-%02d.json"%(rid,number)
+    raw=(json.dumps(receipt,indent=2)+"\n").encode()
+    (root/name).write_bytes(raw)
+    attempt.update(status="RECEIPT_REJECTED_RETRY",diagnostic=str(error)[:950],
+                   rejected_receipt=name,rejected_receipt_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def audit_rejected_retry_receipts(root,report):
+    """Independently bind every retained full-packet retry to the source and schedule."""
+    import hashlib
+    from arb.m5_primary_source_identity import source_identity
+    seen=set()
+    for row in report["routes"]:
+        attempts=row.get("signed_exact_input_attempts",[])
+        if not any(a.get("status")=="RECEIPT_REJECTED_RETRY" for a in attempts):
+            continue
+        rid,name=source_identity(row)
+        fixture=json.loads((root/name).read_bytes())
+        for i,attempt in enumerate(attempts):
+            if attempt.get("status")!="RECEIPT_REJECTED_RETRY":
+                continue
+            expected="rejected-retry-%s-%02d.json"%(rid,i+1)
+            if attempt.get("rejected_receipt")!=expected:
+                raise ValueError("rejected retry receipt identity mismatch")
+            raw=(root/expected).read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=attempt.get("rejected_receipt_sha256"):
+                raise ValueError("rejected retry receipt digest mismatch")
+            receipt=json.loads(raw)
+            error=recorded_positive_failure(receipt,fixture,attempt["amount_base_units"])
+            if error is None or attempt.get("diagnostic")!=str(error)[:950]:
+                raise ValueError("rejected retry is not a source-bound signed failure")
+            signature=receipt["signed_transaction_signature"]
+            if signature in seen:
+                raise ValueError("duplicate rejected retry packet signature")
+            seen.add(signature)
+            # No fresh retry schedule is chosen after the first attempt.
+            # Recompute the exact schedule from the original failure.
+            if i==0:
+                scratch={"venues":row["venues"]}
+                schedule=primary_retry_amounts(scratch,fixture,error,
+                    attempt["amount_base_units"],report["requested_exact_input_base_units"])
+                if len(schedule)<2 or schedule[:len(attempts)]!=[a["amount_base_units"] for a in attempts]:
+                    raise ValueError("rejected retry amount schedule differs")
+                for key in ("source_size_plan","source_size_plan_trigger"):
+                    if scratch.get(key)!=row.get(key):
+                        raise ValueError("rejected retry source sizing differs")
+    return seen
 
 
 def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
@@ -770,42 +957,23 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                     receipt=run_four_to_six_venue(
                         rpc,fixture,amount_in=exact_input,
                         ephemeral_source_registry=True,retain_audit_evidence=True)
+                    error=recorded_positive_failure(receipt,fixture,exact_input)
+                    if error is not None:
+                        if amount_index==0:
+                            retry_amounts[:]=primary_retry_amounts(
+                                row,fixture,error,initial_amount,amount)
+                        if amount_index<len(retry_amounts)-1:
+                            retain_rejected_retry(root,row,attempt,receipt,error)
+                            continue
                     attempt["status"]="RECEIPT_RETURNED"
                     row["signed_exact_input_base_units"]=exact_input
                     break
                 except ValueError as error:
                     attempt["status"]="PREFIX_OR_PREPARATION_REJECTED"
                     attempt["diagnostic"]=str(error)[:450]
-                    if amount_index==0:
-                        retry_amounts.extend(orca_tick_array_input_retries(
-                            error,row["venues"],initial_amount))
-                        retry_amounts.extend(zero_output_input_retries(
-                            error,row["venues"],initial_amount))
-                        retry_amounts.extend(dlmm_bin_array_input_retries(
-                            error,row["venues"],initial_amount))
-                        retry_amounts.extend(dlmm_insufficient_output_input_retries(
-                            error,row["venues"],initial_amount))
-                        retry_amounts.extend(raydium_amm_v4_slippage_input_retries(
-                            error,row["venues"],initial_amount))
-                        try:
-                            size_plan=first_leg_source_size_plan(fixture,error,initial_amount)
-                        except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
-                            size_plan=None
-                            row["source_size_plan_blocker"]=str(exc)[:180]
-                        if size_plan is not None:
-                            row["source_size_plan"]=size_plan
-                            row["source_size_plan_trigger"]=str(error)[:950]
-                            if size_plan["candidate_amounts"]:
-                                retry_amounts[:]=[initial_amount,*size_plan["candidate_amounts"]]
-                        # Preserve earlier retry controls when no source-derived
-                        # candidate exists. Never relax the output floor.
-                        if size_plan is None or not size_plan["candidate_amounts"]:
-                            retry_amounts.extend(damm_v2_slippage_input_retries(
-                                error,row["venues"],initial_amount))
-                        if (initial_amount!=amount and
-                                (size_plan is None or not size_plan["candidate_amounts"])):
-                            retry_amounts.insert(1,amount)
-                        retry_amounts[:]=list(dict.fromkeys(retry_amounts))
+                    if amount_index==0 and signed_swap_failure(error):
+                        retry_amounts[:]=primary_retry_amounts(
+                            row,fixture,error,initial_amount,amount)
                     if amount_index==len(retry_amounts)-1:
                         raise
             (root/("receipt-"+row["id"]+".json")).write_text(
@@ -820,8 +988,9 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                 row["simulation_detail"]=receipt.get("status")
                 row["positive_error"]=receipt.get("positive_error")
                 if receipt.get("positive_error") is not None:
+                    rejected_response=receipt.get("recorded_rejected_positive_response") or {}
                     row["positive_program_log_tail"]=[str(x)[:180] for x in
-                        (receipt.get("positive_logs") or [])[-8:]]
+                        (rejected_response.get("logs") or receipt.get("positive_logs") or [])[-8:]]
                 row.update(failed_instruction_context(row,str(receipt.get("positive_error"))))
                 if row["simulation_status"]=="SIGNED_SIMULATION_NOT_VERIFIED":
                     row["diagnostic"]=json.dumps({
@@ -936,6 +1105,7 @@ def audit_primary_shard(directory):
     size_rows=audit_primary_size_plans(root,report)
     fee_rows=[r.pop("fee_source_audit") for r in size_rows]
     size_by_id={r["id"]:r for r in size_rows}
+    rejected_signatures=audit_rejected_retry_receipts(root,report)
     seen=set();accepted=[]
     for row in routes:
         if row.get("simulation_status")!="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED":
@@ -994,6 +1164,8 @@ def audit_primary_shard(directory):
             "source_slot":source_row["source_slot"],"amount":amount,
             "fixture_sha256":fixture_hash,
             "receipt_sha256":hashlib.sha256(receipt_raw).hexdigest(),"audit":audit})
+    if seen & rejected_signatures:
+        raise ValueError("accepted packet reuses rejected retry signature")
     if len(accepted)!=report["simulations_verified"] or len(seen)!=2*len(accepted):
         raise ValueError("primary independent acceptance count mismatch")
     from arb.m5_signed_start_mint_economics import compact_primary_economic_evidence
@@ -1005,6 +1177,7 @@ def audit_primary_shard(directory):
         "shard":report["shard_index"],"audited":len(accepted),
         "verified_route_ids":[r["id"] for r in accepted],
         "distinct_packet_signatures":sorted(seen),"attempts":accepted,
+        "distinct_rejected_retry_packet_signatures":sorted(rejected_signatures),
         "rpc_response_cryptographically_attested":False,**SAFE}
 
 
