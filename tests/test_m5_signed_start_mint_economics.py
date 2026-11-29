@@ -249,7 +249,7 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
     def evaluate(self,fixture,net_by_size,*,amount=100000,corrupt=None,amounts=None):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import primary_economic_size_plan
-        def model(fixture,*,amount_in):
+        def model(fixture,*,amount_in,_fee_scenario=None):
             net=net_by_size.get(amount_in)
             cost=500 if net is not None else None
             gross=net+cost if net is not None else 10000
@@ -266,6 +266,58 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
         with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",
                    side_effect=model):
             return primary_economic_size_plan(fixture,amount_in=amount,amounts=amounts)
+
+    def test_one_contextual_fee_quote_per_grid_and_fresh_audit(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+        from arb.m5_economic_campaign import GRID,WSOL
+        fixture=self.fixture()
+        fixture["route_mints"]=["A",WSOL,"C","A"]
+        clock={"clock":{"unix_timestamp":100}}
+        def chain(fixture,*,amount_in,**kwargs):
+            return {"status":"SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED",
+                "input_base_units":amount_in,"output_base_units":amount_in+600,
+                "gross_delta_start_mint_base_units":600,"signed_simulation_verified":False,
+                "net_profit_verified":False,**SAFE}
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.m5_source_indicative_route_chain.research_chain",side_effect=chain) as native,patch(
+            "arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+            return_value=(500,{"test_only":True},"model")) as fee:
+            first=primary_economic_size_plan(fixture,amount_in=100000,amounts=GRID)
+            self.assertEqual(native.call_count,len(GRID))
+            self.assertEqual(fee.call_count,1)
+            self.assertTrue(all(s["estimated_net"]==100 for s in first["samples"]))
+            second=primary_economic_size_plan(fixture,amount_in=100000,amounts=GRID)
+            self.assertEqual(first,second)
+            self.assertEqual(fee.call_count,2)
+
+    def test_fee_scenario_rejects_cross_fixture_and_clock_reuse(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import _GridFeeScenario
+        fixture=self.fixture()
+        context=_GridFeeScenario(fixture)
+        kw=dict(start_mint="A",source_slot=42,fee_lamports=5000,observed_unix=100)
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+                   return_value=(4,{"test_only":True},"model")) as fee:
+            original=context.quote(fixture,**kw)
+            original[1]["test_only"]=False
+            self.assertTrue(context.quote(fixture,**kw)[1]["test_only"])
+            with self.assertRaises(ValueError):context.quote(dict(fixture),**kw)
+            with self.assertRaises(ValueError):context.quote(fixture,**{**kw,"observed_unix":101})
+            self.assertEqual(fee.call_count,1)
+
+    def test_transient_fee_runtime_unavailable_is_not_cached(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import _GridFeeScenario
+        fixture=self.fixture();context=_GridFeeScenario(fixture)
+        kw=dict(start_mint="A",source_slot=42,fee_lamports=5000,observed_unix=100)
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+                   side_effect=[(None,None,"source-native fee conversion runtime unavailable: 0:RuntimeError"),
+                                (4,{"test_only":True},"model")]) as fee:
+            self.assertIsNone(context.quote(fixture,**kw)[0])
+            self.assertEqual(context.quote(fixture,**kw)[0],4)
+            self.assertEqual(context.quote(fixture,**kw)[0],4)
+            self.assertEqual(fee.call_count,2)
 
     def test_explicit_economic_grid(self):
         from arb.m5_economic_campaign import GRID
@@ -304,7 +356,7 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import primary_economic_size_plan
         fixture=self.fixture()
-        def model(fixture,*,amount_in):
+        def model(fixture,*,amount_in,_fee_scenario=None):
             if amount_in!=100000:
                 raise RuntimeError("optional SDK quote unavailable")
             return {"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",

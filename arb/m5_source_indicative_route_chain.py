@@ -116,7 +116,41 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
             "quoted_legs":trace,"signed_simulation_verified":False,
             "net_profit_verified":False,**SAFE}
 
-def contextual_economic_model(fixture,*,amount_in):
+class _GridFeeScenario:
+    """Lazy, grid-local fee quote; never reuse it across fixtures or audits.
+
+    Each size is still independently priced with the original venue-native
+    engines. Only the fixed message-fee scenario is shared, since the same
+    source clock, mint, fee lamports and directional source bytes are used.
+    This is an estimated conversion, not a paid network fee.
+    """
+    def __init__(self,fixture):
+        self.fixture=fixture
+        self.identity=None
+        self.result=None
+
+    def quote(self,fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
+        from copy import deepcopy
+        from arb.m5_signed_start_mint_economics import source_native_fee_conversion
+        if fixture is not self.fixture:
+            raise ValueError("fee scenario belongs to a different source fixture")
+        binding=(start_mint,source_slot,fixture["state_account_manifest_sha256"],
+                 fee_lamports,observed_unix)
+        if self.identity is not None and binding!=self.identity:
+            raise ValueError("fee scenario source or clock differs")
+        self.identity=binding
+        if self.result is not None:
+            return deepcopy(self.result)
+        result=source_native_fee_conversion(fixture,start_mint=start_mint,
+            source_slot=source_slot,fee_lamports=fee_lamports,observed_unix=observed_unix)
+        # A runtime-unavailable conversion can be transient. Do not freeze
+        # that failure for the remaining independent amount observations.
+        if result[0] is not None or not result[2].startswith("source-native fee conversion runtime unavailable"):
+            self.result=deepcopy(result)
+        return result
+
+
+def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
     """Bound the pre-sign estimate to the original, nonhydrated Clock bytes.
 
     A missing SDK, blocked venue or divergent Clock must not prevent a
@@ -126,6 +160,9 @@ def contextual_economic_model(fixture,*,amount_in):
     from arb.source_snapshot_manifest import verify
     from arb.m5_signed_start_mint_economics import WSOL,source_native_fee_conversion
     verify(fixture)
+    if (_fee_scenario is not None and (type(_fee_scenario) is not _GridFeeScenario
+            or _fee_scenario.fixture is not fixture)):
+        raise ValueError("invalid grid-local fee scenario")
     if (any(fixture.get(k) is not False for k in SAFE)
             or type(amount_in) is not int or not 0<amount_in<2**64):
         raise ValueError("safe source fixture and integer research amount required")
@@ -169,7 +206,8 @@ def contextual_economic_model(fixture,*,amount_in):
     cost_reason="native wrapped SOL fee scenario" if fee is not None else "no forward source WSOL conversion"
     if mints[0]!=WSOL and (WSOL in mints[1:-1] or
             fixture.get("fee_conversion_source",{}).get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED"):
-        fee,conversion,cost_reason=source_native_fee_conversion(fixture,start_mint=mints[0],
+        converter=source_native_fee_conversion if _fee_scenario is None else _fee_scenario.quote
+        fee,conversion,cost_reason=converter(fixture,start_mint=mints[0],
             source_slot=base["source_slot"],fee_lamports=MESSAGE_FEE_SCENARIO,
             observed_unix=clock["clock"]["unix_timestamp"])
     return {**base,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
@@ -207,9 +245,10 @@ def primary_economic_size_plan(fixture,*,amount_in,amounts=None):
     samples=[]
     clock=None
     clock_bound=False
+    fee_scenario=_GridFeeScenario(fixture)
     for size in grid:
         try:
-            model=contextual_economic_model(fixture,amount_in=size)
+            model=contextual_economic_model(fixture,amount_in=size,_fee_scenario=fee_scenario)
         except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
             if size==amount_in:
                 raise

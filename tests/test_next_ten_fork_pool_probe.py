@@ -150,8 +150,9 @@ class BatchedPoolHeaderTests(unittest.TestCase):
             result=probe("http://localhost:8899",registry,batch=(("orca","raydium_cpmm"),),
                          maximum_per_venue=None,batch_pool_headers=True)
         single.assert_not_called()
-        self.assertEqual(sum(result["source_pool_attempts_by_venue"].values()),2)
+        # The existing mandatory historical CPMM control is included.
+        self.assertEqual(sum(result["source_pool_attempts_by_venue"].values()),3)
         self.assertEqual(sum(result["source_authenticated_pool_counts_by_venue"].values()),1)
-        self.assertEqual(len(result["failed_pool_checks"]),1)
+        self.assertEqual(len(result["failed_pool_checks"]),2)
         self.assertIsNone(result["source_pool_count_limit"])
         self.assertTrue(result["all_selected_pool_hints_attempted"])

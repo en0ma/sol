@@ -206,7 +206,8 @@ def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
                 {"encoding":"base64","commitment":"confirmed"}])
             if not isinstance(response,dict):
                 raise ValueError("malformed pool header batch response")
-            slot=response.get("context",{}).get("slot")
+            context=response.get("context")
+            slot=context.get("slot") if isinstance(context,dict) else None
             values=response.get("value")
             if (type(slot) is not int or slot<0 or not isinstance(values,list)
                     or len(values)!=len(keys)):
