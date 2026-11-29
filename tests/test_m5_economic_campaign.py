@@ -306,6 +306,8 @@ class EconomicCampaignTests(unittest.TestCase):
         from arb.m5_economic_campaign import compare_economic_replay
         r=row("a","A",-1)
         r.update(fixture_sha256="f"*64,legs=[],hops=2)
+        for sample in r["size_plan"]["samples"]:
+            sample["reason"]=None
         before={"historical_source_identity":{"run":1},"source_inventory_sha256":"s",
             "candidate_inventory_sha256":"c","source_captured":1,"pricing_rows":[r],
             "ranked_positive":[],"independently_accepted":0,"packet_signatures":[]}
