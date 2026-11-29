@@ -751,6 +751,17 @@ def reserve_economic_rejected_signature(evidence,accepted,rejected):
     rejected.add(signature)
 
 
+def audit_economic_prefix(packet,fixture,original,amount):
+    from arb.m5_signed_prefix_failure import audit_prefix_failure
+    if (fixture.get("route_mints")!=[original["start_mint"]]+[l["output"] for l in original["legs"]]
+            or fixture.get("route_venues")!=[l["venue"] for l in original["legs"]]
+            or fixture.get("route_pool_addresses")!=[l["pool"] for l in original["legs"]]
+            or fixture.get("state_accounts_observed_slot")!=original["source_slot"]
+            or fixture.get("state_account_manifest_sha256")!=original["manifest_sha256"]):
+        raise ValueError("economic rejected prefix original route differs")
+    return audit_prefix_failure(packet,fixture,amount)
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False):
     import os
@@ -806,7 +817,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             raise RuntimeError("historical economic replay pricing coverage incomplete")
     _write(root/"economic-offline-report.json",report)
     deadline = time.monotonic()+signing_seconds
-    seen = set(); rejected_signatures=set(); program_cache = {}
+    from arb.atomic_graph_coordinator import SignedPrefixFailure
+    seen = set(); rejected_signatures=set(); prefix_signatures=set(); program_cache = {}
     for candidate in ranked:
         if time.monotonic() >= deadline:
             break
@@ -826,6 +838,13 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             align_permissioned_dlmm_clock(rpc,f)
             receipt = run_four_to_six_venue(rpc,f,amount_in=amount,program_cache=program_cache,
                 ephemeral_source_registry=True,retain_audit_evidence=True)
+        except SignedPrefixFailure as exc:
+            failure=audit_economic_prefix(exc.packet,f,r,amount)
+            reserve_economic_rejected_signature(failure,seen|rejected_signatures,prefix_signatures)
+            receipt_path=root/("receipt-"+r["id"]+".json")
+            _write(receipt_path,exc.packet)
+            attempt.update(status="SIGNED_PREFIX_REJECTED",receipt_sha256=hashlib.sha256(
+                receipt_path.read_bytes()).hexdigest(),rejected_prefix_audit=failure)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             attempt["error_class"] = type(exc).__name__
         else:
@@ -837,7 +856,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 # hard CI failure, not an ordinary candidate rejection.
                 audit = audit_signed_core(receipt,f,r,amount)
                 reserve_receipt_signatures(receipt,seen)
-                if seen&rejected_signatures:
+                if seen&(rejected_signatures|prefix_signatures):
                     raise ValueError("economic accepted packet reuses rejected signature")
                 clock = contextual_pricing_clock(f)
                 economics = signed_net_economics(receipt,start_mint=r["start_mint"],source_slot=r["source_slot"],
@@ -846,13 +865,14 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             else:
                 attempt["status"] = "SIGNED_RECEIPT_NOT_ACCEPTED"
                 failure=audit_economic_rejected_packet(receipt,f,r,amount)
-                reserve_economic_rejected_signature(failure,seen,rejected_signatures)
+                reserve_economic_rejected_signature(failure,seen|prefix_signatures,rejected_signatures)
                 attempt["rejected_packet_audit"]=failure
         report["attempts"].append(attempt)
         _write(root/"economic-offline-report.json",report)
     accepted = [a for a in report["attempts"] if a["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
     report.update(independently_accepted=len(accepted),distinct_packet_signatures=len(seen),
         packet_signatures=sorted(seen),rejected_packet_signatures=sorted(rejected_signatures),
+        rejected_prefix_packet_signatures=sorted(prefix_signatures),
         unattempted_positive_candidates=len(ranked)-len(report["attempts"]),
         positive_estimated_net_accepted=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
             and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted))
@@ -958,6 +978,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
                 "source_slot":original["source_slot"],"start_mint":original["start_mint"],**scenario})
         plans+=1
     seen=set();rejected_signatures=set();rejected_packet_evidence=[]
+    prefix_signatures=set();prefix_evidence=[]
     accepted=[];receipt_names=set();rejected=0;preparation_blocked=0
     for attempt,candidate in zip(attempts,ranked):
         check_time()
@@ -984,6 +1005,16 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise ValueError("economic retained receipt source or safety mismatch")
         runner_accepted=(receipt.get("signed_atomic_simulation_verified") is True
                          and receipt.get("rollback_failure_case_verified") is True)
+        if attempt.get("status")=="SIGNED_PREFIX_REJECTED":
+            if runner_accepted or "audit" in attempt or "economics" in attempt or "rejected_packet_audit" in attempt:
+                raise ValueError("economic rejected prefix contains acceptance evidence")
+            f=load_fixture(original)
+            failure=audit_economic_prefix(receipt,f,original,candidate["amount"])
+            if failure!=attempt.get("rejected_prefix_audit"):
+                raise ValueError("economic rejected prefix audit differs on recomputation")
+            reserve_economic_rejected_signature(failure,seen|rejected_signatures,prefix_signatures)
+            prefix_evidence.append({"id":rid,"receipt_sha256":attempt["receipt_sha256"],**failure})
+            continue
         if attempt.get("status")=="SIGNED_RECEIPT_NOT_ACCEPTED":
             if runner_accepted or "audit" in attempt or "economics" in attempt:
                 raise ValueError("economic rejected attempt contains acceptance evidence")
@@ -991,7 +1022,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             failure=audit_economic_rejected_packet(receipt,f,original,candidate["amount"])
             if failure!=attempt.get("rejected_packet_audit"):
                 raise ValueError("economic rejected packet evidence differs on recomputation")
-            reserve_economic_rejected_signature(failure,seen,rejected_signatures)
+            reserve_economic_rejected_signature(failure,seen|prefix_signatures,rejected_signatures)
             if failure is not None:
                 rejected_packet_evidence.append({"id":rid,"receipt_sha256":attempt["receipt_sha256"],**failure})
             rejected+=1
@@ -1003,7 +1034,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if audit!=attempt.get("audit"):
             raise ValueError("economic persisted signed audit differs")
         reserve_receipt_signatures(receipt,seen)
-        if seen&rejected_signatures:
+        if seen&(rejected_signatures|prefix_signatures):
             raise ValueError("economic accepted packet reuses rejected signature")
         clock=contextual_pricing_clock(f)
         economics=signed_net_economics(receipt,start_mint=original["start_mint"],
@@ -1022,6 +1053,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             or report.get("distinct_packet_signatures")!=len(seen)
             or report.get("packet_signatures")!=sorted(seen)
             or report.get("rejected_packet_signatures",[])!=sorted(rejected_signatures)
+            or report.get("rejected_prefix_packet_signatures",[])!=sorted(prefix_signatures)
             or report.get("positive_estimated_net_accepted")!=positive
             or len(seen)!=2*len(accepted)):
         raise ValueError("economic independent signed count or signature coverage differs")
@@ -1040,6 +1072,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "packet_signatures":sorted(seen),"accepted":accepted,
         "rejected_packet_signatures":sorted(rejected_signatures),
         "rejected_packet_evidence":rejected_packet_evidence,
+        "rejected_prefix_packet_signatures":sorted(prefix_signatures),
+        "rejected_prefix_packet_evidence":prefix_evidence,
+        "signed_prefix_rejections":len(prefix_evidence),
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
     if historical is not None:
         result["historical_source_identity"]=historical
@@ -1168,9 +1203,10 @@ def audit_signature_partition(primary_reports,economic_audit):
         raise ValueError("invalid independent economic accepted count")
     economic=signatures(economic_audit.get("packet_signatures"),2*count)
     economic_rejected=signatures(economic_audit.get("rejected_packet_signatures",[]))
-    if economic&economic_rejected:
-        raise ValueError("economic accepted packet reuses rejected signature")
-    if (economic|economic_rejected)&(accepted|rejected|terminal|prefix):
+    economic_prefix=signatures(economic_audit.get("rejected_prefix_packet_signatures",[]))
+    if economic&economic_rejected or (economic|economic_rejected)&economic_prefix:
+        raise ValueError("economic accepted or rejected packet reuses rejected signature")
+    if (economic|economic_rejected|economic_prefix)&(accepted|rejected|terminal|prefix):
         raise ValueError("economic packet reuses primary signature")
     return {"status":"PRIMARY_AND_ECONOMIC_SIGNATURE_PARTITION_RECHECKED",
         "primary_accepted_packet_count":len(accepted),"primary_rejected_retry_packet_count":len(rejected),
@@ -1178,6 +1214,7 @@ def audit_signature_partition(primary_reports,economic_audit):
         "primary_rejected_prefix_packet_count":len(prefix),
         "economic_accepted_packet_count":len(economic),
         "economic_rejected_packet_count":len(economic_rejected),
-        "distinct_audited_packet_count":len(accepted|rejected|terminal|prefix|economic|economic_rejected),
+        "economic_rejected_prefix_packet_count":len(economic_prefix),
+        "distinct_audited_packet_count":len(accepted|rejected|terminal|prefix|economic|economic_rejected|economic_prefix),
         "primary_and_economic_routes_counted_separately":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

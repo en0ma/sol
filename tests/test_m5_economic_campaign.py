@@ -386,6 +386,24 @@ class EconomicCampaignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"lost original sample"):
                 compare_economic_replay(raw,payload,audit(payload))
 
+    def test_economic_prefix_reuses_native_packet_audit_and_original_identity(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import audit_economic_prefix
+        original={"start_mint":"A","source_slot":42,"manifest_sha256":"x"*64,
+            "legs":[{"venue":"orca","pool":"p","output":"B"},
+                    {"venue":"meteora_dlmm","pool":"q","output":"A"}]}
+        fixture={"route_mints":["A","B","A"],"route_venues":["orca","meteora_dlmm"],
+            "route_pool_addresses":["p","q"],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"x"*64}
+        with patch("arb.m5_signed_prefix_failure.audit_prefix_failure",return_value={"signature":"s"}) as audit:
+            self.assertEqual(audit_economic_prefix({},fixture,original,100),{"signature":"s"})
+            audit.assert_called_once_with({},fixture,100)
+            for field,value in (("route_pool_addresses",["q","p"]),("state_accounts_observed_slot",43),
+                                ("route_mints",["A","C","A"]),("state_account_manifest_sha256","bad")):
+                with self.assertRaises(ValueError):
+                    audit_economic_prefix({},{**fixture,field:value},original,100)
+            audit.assert_called_once()
+
     def test_cross_campaign_signature_partition_rejects_replay(self):
         from arb.m5_economic_campaign import audit_signature_partition
         primary=[dict(shard=i,verified=1,independently_audited=1,
@@ -405,6 +423,14 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"reuses primary"):audit_signature_partition(primary,{**economic,"rejected_packet_signatures":["r0"]})
         primary[1]["distinct_rejected_prefix_packet_signatures"]=["prefix"]
         self.assertEqual(audit_signature_partition(primary,economic)["distinct_audited_packet_count"],35)
+        economic["rejected_prefix_packet_signatures"]=["eprefix"]
+        self.assertEqual(audit_signature_partition(primary,economic)["distinct_audited_packet_count"],36)
+        for reused in ("p0","prefix","r4","terminal"):
+            with self.assertRaisesRegex(ValueError,"reuses primary"):
+                audit_signature_partition(primary,{**economic,"rejected_prefix_packet_signatures":[reused]})
+        for reused in ("ep","er"):
+            with self.assertRaisesRegex(ValueError,"reuses rejected"):
+                audit_signature_partition(primary,{**economic,"rejected_prefix_packet_signatures":[reused]})
         for replay in ("p0","n9","r4","terminal","prefix"):
             with self.assertRaisesRegex(ValueError,"reuses primary"):
                 audit_signature_partition(primary,{**economic,"packet_signatures":[replay,"en"]})
