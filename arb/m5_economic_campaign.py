@@ -708,7 +708,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
             if len(report["routes"])-checkpoint>=report["source_capture_checkpoint_interval"]:
                 capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
                 checkpoint=len(report["routes"])
+    report["capture_journal_sha256"]=hashlib.sha256(journal.read_bytes()).hexdigest()
     validate_candidate_manifest(report,primary_rows)
+    verify_capture_journal(root,report)
     capture_inventory_checkpoint(root,report,completed=True,elapsed=time.monotonic()-start)
     return report
 
@@ -767,6 +769,44 @@ def _fixture(root, row, *, historical=False):
     else:
         audit_economic_fee_topology(row,f)
     return f
+
+
+def verify_capture_journal(root,source):
+    """Bind the new capture journal to the independently reopened inventory.
+
+    Original historical artifacts predate journals; their legacy manifest
+    and fixture digest checks remain mandatory. A new inventory declaring
+    the bounded schedule must not omit, truncate, reorder or append rows.
+    """
+    root=Path(root)
+    path=root/"economic-source-attempts.jsonl"
+    policy=source.get("capture_schedule")
+    claimed=source.get("capture_journal_sha256")
+    if policy is None and claimed is None and not path.exists():
+        return None
+    if (policy!="BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT"
+            or type(source.get("capture_workers")) is not int
+            or not 1<=source["capture_workers"]<=4
+            or source.get("source_capture_checkpoint_interval")!=16
+            or not isinstance(claimed,str) or len(claimed)!=64):
+        raise ValueError("economic capture journal policy differs")
+    raw=path.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=claimed:
+        raise ValueError("economic capture journal digest mismatch")
+    lines=raw.splitlines()
+    if len(lines)!=len(source["routes"]) or (raw and not raw.endswith(b"\n")):
+        raise ValueError("economic capture journal coverage differs")
+    for line,row in zip(lines,source["routes"]):
+        canonical=json.dumps(row,sort_keys=True,separators=(",",":")).encode()
+        if line!=canonical:
+            raise ValueError("economic capture journal row differs")
+    expected={r["fixture"] for r in source["routes"] if r["status"]=="SOURCE_CAPTURED"}
+    actual={p.name for p in root.glob("economic-source-*.json") if p.name!="economic-source-inventory.json"}
+    if actual!=expected or any(root.glob(".economic-source-*.partial")):
+        raise ValueError("economic capture fixture inventory differs")
+    return {"status":"ECONOMIC_CAPTURE_JOURNAL_RECHECKED",
+        "journal_sha256":claimed,"attempts":len(lines),"captured":len(expected),
+        "workers":source["capture_workers"],"independent_svm_replay":False,**SAFE}
 
 
 def validate_source_inventory(source):
@@ -878,6 +918,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     source = json.loads(raw)
     captured = validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
+    capture_journal=verify_capture_journal(root,source)
     rows = []; originals = {r["id"]:r for r in captured}
     if len(originals) != len(captured):
         raise ValueError("duplicate economic source candidate identity")
@@ -906,6 +947,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         "primary_exclusion_rechecked":primary_rows is not None,
         "positive_modeled_candidates":len(ranked),"ranked_positive":ranked,"pricing_rows":rows,
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
+    if capture_journal is not None:
+        report["capture_journal_audit"]=capture_journal
     if historical is not None:
         report["historical_source_identity"]=historical
         if len(rows)!=len(captured):
@@ -1002,6 +1045,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         raise ValueError("economic replay historical source identity differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
+    capture_journal=verify_capture_journal(root,source)
+    if report.get("capture_journal_audit")!=capture_journal:
+        raise ValueError("economic independent capture journal differs")
     if (not isinstance(report,dict)
             or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
             or report.get("source_inventory_sha256")!=hashlib.sha256(source_raw).hexdigest()
@@ -1171,6 +1217,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "rejected_prefix_packet_evidence":prefix_evidence,
         "signed_prefix_rejections":len(prefix_evidence),
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    if capture_journal is not None:
+        result["capture_journal_audit"]=capture_journal
     if historical is not None:
         result["historical_source_identity"]=historical
     _write(results/"economic-independent-audit.json",result)

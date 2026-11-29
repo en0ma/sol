@@ -61,6 +61,29 @@ class EconomicCampaignTests(unittest.TestCase):
             self.assertEqual(validate_source_inventory(json.loads((root/"economic-source-inventory.json").read_text())),[])
             self.assertEqual(list(root.glob(".*")),[])
 
+    def test_capture_journal_binds_attempts_and_fixture_partition(self):
+        import tempfile,json,hashlib
+        from pathlib import Path
+        from arb.m5_economic_campaign import verify_capture_journal
+        rows=[{"id":"EC-00000","status":"SOURCE_CAPTURED","fixture":"economic-source-00000.json"},
+              {"id":"EC-00001","status":"SOURCE_CAPTURE_BLOCKED","fixture":"economic-source-00001.json"}]
+        raw=b"".join((json.dumps(r,sort_keys=True,separators=(",",":"))+"\n").encode() for r in rows)
+        source={"capture_schedule":"BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT",
+            "capture_workers":2,"source_capture_checkpoint_interval":16,
+            "capture_journal_sha256":hashlib.sha256(raw).hexdigest(),"routes":rows}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);p=root/"economic-source-attempts.jsonl"
+            self.assertIsNone(verify_capture_journal(root,{}))
+            p.write_bytes(raw)
+            (root/rows[0]["fixture"]).write_text("{}")
+            self.assertEqual(verify_capture_journal(root,source)["attempts"],2)
+            p.write_bytes(raw[:-1])
+            with self.assertRaises(ValueError):verify_capture_journal(root,source)
+            p.write_bytes(raw)
+            with self.assertRaises(ValueError):verify_capture_journal(root,{**source,"routes":rows[::-1]})
+            (root/rows[1]["fixture"]).write_text("{}")
+            with self.assertRaises(ValueError):verify_capture_journal(root,source)
+
     def test_length_interleave_and_primary_exclusion(self):
         old=route("A",3,"old")
         primary=[dict(mints=["A"]+[l["output"] for l in old["legs"]],
