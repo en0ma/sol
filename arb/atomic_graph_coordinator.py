@@ -321,8 +321,15 @@ def verify_signed_prefix_balances(simulated, tokens, owner, initial_amount,
         raise ValueError("signed prefix terminal output missing")
     return values[-1]
 
+class SignedPrefixFailure(ValueError):
+    """A genuine rejected prefix with retained packet, never a full swap receipt."""
+    def __init__(self,message,packet):
+        super().__init__(message)
+        self.packet=packet
+
+
 def signed_prefix_observer(rpc,legs,tokens,states,evidence,owner,accounts,signer,
-                           *,initial_amount):
+                           *,initial_amount,retain_audit_evidence=False):
     """Build and signed-simulate each growing route prefix to observe next input.
 
     Never treat a quote as an observed amount. Every prefix is simulated on
@@ -362,18 +369,41 @@ def signed_prefix_observer(rpc,legs,tokens,states,evidence,owner,accounts,signer
         blockhash=Hash.from_string(call(rpc,"getLatestBlockhash")["value"]["blockhash"])
         tx=Transaction.new_signed_with_payer(candidate,signer.pubkey(),[signer],blockhash)
         tx.verify()
+        lookup=None
         if len(bytes(tx))>1232:
             if len(candidate)==1:
                 raise ValueError("single-leg signed prefix exceeds packet limit")
-            tx,_=sign_v0_offline(rpc,candidate,signer,blockhash)
-        simulated,_=_simulate(rpc,tx,accounts)
+            tx,lookup=sign_v0_offline(rpc,candidate,signer,blockhash)
+        simulated,packet_bytes=_simulate(rpc,tx,accounts)
         if simulated.get("err") is not None:
             # Retain bounded native program logs for diagnosis; an error still
             # fails closed and never becomes an executable signed route.
             log_tail=[str(line)[:180] for line in (simulated.get("logs") or [])[-6:]]
-            raise ValueError("signed prefix simulation failed: "+
-                             str(simulated["err"])[:160]+
-                             ("; program_log_tail="+repr(log_tail)[:600] if log_tail else ""))
+            message=("signed prefix simulation failed: "+
+                     str(simulated["err"])[:160]+
+                     ("; program_log_tail="+repr(log_tail)[:600] if log_tail else ""))
+            if not retain_audit_evidence:
+                raise ValueError(message)
+            after=_post(rpc,accounts,tokens,owner)
+            if after!=initial:
+                raise ValueError("rejected signed prefix mutated persistent SPL state")
+            lookup_evidence=None
+            if lookup is not None:
+                lookup_evidence={"address":str(lookup.key),"account":call(rpc,"getAccountInfo",
+                    [str(lookup.key),{"encoding":"base64","commitment":"confirmed"}]).get("value")}
+            import hashlib
+            raw=bytes(tx)
+            raise SignedPrefixFailure(message,{"status":"SIGNED_PREFIX_REJECTED_NOT_ATOMIC_ACCEPTANCE",
+                "prefix_length":len(candidate),"planned_inputs":planned_inputs+[amount],
+                "signed_transaction_wire_base64":base64.b64encode(raw).decode("ascii"),
+                "signed_transaction_sha256":hashlib.sha256(raw).hexdigest(),
+                "signed_transaction_signature":str(tx.signatures[0]),
+                "signed_packet_bytes":packet_bytes,"response":simulated,
+                "ephemeral_authority":owner,"ephemeral_token_accounts":list(accounts),
+                "isolated_lookup_account":lookup_evidence,"persistent_before":initial,
+                "persistent_after_rejected":after,"diagnostic":message,
+                "signed_atomic_simulation_verified":False,"rollback_failure_case_verified":False,
+                "actionable":False,"broadcast":False,"live_execution_approved":False})
         units=verify_signed_compute_budget(simulated,stage="prefix")
         output=verify_signed_prefix_balances(
             simulated,tokens,owner,initial_amount,planned_inputs+[amount],i)
@@ -427,7 +457,8 @@ def simulate_adaptive_n_leg_offline(rpc, legs, tokens, states, evidence, owner,
         raise ValueError("untrusted initial user SPL balance inventory")
     if observe is None:
         observe=signed_prefix_observer(rpc,legs,tokens,states,evidence,owner,
-                                       accounts,signer,initial_amount=initial_amount)
+                                       accounts,signer,initial_amount=initial_amount,
+                                       retain_audit_evidence=retain_audit_evidence)
     planned=compile_adaptive_route(legs,tokens,states,evidence,owner,accounts,
                                    initial_amount,observe,require_closed=require_closed)
     programs=[PROGRAMS[leg["venue"]] for leg in legs]

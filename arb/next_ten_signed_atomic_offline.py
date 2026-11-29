@@ -590,7 +590,7 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
     verifier. The result is experimental and never authorizes broadcasting.
     An unsupported venue builder returns a concrete failure receipt.
     """
-    from arb.atomic_graph_coordinator import simulate_adaptive_n_leg_offline
+    from arb.atomic_graph_coordinator import simulate_adaptive_n_leg_offline,SignedPrefixFailure
     from arb.venue_swap_adapter import build_leg
     from arb.source_snapshot_manifest import verify
     local_rpc_only(rpc)
@@ -787,6 +787,12 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
                 receipt["orca_fork_clock_evidence"]={
                     "status":"ORCA_FORK_CLOCK_UNAVAILABLE",
                     "reason":str(exc)[:200],**SAFETY}
+    except SignedPrefixFailure as exc:
+        exc.packet.update(route_venues=venues,route_pool_addresses=pools,route_mints=mints,
+            state_accounts_observed_slot=fixture["state_accounts_observed_slot"],
+            state_account_manifest_sha256=fixture["state_account_manifest_sha256"],
+            execution_environment="ISOLATED_SURFPOOL_OFFLINE")
+        raise
     finally:
         if "orca" in venues:
             call(rpc,"surfnet_resumeClock",[])

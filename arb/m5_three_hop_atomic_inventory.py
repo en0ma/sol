@@ -1170,6 +1170,10 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                 except ValueError as error:
                     attempt["status"]="PREFIX_OR_PREPARATION_REJECTED"
                     attempt["diagnostic"]=str(error)[:450]
+                    from arb.atomic_graph_coordinator import SignedPrefixFailure
+                    if isinstance(error,SignedPrefixFailure):
+                        from arb.m5_signed_prefix_failure import retain_prefix_failure
+                        retain_prefix_failure(root,row,attempt,amount_index,error.packet,fixture)
                     if amount_index==0 and signed_swap_failure(error):
                         retry_amounts[:]=record_retry_schedule(
                             row,fixture,error,initial_amount,amount)
@@ -1376,9 +1380,12 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
     fee_rows=[r.pop("fee_source_audit") for r in size_rows]
     size_by_id={r["id"]:r for r in size_rows}
     rejected_signatures=audit_rejected_retry_receipts(root,report)
+    from arb.m5_signed_prefix_failure import audit_prefix_failures
+    prefix_rejections=audit_prefix_failures(root,report)
+    prefix_signatures={r["signature"] for r in prefix_rejections}
     terminal_rejections=audit_final_rejected_receipts(root,report)
     terminal_signatures={r["signature"] for r in terminal_rejections}
-    if terminal_signatures&rejected_signatures:
+    if terminal_signatures&rejected_signatures or prefix_signatures&(terminal_signatures|rejected_signatures):
         raise ValueError("terminal rejected packet reuses retry signature")
     seen=set();accepted=[]
     for row in routes:
@@ -1441,7 +1448,7 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
             "source_slot":source_row["source_slot"],"amount":amount,
             "fixture_sha256":fixture_hash,
             "receipt_sha256":hashlib.sha256(receipt_raw).hexdigest(),"audit":audit})
-    if seen & (rejected_signatures|terminal_signatures):
+    if seen & (rejected_signatures|terminal_signatures|prefix_signatures):
         raise ValueError("accepted packet reuses rejected packet signature")
     if len(accepted)!=report["simulations_verified"] or len(seen)!=2*len(accepted):
         raise ValueError("primary independent acceptance count mismatch")
@@ -1456,6 +1463,8 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
         "distinct_packet_signatures":sorted(seen),"attempts":accepted,
         "distinct_rejected_retry_packet_signatures":sorted(rejected_signatures),
         "distinct_final_rejected_packet_signatures":sorted(terminal_signatures),
+        "distinct_rejected_prefix_packet_signatures":sorted(prefix_signatures),
+        "rejected_prefix_packet_evidence":prefix_rejections,
         "final_rejected_packet_evidence":terminal_rejections,
         "rpc_response_cryptographically_attested":False,**SAFE}
 
