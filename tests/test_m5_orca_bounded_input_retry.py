@@ -413,7 +413,16 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
                  "state_account_addresses":pools,"accounts":accounts,
                  "state_account_manifest_sha256":digest(accounts,pools,42),**SAFE}
         programs=[PROGRAMS[v] for v in venues]
-        instructions=[Instruction(Pubkey.from_string(programs[i]),b"test-only",
+        from arb.whirlpool_swap import MIN_SQRT
+        fixture["leg_evidence_by_index"]=[{"auxiliary":{}} for _ in venues]
+        source_rows=[{"venue":v,"address":p,"decoded_pool_state":state}
+            for v,p,state in zip(venues,pools,[{"token_mint_a":"A","token_mint_b":"B"},{},{}])]
+        def payload(name,amount,suffix=b""):
+            return (hashlib.sha256(("global:"+name).encode()).digest()[:8]
+                +amount.to_bytes(8,"little")+(1).to_bytes(8,"little")+suffix)
+        payloads=[payload("swap",100,MIN_SQRT.to_bytes(16,"little")+b"\x01\x01"),
+                  payload("swap_base_input",99),payload("swap2",98,b"\x00")]
+        instructions=[Instruction(Pubkey.from_string(programs[i]),payloads[i],
             [AccountMeta(Pubkey.from_string(k),False,True)
              for k in (pools[i],tokens[i],tokens[i+1])]) for i in range(3)]
         tx=Transaction.new_signed_with_payer(instructions,signer.pubkey(),[signer],Hash.new_unique())
@@ -430,6 +439,8 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             "route_mints":mints,"state_accounts_observed_slot":42,
             "state_account_manifest_sha256":fixture["state_account_manifest_sha256"],
             "initial_balances_base_units":[100,0,0,0],"planned_inputs":[100,99,98],
+            "resolved_account_key_count":len(tx.message.account_keys),
+            "static_account_key_count":len(tx.message.account_keys),"lookup_account_key_count":0,
             "signed_transaction_wire_base64":base64.b64encode(raw).decode(),
             "signed_transaction_sha256":hashlib.sha256(raw).hexdigest(),
             "signed_transaction_signature":str(tx.signatures[0]),
@@ -437,17 +448,34 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             "recorded_rejected_packet_evidence":{"ephemeral_authority":str(signer.pubkey()),
                 "ephemeral_token_accounts":tokens,"isolated_lookup_account":None,
                 "persistent_before":[100,0,0,0],"persistent_after_rejected":[100,0,0,0]},**SAFE}
-        self.assertIn("signed atomic simulation failed",str(recorded_positive_failure(receipt,fixture,100)))
-        for key,value in (("state_accounts_observed_slot",43),("signed_transaction_sha256","bad"),
-                          ("broadcast",True),("planned_inputs",[100,True,98])):
-            with self.assertRaises(ValueError):
-                recorded_positive_failure({**receipt,key:value},fixture,100)
-        bad=deepcopy(receipt);bad["recorded_rejected_packet_evidence"]["persistent_after_rejected"][0]=99
-        with self.assertRaisesRegex(ValueError,"persistent balances"):
-            recorded_positive_failure(bad,fixture,100)
-        bad=deepcopy(receipt);bad["recorded_rejected_positive_response"]["logs"].pop()
-        with self.assertRaisesRegex(ValueError,"program trace"):
-            recorded_positive_failure(bad,fixture,100)
+        # Synthetic source layout stand-ins, real signed packet and native ABI
+        # checks. This test does not claim source or SVM execution evidence.
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=source_rows):
+            self.assertIn("signed atomic simulation failed",str(recorded_positive_failure(receipt,fixture,100)))
+            for key,value in (("state_accounts_observed_slot",43),("signed_transaction_sha256","bad"),
+                              ("broadcast",True),("planned_inputs",[100,True,98]),
+                              ("planned_inputs",[100,99,97]),("resolved_account_key_count",1)):
+                with self.assertRaises(ValueError):
+                    recorded_positive_failure({**receipt,key:value},fixture,100)
+            bad=deepcopy(receipt);bad["recorded_rejected_packet_evidence"]["persistent_after_rejected"][0]=99
+            with self.assertRaisesRegex(ValueError,"persistent balances"):
+                recorded_positive_failure(bad,fixture,100)
+            bad=deepcopy(receipt);bad["recorded_rejected_positive_response"]["logs"].pop()
+            with self.assertRaisesRegex(ValueError,"program trace"):
+                recorded_positive_failure(bad,fixture,100)
+            # Even a genuinely re-signed packet with a changed minimum must
+            # not qualify as the original positive exact-input failure.
+            modified=list(instructions)
+            modified[2]=Instruction(Pubkey.from_string(programs[2]),
+                payloads[2][:16]+(2).to_bytes(8,"little")+payloads[2][24:],
+                list(instructions[2].accounts))
+            altered=Transaction.new_signed_with_payer(modified,signer.pubkey(),[signer],Hash.new_unique())
+            wire=bytes(altered)
+            bad={**receipt,"signed_transaction_wire_base64":base64.b64encode(wire).decode(),
+                 "signed_transaction_sha256":hashlib.sha256(wire).hexdigest(),
+                 "signed_transaction_signature":str(altered.signatures[0])}
+            with self.assertRaisesRegex(ValueError,"positive minimum"):
+                recorded_positive_failure(bad,fixture,100)
 
     def test_returned_positive_rejection_is_retained_and_retried(self):
         from arb.m5_three_hop_atomic_inventory import SAFE

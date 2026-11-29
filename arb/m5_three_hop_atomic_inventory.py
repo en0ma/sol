@@ -613,11 +613,47 @@ def recorded_positive_failure(receipt,fixture,amount):
             or str(keys[0])!=context["ephemeral_authority"]
             or len(tx.message.instructions)!=n):
         raise ValueError("rejected positive packet account identity mismatch")
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.venue_swap_adapter import audit_exact_input_payload
+    source_rows=extract_pool_states(fixture)
+    if len(source_rows)!=n:
+        raise ValueError("rejected positive source pool inventory differs")
+    static_count=len(tx.message.account_keys)
+    counts=(receipt.get("resolved_account_key_count"),receipt.get("static_account_key_count"),
+            receipt.get("lookup_account_key_count"))
+    if (any(type(v) is not int for v in counts)
+            or counts!=(len(keys),static_count,len(keys)-static_count)
+            or len(keys)!=len(set(keys))):
+        raise ValueError("rejected positive resolved account key counts differ")
     for i,ix in enumerate(tx.message.instructions):
-        metas={str(keys[k]) for k in ix.accounts}
+        ordered=[str(keys[k]) for k in ix.accounts]
+        metas=set(ordered)
+        source=source_rows[i]
         if (str(keys[ix.program_id_index])!=programs[i] or pools[i] not in metas
-                or not set(accounts[i:i+2])<=metas):
+                or not set(accounts[i:i+2])<=metas
+                or source["venue"]!=venues[i] or source["address"]!=pools[i]):
             raise ValueError("rejected positive packet route mismatch")
+        # Reuse the native ABI decoder with unchanged comparison bytes.
+        # This checks encoded amount, direction and min-out=1; no negative
+        # simulation or rollback acceptance is claimed for this packet.
+        payload=bytes(ix.data)
+        audit_exact_input_payload(venues[i],source["decoded_pool_state"],
+            mints[i],mints[i+1],payload,payload,receipt["planned_inputs"][i],final_leg=False)
+        aux=fixture["leg_evidence_by_index"][i].get("auxiliary",{})
+        if venues[i]=="meteora_dlmm":
+            from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,audit_initialized_bitmap_instruction
+            directional=aux.get("directional_bin_source")
+            if isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE:
+                audit_initialized_bitmap_instruction(fixture,leg_index=i,
+                    ordered_metas=ordered,authority=context["ephemeral_authority"],
+                    user_input=accounts[i],user_output=accounts[i+1])
+        elif venues[i]=="raydium_clmm":
+            from arb.raydium_clmm_ticks import verify_captured_direction
+            extension,directional=verify_captured_direction(pools[i],mints[i],aux,fixture)
+            if extension is not None and not {extension,*aux["extended_tick_source"]["ordered_arrays"]}<=metas:
+                raise ValueError("rejected positive CLMM extension accounts differ")
+            if directional is not None and [a for a in ordered if a in set(directional)]!=directional:
+                raise ValueError("rejected positive CLMM directional account order differs")
     logs=response.get("logs")
     expected=[event for p in programs[:index] for event in ([p,"invoke"],[p,"success"])]
     expected.extend(([programs[index],"invoke"],[programs[index],"failed"]))
