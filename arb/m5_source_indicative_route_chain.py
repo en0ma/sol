@@ -374,8 +374,8 @@ def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
         "candidate_amounts":eligible[:3],"net_profit_verified":False,**SAFE}
 
 
-def source_range_route_size_plan(fixture,*,amount_in,failed_leg):
-    """Reprice the whole closed route for a later-leg DAMM range rejection.
+def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="meteora_damm_v2"):
+    """Reprice the whole closed route for a later-leg native capacity rejection.
 
     A smaller starting amount is only a candidate when exact-input chaining
     through every earlier and later source-native adapter succeeds. It is
@@ -388,14 +388,30 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg):
     if (any(fixture.get(k) is not False for k in SAFE)
             or type(amount_in) is not int or not 0<amount_in<2**64
             or type(failed_leg) is not int or not 0<failed_leg<len(venues)
-            or venues[failed_leg]!="meteora_damm_v2"):
-        raise ValueError("invalid later-leg DAMM range sizing route")
+            or failed_venue not in ("meteora_damm_v2","meteora_dlmm")
+            or venues[failed_leg]!=failed_venue):
+        raise ValueError("invalid later-leg native range sizing route")
     clock=contextual_pricing_clock(fixture)
     if clock is None:
-        raise ValueError("later-leg DAMM range sizing requires source Clock")
+        raise ValueError("later-leg native range sizing requires source Clock")
     timestamp=clock["clock"]["unix_timestamp"]
     samples=[];candidates=[]
-    for amount in dict.fromkeys(amount_in//f for f in (10,100,1000,10000)):
+    capacity=None
+    divisors=(10,100,1000,10000)
+    if failed_venue=="meteora_dlmm":
+        from arb.meteora_dlmm_source_bin_decoder import source_directional_mm_coverage
+        capacity,_=source_directional_mm_coverage(fixture,failed_leg)
+        if (capacity.get("pool")!=pools[failed_leg]
+                or capacity.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                or capacity.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+                or capacity.get("input_mint")!=fixture["route_mints"][failed_leg]
+                or any(capacity.get(k) is not False for k in SAFE)):
+            raise ValueError("later-leg DLMM capacity source binding differs")
+        # No invented depth. Even a complete smaller-route model must not
+        # override a known empty/matching-order-blocked captured MM window.
+        divisors=(2,3,5,10,30,100,300,1000,3000,10000) if (
+            capacity["funded_bins"]>0 and not capacity["matching_orders_blocked"]) else ()
+    for amount in dict.fromkeys(amount_in//f for f in divisors):
         if not 0<amount<amount_in:
             continue
         try:
@@ -432,7 +448,9 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg):
         samples.append({"amount":amount,"status":"COMPLETE_SOURCE_NATIVE_MODEL_ONLY",
             "output":current,"failed_leg_input":trace[failed_leg]["input_base_units"]})
         candidates.append(amount)
-    return {"status":"SOURCE_DAMM_LATER_LEG_RANGE_SIZE_HINT_ONLY",
+    return {"status":"SOURCE_DAMM_LATER_LEG_RANGE_SIZE_HINT_ONLY" if failed_venue=="meteora_damm_v2"
+                     else "SOURCE_DLMM_LATER_LEG_CAPACITY_SIZE_HINT_ONLY",
+        **({"directional_capacity":capacity} if capacity is not None else {}),
         "pool":pools[failed_leg],"failed_leg_index":failed_leg,
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],

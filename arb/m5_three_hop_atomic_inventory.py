@@ -893,6 +893,15 @@ def first_leg_source_size_plan(fixture,error,amount):
         return source_range_route_size_plan(fixture,amount_in=amount,
             failed_leg=context["failed_instruction_index"])
     if context.get("failed_instruction_index")!=0:
+        if (context.get("failed_venue")=="meteora_dlmm"
+                and context.get("program_error_code") in (6036,6037)
+                and ("Error Code: BitmapExtensionAccountIsNotProvided."
+                     if context["program_error_code"]==6036 else
+                     "Error Code: CannotFindNonZeroLiquidityBinArrayId.") in str(error)
+                and fixture.get("contextual_source_clock") is not None):
+            from arb.m5_source_indicative_route_chain import source_range_route_size_plan
+            return source_range_route_size_plan(fixture,amount_in=amount,
+                failed_leg=context["failed_instruction_index"],failed_venue="meteora_dlmm")
         return None
     if context.get("failed_venue")=="meteora_damm_v2" and context.get("program_error_code")==6002:
         from arb.meteora_damm_v2_native_quote import source_dust_size_plan

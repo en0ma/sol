@@ -64,6 +64,7 @@ jobs:
             test_m5_primary_source_identity.py \
             test_m5_economic_campaign.py \
             test_m5_historical_recovery.py \
+            test_m5_signed_prefix_failure.py \
             test_next_ten_pair_fixture_export.py \
             test_fixture_config_quote_projection.py \
             test_m5_versioned_signed_fee_message.py \
