@@ -55,6 +55,27 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
         self.assertIn("backward1", legacy)
         self.assertNotIn("oracle", forward)
 
+    def test_preflight_reuses_only_exact_fresh_exporter_proof(self):
+        from arb.m5_four_to_six_source_capture import source_leg_preflight,SAFE
+        leg={"venue":"orca","pool":"p","input":"A","output":"B"}
+        proof={"venue":"orca","pool":"p","mints":["A","B"],"slot":42,
+               "authenticated":True,**SAFE}
+        aux={"preliminary_pool_authentication":proof,"tick_arrays":["tick"]}
+        with patch("arb.m5_four_to_six_source_capture.venue_accounts",return_value=(["p","A","B","tick"],aux)),patch(
+            "arb.m5_four_to_six_source_capture.snapshot") as duplicate:
+            got,extras,extra=source_leg_preflight("http://127.0.0.1:8899",{},leg)
+            self.assertEqual(got,proof)
+            self.assertEqual(extras,("p","A","B","tick"))
+            self.assertEqual(extra,{"tick_arrays":["tick"]})
+            duplicate.assert_not_called()
+            self.assertIn("preliminary_pool_authentication",aux)
+        for field,value in (("pool","q"),("venue","meteora_dlmm"),("mints",["A","C"]),("broadcast",True),("slot",True)):
+            with patch("arb.m5_four_to_six_source_capture.venue_accounts",return_value=(["p","A","B"],
+                {"preliminary_pool_authentication":{**proof,field:value}})),patch(
+                "arb.m5_four_to_six_source_capture.snapshot") as duplicate:
+                with self.assertRaises(ValueError):source_leg_preflight("http://127.0.0.1:8899",{},leg)
+                duplicate.assert_not_called()
+
     def test_two_hop_source_capture_and_native_decoder_share_manifest(self):
         import json
         from arb.next_ten_fork_pool_probe import PROGRAMS, DECODERS

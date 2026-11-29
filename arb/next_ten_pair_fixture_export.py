@@ -313,6 +313,10 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                   "derived_source_accounts":optional}
     else:
         raise ValueError("unsupported fixture venue")
+    # The multihop caller can reuse this freshly authenticated preliminary
+    # proof rather than repeat snapshot() and its companion RPCs. No pool
+    # bytes or account inventory from the proof replace the final read.
+    evidence["preliminary_pool_authentication"]=authenticated
     return list(dict.fromkeys(extras)),evidence
 
 def export(rpc,readiness,route_index,output,*,batch=BATCH_10):

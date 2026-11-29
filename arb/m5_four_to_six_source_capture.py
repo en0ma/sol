@@ -85,6 +85,40 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
     return result
 
 
+def source_leg_preflight(rpc,graph,leg):
+    """One fresh companion authentication per newly loaded route direction.
+
+    The ordinary exporter has already performed snapshot() before deriving
+    directional accounts. Reuse that exact proof, not a graph hint or an
+    account from another route. Legacy exporters lacking the proof still
+    require their own independent snapshot. Final contextual capture remains
+    mandatory and may reject drift in the preliminary account selection.
+    """
+    venue,pool=leg["venue"],leg["pool"]
+    mints=[leg["input"],leg["output"]]
+    options={"directional_only":True}
+    if len(source_direction_cache_key(graph,leg))==5:
+        options["bitmap_dlmm"]=True
+    extras,aux=venue_accounts(rpc,venue,pool,mints,**options)
+    if not isinstance(aux,dict) or not isinstance(extras,(list,tuple)):
+        raise ValueError("invalid source leg preliminary account inventory")
+    aux=dict(aux)
+    if "preliminary_pool_authentication" in aux:
+        proof=aux.pop("preliminary_pool_authentication")
+        if (not isinstance(proof,dict) or proof.get("venue")!=venue
+                or proof.get("pool")!=pool
+                or any(proof.get(k) is not False for k in SAFE)):
+            raise ValueError("preliminary pool authentication identity mismatch")
+    else:
+        proof=snapshot(rpc,pool,venue)
+    if (not isinstance(proof,dict) or proof.get("authenticated") is not True
+            or set(proof.get("mints",[]))!=set(mints)
+            or type(proof.get("slot")) is not int or proof["slot"]<0
+            or not {pool,*mints}<=set(extras)):
+        raise ValueError("source pool reauthentication failed")
+    return proof,tuple(extras),aux
+
+
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
             capture_context_clock=False,allow_sparse_orca=False):
     local_rpc_only(rpc)
@@ -118,16 +152,11 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         # Account evidence can be direction-specific (notably Orca tick arrays).
         # Never reuse a pool's forward evidence for its reverse swap.
         cache_key=source_direction_cache_key(graph,leg)
-        bitmap_dlmm=len(cache_key)==5
         cached=venue_cache.get(cache_key) if venue_cache is not None else None
         if cached is None:
-            proof=snapshot(rpc,pool,venue)
-            options={"directional_only":True}
-            if bitmap_dlmm:
-                options["bitmap_dlmm"]=True
-            extra,aux=venue_accounts(rpc,venue,pool,[current,leg["output"]],**options)
+            proof,extra,aux=source_leg_preflight(rpc,graph,leg)
             if venue_cache is not None:
-                venue_cache[cache_key]=(proof,tuple(extra),aux)
+                venue_cache[cache_key]=(proof,extra,aux)
         else:
             proof,extra,aux=cached
         if (proof.get("authenticated") is not True or
@@ -175,14 +204,9 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             key=source_direction_cache_key(graph,leg)
             cached=venue_cache.get(key) if venue_cache is not None else None
             if cached is None:
-                proof=snapshot(rpc,leg["pool"],leg["venue"])
-                opts={"directional_only":True}
-                if len(key)==5:
-                    opts["bitmap_dlmm"]=True
-                extra,aux=venue_accounts(rpc,leg["venue"],leg["pool"],
-                    [leg["input"],leg["output"]],**opts)
+                proof,extra,aux=source_leg_preflight(rpc,graph,leg)
                 if venue_cache is not None:
-                    venue_cache[key]=(proof,tuple(extra),aux)
+                    venue_cache[key]=(proof,extra,aux)
             else:
                 proof,extra,aux=cached
             if (proof.get("authenticated") is not True or
