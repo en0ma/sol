@@ -26,6 +26,41 @@ def row(rid, mint, net, *, amount=BASE):
 
 
 class EconomicCampaignTests(unittest.TestCase):
+    def test_bounded_concurrent_capture_preserves_order_and_worker_cache(self):
+        from arb.m5_economic_campaign import ordered_capture_batches
+        from threading import Lock
+        import time
+        active=0;peak=0;lock=Lock();cache_ids={}
+        def work(i,cache):
+            nonlocal active,peak
+            with lock:
+                active+=1;peak=max(peak,active)
+                cache_ids[i]=id(cache)
+            time.sleep(0.005 if i%2 else 0.02)
+            cache[i]=i
+            with lock:active-=1
+            return i
+        self.assertEqual(list(ordered_capture_batches(5,workers=2,deadline=1,work=work,now=lambda:0)),[[0,1],[2,3],[4]])
+        self.assertEqual(peak,2)
+        self.assertLessEqual(len(set(cache_ids.values())),2)
+        self.assertEqual(list(ordered_capture_batches(5,workers=2,deadline=1,work=work,now=lambda:1)),[])
+        with self.assertRaises(ValueError):list(ordered_capture_batches(5,workers=5,deadline=1,work=work))
+
+    def test_capture_checkpoint_cannot_be_accepted_until_finalized(self):
+        import tempfile,json
+        from pathlib import Path
+        from arb.m5_economic_campaign import capture_inventory_checkpoint,validate_source_inventory
+        report={"status":"ECONOMIC_SOURCE_RESEARCH_ONLY","candidate_count":2,
+            "excluded_from_primary_inventory":True,"routes":[],**SAFE}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            capture_inventory_checkpoint(root,report,completed=False,elapsed=1)
+            raw=json.loads((root/"economic-source-inventory.json").read_text())
+            with self.assertRaises(ValueError):validate_source_inventory(raw)
+            capture_inventory_checkpoint(root,report,completed=True,elapsed=2)
+            self.assertEqual(validate_source_inventory(json.loads((root/"economic-source-inventory.json").read_text())),[])
+            self.assertEqual(list(root.glob(".*")),[])
+
     def test_length_interleave_and_primary_exclusion(self):
         old=route("A",3,"old")
         primary=[dict(mints=["A"]+[l["output"] for l in old["legs"]],

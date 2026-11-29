@@ -457,7 +457,65 @@ def rank_positive(rows):
 
 
 def _write(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True)+"\n")
+    import os,tempfile
+    path=Path(path)
+    # Publish complete bytes only; a failed write must not truncate a
+    # previously retained checkpoint or signed receipt.
+    fd,name=tempfile.mkstemp(prefix="."+path.name+".",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w") as stream:
+            json.dump(value,stream,indent=2,sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name,path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def ordered_capture_batches(count,*,workers,deadline,work,now=time.monotonic):
+    """Start only a bounded contiguous batch; drain it in original order.
+
+    RPC pacing and retry policy remain in arb.rpc. Each worker has its own
+    directional preflight cache. Contextual state and program reads still
+    occur independently per fixture. No signing or hydration here.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import local
+    if (type(count) is not int or count<0 or type(workers) is not int
+            or not 1<=workers<=4 or not callable(work)):
+        raise ValueError("invalid bounded source capture schedule")
+    worker=local()
+    def run(i):
+        if not hasattr(worker,"cache"):
+            worker.cache={}
+        return work(i,worker.cache)
+    if workers==1:
+        cache={}
+        for i in range(count):
+            if now()>=deadline:
+                break
+            yield [work(i,cache)]
+        return
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="source-read") as executor:
+        for first in range(0,count,workers):
+            if now()>=deadline:
+                break
+            futures=[executor.submit(run,i) for i in range(first,min(count,first+workers))]
+            yield [f.result() for f in futures]
+
+
+def capture_inventory_checkpoint(root,report,*,completed,elapsed):
+    if type(completed) is not bool or elapsed<0:
+        raise ValueError("invalid capture checkpoint state")
+    attempted=len(report["routes"])
+    captured=sum(r["status"]=="SOURCE_CAPTURED" for r in report["routes"])
+    report.update(source_captured=captured,unattempted_candidates=report["candidate_count"]-attempted,
+        stop_reason=("TIME_BUDGET_REACHED" if attempted<report["candidate_count"]
+            else "CANDIDATES_EXHAUSTED") if completed else "SOURCE_CAPTURE_IN_PROGRESS",
+        capture_elapsed_seconds=round(elapsed,3))
+    _write(root/"economic-source-inventory.json",report)
 
 
 def candidate_manifest(rows):
@@ -552,7 +610,7 @@ def pricing_coverage(captured,rows):
 
 
 
-def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
+def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -562,6 +620,17 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
     local_rpc_only(rpc)
     if type(seconds) is not int or not 60 <= seconds <= 1800:
         raise ValueError("invalid economic capture runtime budget")
+    if type(workers) is not int or not 1<=workers<=4:
+        raise ValueError("invalid economic source worker count")
+    if workers>1:
+        import os,math
+        # Do not permit concurrent reads to bypass the shared RPC limiter.
+        try:
+            interval=float(os.environ.get("SOLANA_RPC_MIN_INTERVAL_SECONDS","0"))
+        except ValueError as exc:
+            raise ValueError("parallel source capture requires RPC pacing") from exc
+        if not math.isfinite(interval) or not 0<interval<=10:
+            raise ValueError("parallel source capture requires RPC pacing")
     if (readiness.get("source") != "READ_ONLY_MAINNET_BACKED_SURFPOOL"
             or readiness.get("source_pool_count_limit") is not None
             or any(readiness.get(k) is not False for k in SAFE)
@@ -588,33 +657,58 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
         "source_runtime_budget_seconds":seconds,"search":search_report,"candidate_count":len(routes),
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
-    cache = {}
-    for i, route in enumerate(routes):
-        if time.monotonic() >= deadline:
-            break
+    report["capture_workers"]=workers
+    report["capture_schedule"]="BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT"
+    report["source_capture_checkpoint_interval"]=16
+    capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
+    def capture_one(i,cache):
+        route=routes[i]
         row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
         name=row["fixture"]
-        route["fee_conversion_path_candidates"] = index.candidates(route["start_mint"], route["legs"],diverse=True)
+        # Each thread owns its route entry and fixture file. Fee candidates
+        # are computed by the coordinator before submission, not by shared
+        # mutable graph indexes inside workers.
         row["fee_conversion_path_candidates"]=route["fee_conversion_path_candidates"]
+        partial=root/("."+name+".partial")
         try:
-            refresh = {}
-            captured = capture_with_context_refresh(capture,rpc,graph,i,root/name,
+            refresh={}
+            captured=capture_with_context_refresh(capture,rpc,graph,i,partial,
                 venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True)
-            raw = (root/name).read_bytes()
-            fixture = json.loads(raw)
+            raw=partial.read_bytes()
+            fixture=json.loads(raw)
             row.update(status="SOURCE_CAPTURED",source_slot=captured["source_slot"],
                 fixture_sha256=hashlib.sha256(raw).hexdigest(),
                 manifest_sha256=fixture["state_account_manifest_sha256"],source_context_refresh=refresh)
+            partial.replace(root/name)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
-            row["error_class"] = type(exc).__name__
-            row["diagnostic"]=str(exc)[:400]
-        report["routes"].append(row)
-        _write(root/"economic-source-inventory.json", report)
-    report["source_captured"] = sum(r["status"]=="SOURCE_CAPTURED" for r in report["routes"])
-    report["unattempted_candidates"] = len(routes)-len(report["routes"])
-    report["stop_reason"] = "TIME_BUDGET_REACHED" if report["unattempted_candidates"] else "CANDIDATES_EXHAUSTED"
+            row.update(status="SOURCE_CAPTURE_BLOCKED",error_class=type(exc).__name__,diagnostic=str(exc)[:400])
+            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh"):
+                row.pop(k,None)
+        finally:
+            partial.unlink(missing_ok=True)
+        return row
+    from threading import Lock
+    index_lock=Lock()
+    def work(i,cache):
+        route=routes[i]
+        with index_lock:
+            route["fee_conversion_path_candidates"]=index.candidates(route["start_mint"],route["legs"],diverse=True)
+        return capture_one(i,cache)
+    checkpoint=0
+    journal=root/"economic-source-attempts.jsonl"
+    with journal.open("w") as stream:
+        for batch in ordered_capture_batches(len(routes),workers=workers,deadline=deadline,work=work):
+            for row in batch:
+                if row["id"]!=candidate_rows[len(report["routes"])]["id"]:
+                    raise ValueError("economic capture completion order differs")
+                report["routes"].append(row)
+                stream.write(json.dumps(row,sort_keys=True,separators=(",",":"))+"\n")
+            stream.flush()
+            if len(report["routes"])-checkpoint>=report["source_capture_checkpoint_interval"]:
+                capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
+                checkpoint=len(report["routes"])
     validate_candidate_manifest(report,primary_rows)
-    _write(root/"economic-source-inventory.json", report)
+    capture_inventory_checkpoint(root,report,completed=True,elapsed=time.monotonic()-start)
     return report
 
 

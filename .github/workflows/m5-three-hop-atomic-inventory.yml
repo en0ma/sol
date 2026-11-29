@@ -389,7 +389,7 @@ jobs:
           readiness=json.loads((root/"full-authenticated-pool-inventory.json").read_text())
           primary=json.loads((root/"three-hop-inventory.json").read_text())
           report=prepare("http://127.0.0.1:8899",Path(os.environ["RUNNER_TEMP"])/"economic-campaign",readiness,
-              primary["routes"],seconds=int(os.environ["ECONOMIC_SOURCE_SECONDS"]))
+              primary["routes"],seconds=int(os.environ["ECONOMIC_SOURCE_SECONDS"]),workers=2)
           print(json.dumps({k:v for k,v in report.items() if k not in ("routes","candidate_routes")}))
           PY
       - uses: actions/upload-artifact@v4
