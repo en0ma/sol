@@ -17,6 +17,43 @@ BASELINE_SHA="63d0d8da3f4c7c7c2bbe8c2c5bc448a85c859e6f"
 BASELINE_ACCEPTED=111
 BASELINE_COUNT=140
 REPLAY_SHARDS=3
+RECENT_BASELINE_RUN=46254471120
+RECENT_BASELINE_SHA="847a8d01727129fd00811b045c051fa85829df26"
+RECENT_ORIGINAL_SHA256="d4900b996a49c8f542b20b716e2c22c4b4a16d580b50d48a7b2508d63782830e"
+RECENT_METRIC_SHA256=(
+    "d307c14a236e85729c63592ba54c0d9d9a8ba12a0a999ae382aec5751766774f",
+    "8609faced881d04d54430e4a5c380f46e191feac778f0c5461141a9115c7f64c",
+    "211405fab9e7bec75d398d535231970ad67dcfe22efde1feae02550982693a34",
+    "50fbe99067dffc4ada24e9d6c9870e8b1c05c9a27a307e7f79514973e7581513",
+    "1ba13ebe21b61b72b78100bbd8856faa7ea9fde6f077125900c9d6e83212a9cb",
+    "4079567faf8842ba71135f9c22771a600efe60ac9949f8dc0f6433a67aa1dbdb",
+    "df5ca731c563d748377813cbb72f86c7e4ffd96bf2ae2de2462bbe4c49945682",
+    "2805ed2d4f4cd3dfd964c9fc158850690f3f559698dea77f7ce37d628fa9106a",
+    "201a90128e2e88fc3b9a3553ffd6164ec0407c990cf57a92ee15ebae19e67fb0",
+    "4e25c1014441bd893318afa8516e66b90ee60a09dffe10f40e2b35f4e9fba8e3")
+
+
+def baseline_spec(run):
+    if type(run) is not int:
+        raise ValueError("invalid historical baseline run")
+    if run==BASELINE_RUN:
+        return BASELINE_SHA,BASELINE_ACCEPTED
+    if run==RECENT_BASELINE_RUN:
+        return RECENT_BASELINE_SHA,117
+    raise ValueError("historical baseline run not pinned")
+
+
+def baseline_artifacts(original_path,metrics_directory,run):
+    """Pin the newer original inventory and every raw metric artifact."""
+    baseline_spec(run)
+    paths=sorted(Path(metrics_directory).glob("*/three-hop-shard-metrics.json"))
+    identity={"original_sha256":file_sha(original_path),
+        "metrics_sha256":{p.parent.name:file_sha(p) for p in paths}}
+    if run==RECENT_BASELINE_RUN:
+        expected={"m5-three-hop-metrics-%d"%i:sha for i,sha in enumerate(RECENT_METRIC_SHA256)}
+        if identity["original_sha256"]!=RECENT_ORIGINAL_SHA256 or identity["metrics_sha256"]!=expected:
+            raise ValueError("pinned recent baseline artifact digest differs")
+    return paths,identity
 
 
 def read_json(path):
@@ -31,8 +68,9 @@ def write_json(path,value):
     Path(path).write_text(json.dumps(value,sort_keys=True,indent=2)+"\n")
 
 
-def validate_baseline(original,metrics):
-    """Require the exact old primary denominator, assignments and receipt IDs."""
+def validate_baseline(original,metrics,*,baseline_run=BASELINE_RUN):
+    """Require the pinned primary denominator, assignments and receipt IDs."""
+    _,expected_accepted=baseline_spec(baseline_run)
     if (not isinstance(original,dict) or original.get("status")!="SOURCE_THREE_HOP_INVENTORY"
             or any(original.get(k) is not False for k in SAFE)
             or not isinstance(original.get("routes"),list)
@@ -44,7 +82,7 @@ def validate_baseline(original,metrics):
     ids=[source_identity(r)[0] for r in original["routes"]]
     if len(set(ids))!=BASELINE_COUNT:
         raise ValueError("duplicate historical source identity")
-    accepted=set();signatures=set();failures={}
+    accepted=set();signatures=set();prior_rejected=set();failures={}
     for r in metrics:
         expected=original["routes"][r["shard"]::10]
         expected_ids=[v["id"] for v in expected]
@@ -60,6 +98,15 @@ def validate_baseline(original,metrics):
                 or len(set(packet_ids))!=len(packet_ids) or signatures.intersection(packet_ids)):
             raise ValueError("invalid historical accepted signature inventory")
         signatures.update(packet_ids);accepted.update(verified)
+        for field in ("distinct_rejected_retry_packet_signatures","distinct_final_rejected_packet_signatures"):
+            rejected_ids=r.get(field,[])
+            if (not isinstance(rejected_ids,list) or any(not isinstance(s,str) or not s for s in rejected_ids)
+                    or len(set(rejected_ids))!=len(rejected_ids)
+                    or set(rejected_ids)&(signatures|prior_rejected)):
+                raise ValueError("invalid historical rejected signature partition")
+            prior_rejected.update(rejected_ids)
+        if signatures&prior_rejected:
+            raise ValueError("historical accepted signature reuses rejected packet")
         by_id={v["id"]:v for v in expected}
         bindings=r.get("audited_source_bindings")
         if not isinstance(bindings,list) or [v["id"] for v in bindings]!=verified:
@@ -76,20 +123,19 @@ def validate_baseline(original,metrics):
             if f["start_mint"]!=by_id[f["id"]]["mints"][0]:
                 raise ValueError("historical rejected start mint differs")
             failures[f["id"]]=f
-    if len(accepted)!=BASELINE_ACCEPTED or len(failures)!=BASELINE_COUNT-BASELINE_ACCEPTED or accepted.intersection(failures):
+    if len(accepted)!=expected_accepted or len(failures)!=BASELINE_COUNT-expected_accepted or accepted.intersection(failures):
         raise ValueError("historical primary denominator differs")
-    return [r for r in original["routes"] if r["id"] in failures],failures,signatures
+    return [r for r in original["routes"] if r["id"] in failures],failures,signatures|prior_rejected
 
 
-def load_baseline(source_directory,original_path,metrics_directory):
+def load_baseline(source_directory,original_path,metrics_directory,*,baseline_run=BASELINE_RUN):
     root=Path(source_directory);original_path=Path(original_path)
     original=read_json(original_path)
     if (root/"three-hop-inventory.json").read_bytes()!=original_path.read_bytes():
         raise ValueError("historical original source artifact differs")
-    paths=sorted(Path(metrics_directory).glob("*/three-hop-shard-metrics.json"))
-    rejected,failures,signatures=validate_baseline(original,[read_json(p) for p in paths])
-    return rejected,failures,signatures,{"original_sha256":file_sha(original_path),
-        "metrics_sha256":{p.parent.name:file_sha(p) for p in paths}}
+    paths,identity=baseline_artifacts(original_path,metrics_directory,baseline_run)
+    rejected,failures,signatures=validate_baseline(original,[read_json(p) for p in paths],baseline_run=baseline_run)
+    return rejected,failures,signatures,identity
 
 
 def source_fixture(root,row):
@@ -105,7 +151,7 @@ def source_fixture(root,row):
     return path
 
 
-def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
+def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard,baseline_run=BASELINE_RUN):
     from arb.m5_three_hop_atomic_inventory import offline_simulate,_audit_primary_inventory
     from arb.pumpswap_local_simulation import local_rpc_only
     import os
@@ -114,7 +160,9 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
         raise ValueError("historical recovery requires isolated offline fork")
     if type(shard) is not int or not 0<=shard<REPLAY_SHARDS:
         raise ValueError("invalid historical recovery shard")
-    rejected,failures,old_signatures,identity=load_baseline(source_directory,original_path,metrics_directory)
+    baseline_sha,_=baseline_spec(baseline_run)
+    rejected,failures,old_signatures,identity=load_baseline(source_directory,original_path,metrics_directory,
+        baseline_run=baseline_run)
     rows=rejected[shard::REPLAY_SHARDS]
     if not 1<=len(rows)<=14:
         raise ValueError("historical recovery shard exceeds ordinary audit workload")
@@ -136,7 +184,7 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
     write_json(root/"historical-independent-audit.json",audit)
     accepted=set(audit["verified_route_ids"])
     result={"status":"HISTORICAL_REJECTED_CONTROL_REPLAY_ONLY",
-        "baseline_run":BASELINE_RUN,"baseline_sha":BASELINE_SHA,**identity,
+        "baseline_run":baseline_run,"baseline_sha":baseline_sha,**identity,
         "shard":shard,"expected_ids":expected_ids,"attempted":len(rows),
         "independently_recovered":len(accepted),"accepted_ids":audit["verified_route_ids"],
         "new_accepted_packet_signatures":audit["distinct_packet_signatures"],
@@ -153,7 +201,7 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard):
     return result
 
 
-def aggregate_replays(original_path,metrics_directory,replays_directory):
+def aggregate_replays(original_path,metrics_directory,replays_directory,*,baseline_run=BASELINE_RUN):
     """Reconcile every original rejection with independently audited shards.
 
     Reopen downloaded source fixtures and accepted/terminal receipt hashes;
@@ -162,10 +210,9 @@ def aggregate_replays(original_path,metrics_directory,replays_directory):
     """
     from collections import Counter
     original=read_json(original_path)
-    paths=sorted(Path(metrics_directory).glob("*/three-hop-shard-metrics.json"))
-    rejected,failures,prior_signatures=validate_baseline(original,[read_json(p) for p in paths])
-    identity={"original_sha256":file_sha(original_path),
-        "metrics_sha256":{p.parent.name:file_sha(p) for p in paths}}
+    baseline_sha,_=baseline_spec(baseline_run)
+    paths,identity=baseline_artifacts(original_path,metrics_directory,baseline_run)
+    rejected,failures,prior_signatures=validate_baseline(original,[read_json(p) for p in paths],baseline_run=baseline_run)
     roots=sorted(Path(replays_directory).glob("*/historical-replay"))
     if len(roots)!=REPLAY_SHARDS:
         raise ValueError("missing historical recovery artifact shards")
@@ -178,7 +225,7 @@ def aggregate_replays(original_path,metrics_directory,replays_directory):
         shard=summary.get("shard")
         if (type(shard) is not int or not 0<=shard<REPLAY_SHARDS or shard in seen_shards
                 or summary.get("status")!="HISTORICAL_REJECTED_CONTROL_REPLAY_ONLY"
-                or summary.get("baseline_run")!=BASELINE_RUN or summary.get("baseline_sha")!=BASELINE_SHA
+                or summary.get("baseline_run")!=baseline_run or summary.get("baseline_sha")!=baseline_sha
                 or summary.get("excluded_from_primary_inventory") is not True
                 or any(summary.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))
                 or any(summary.get(k)!=v for k,v in identity.items())
@@ -262,7 +309,7 @@ def aggregate_replays(original_path,metrics_directory,replays_directory):
     if len(rows)!=len(rejected) or len({r["id"] for r in rows})!=len(rejected):
         raise ValueError("historical replay global rejected route coverage differs")
     return {"status":"HISTORICAL_REPLAY_ARTIFACT_PARTITIONS_RECONCILED",
-        "baseline_run":BASELINE_RUN,"baseline_sha":BASELINE_SHA,**identity,
+        "baseline_run":baseline_run,"baseline_sha":baseline_sha,**identity,
         "attempted":len(rows),"independently_recovered":len(accepted),
         "accepted_ids":sorted(accepted),"source_slot_range":[min(slots),max(slots)],
         "packet_counts":dict(packet_counts),"distinct_audited_signatures":len(seen),
@@ -318,8 +365,10 @@ def main():
     p.add_argument("--source",required=True);p.add_argument("--original",required=True)
     p.add_argument("--metrics",required=True);p.add_argument("--output",required=True)
     p.add_argument("--shard",type=int,required=True)
+    p.add_argument("--baseline-run",type=int,choices=(BASELINE_RUN,RECENT_BASELINE_RUN),default=BASELINE_RUN)
     a=p.parse_args()
-    result=replay("http://127.0.0.1:8899",a.source,a.original,a.metrics,a.output,shard=a.shard)
+    result=replay("http://127.0.0.1:8899",a.source,a.original,a.metrics,a.output,
+        shard=a.shard,baseline_run=a.baseline_run)
     print(json.dumps({k:v for k,v in result.items() if k not in ("rows","new_accepted_packet_signatures","new_rejected_retry_packet_signatures")}))
 
 
