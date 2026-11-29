@@ -598,7 +598,7 @@ jobs:
   economic-offline-research:
     needs: [source-preparation, primary-native-sdk]
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 85
     env:
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
@@ -650,6 +650,19 @@ jobs:
                          primary_rows=original["routes"])
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
+          PY
+      - name: Independently reopen economic source and signed evidence artifacts
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign
+          root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
+          original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
+                               "three-hop-inventory.json").read_text())
+          report=audit_economic_campaign(root,primary_rows=original["routes"],audit_seconds=1800)
+          print(json.dumps({k:v for k,v in report.items() if k not in ("accepted","packet_signatures")}))
           PY
       - uses: actions/upload-artifact@v4
         if: always()

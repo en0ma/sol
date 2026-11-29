@@ -716,14 +716,18 @@ def audit_signed_core(receipt,fixture,row,amount):
                 bitmap_account_audits.append(audit_initialized_bitmap_instruction(
                     fixture,leg_index=i,ordered_metas=metas,authority=owner,
                     user_input=accounts[i],user_output=accounts[i+1]))
-    from arb.raydium_clmm_ticks import verify_extended_direction
+    from arb.raydium_clmm_ticks import verify_captured_direction
     for i,proof in enumerate(fixture["leg_evidence_by_index"]):
         aux=proof.get("auxiliary",{})
-        if venues[i]=="raydium_clmm" and aux.get("extended_tick_source") is not None:
-            extension=verify_extended_direction(fixture["route_pool_addresses"][i],mints[i],aux,fixture)
-            metas={str(keys[k]) for k in positive.message.instructions[i].accounts}
-            if not {extension,*aux["extended_tick_source"]["ordered_arrays"]}<=metas:
+        if venues[i]=="raydium_clmm":
+            extension,directional=verify_captured_direction(
+                fixture["route_pool_addresses"][i],mints[i],aux,fixture)
+            metas=[str(keys[k]) for k in positive.message.instructions[i].accounts]
+            if extension is not None and not {extension,*aux["extended_tick_source"]["ordered_arrays"]}<=set(metas):
                 raise ValueError("CLMM signed extension or directional tick array mismatch")
+            if directional is not None:
+                if [a for a in metas if a in set(directional)]!=directional:
+                    raise ValueError("CLMM signed contextual directional array order mismatch")
     from arb.whirlpool_ticks import verify_sparse_tick_fixture
     absent=verify_sparse_tick_fixture(fixture)
     if absent:

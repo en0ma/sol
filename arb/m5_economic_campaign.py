@@ -546,3 +546,149 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         raise ValueError("economic campaign packet signature coverage mismatch")
     _write(root/"economic-offline-report.json",report)
     return report
+
+
+def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
+    """Independent artifact recheck; no signer, network or simulator is used.
+
+    Authenticate retained source identities, independently recompute every
+    successful size plan, rank again and verify accepted packet/CPI/SPL and
+    rollback evidence from the persisted receipts. An incomplete audit must
+    fail the independent gate, not silently report zero profitable routes.
+    """
+    from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.m5_signed_start_mint_economics import signed_net_economics
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    if type(audit_seconds) is not int or not 1<=audit_seconds<=1800:
+        raise ValueError("invalid economic independent audit budget")
+    root=Path(directory)
+    source_raw=(root/"economic-source-inventory.json").read_bytes()
+    report_raw=(root/"economic-offline-report.json").read_bytes()
+    source=json.loads(source_raw); report=json.loads(report_raw)
+    captured=validate_source_inventory(source)
+    validate_candidate_manifest(source,primary_rows)
+    if (not isinstance(report,dict)
+            or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
+            or report.get("source_inventory_sha256")!=hashlib.sha256(source_raw).hexdigest()
+            or report.get("candidate_inventory_sha256")!=source["candidate_inventory_sha256"]
+            or report.get("primary_exclusion_rechecked") is not True
+            or report.get("excluded_from_primary_inventory") is not True
+            or report.get("net_profit_verified") is not False
+            or any(report.get(k) is not False for k in SAFE)
+            or report.get("source_captured")!=len(captured)
+            or not isinstance(report.get("pricing_rows"),list)
+            or not isinstance(report.get("attempts"),list)):
+        raise ValueError("invalid persisted economic campaign identity")
+    rows=report["pricing_rows"]; attempts=report["attempts"]
+    coverage=pricing_coverage(captured,rows)
+    if any(report.get(k)!=v for k,v in coverage.items()):
+        raise ValueError("economic persisted pricing coverage differs")
+    deadline=time.monotonic()+audit_seconds
+    def check_time():
+        if time.monotonic()>=deadline:
+            raise RuntimeError("economic independent artifact audit time budget exhausted")
+    originals={r["id"]:r for r in captured}
+    ranked=rank_positive(rows)
+    if (report.get("ranked_positive")!=ranked or report.get("positive_modeled_candidates")!=len(ranked)
+            or len(attempts)>len(ranked)
+            or report.get("unattempted_positive_candidates")!=len(ranked)-len(attempts)):
+        raise ValueError("economic persisted ranking or signed attempt coverage differs")
+    for row,original in zip(rows,captured):
+        if any(row.get(k)!=v for k,v in original.items()):
+            raise ValueError("economic pricing row differs from captured source")
+    # Validate every captured fixture, including those outside the pricing
+    # deadline. Recompute all retained successful plans from their source bytes.
+    checked=0;plans=0;blocked=0
+    by_id={r["id"]:r for r in rows}
+    for original in captured:
+        check_time()
+        f=_fixture(root,original);checked+=1
+        priced=by_id.get(original["id"])
+        if priced is None:
+            continue
+        recorded=priced.get("size_plan")
+        if recorded is None:
+            blocked+=1
+            if not isinstance(priced.get("pricing_error_class"),str):
+                raise ValueError("economic blocked pricing lacks explicit error")
+            if "size_grid" in priced and source_size_grid(f)!=priced["size_grid"]:
+                raise ValueError("economic blocked pricing grid differs")
+            continue
+        grid=source_size_grid(f)
+        if grid!=priced.get("size_grid"):
+            raise ValueError("economic independently derived size grid differs")
+        plan=primary_economic_size_plan(f,amount_in=BASE,amounts=grid["amounts"])
+        if plan!=recorded:
+            raise ValueError("economic independently recomputed native size plan differs")
+        plans+=1
+    seen=set();accepted=[];receipt_names=set();rejected=0;preparation_blocked=0
+    for attempt,candidate in zip(attempts,ranked):
+        check_time()
+        if (not isinstance(attempt,dict) or any(attempt.get(k)!=v for k,v in candidate.items())
+                or attempt.get("net_profit_verified") is not False
+                or any(attempt.get(k) is not False for k in SAFE)):
+            raise ValueError("economic signed attempt differs from ranked candidate")
+        rid=candidate["id"];original=originals[rid]
+        name="receipt-"+rid+".json"
+        if attempt.get("status")=="SIGNED_PREPARATION_BLOCKED":
+            if (not isinstance(attempt.get("error_class"),str)
+                    or any(k in attempt for k in ("receipt_sha256","audit","economics"))
+                    or (root/name).exists()):
+                raise ValueError("economic preparation blocker contains receipt claim")
+            preparation_blocked+=1
+            continue
+        raw=(root/name).read_bytes();receipt_names.add(name)
+        if hashlib.sha256(raw).hexdigest()!=attempt.get("receipt_sha256"):
+            raise ValueError("economic retained signed receipt digest mismatch")
+        receipt=json.loads(raw)
+        if (not isinstance(receipt,dict) or any(receipt.get(k) is not False for k in SAFE)
+                or receipt.get("state_accounts_observed_slot")!=original["source_slot"]
+                or receipt.get("state_account_manifest_sha256")!=original["manifest_sha256"]):
+            raise ValueError("economic retained receipt source or safety mismatch")
+        runner_accepted=(receipt.get("signed_atomic_simulation_verified") is True
+                         and receipt.get("rollback_failure_case_verified") is True)
+        if attempt.get("status")=="SIGNED_RECEIPT_NOT_ACCEPTED":
+            if runner_accepted or "audit" in attempt or "economics" in attempt:
+                raise ValueError("economic rejected attempt contains acceptance evidence")
+            rejected+=1
+            continue
+        if attempt.get("status")!="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED" or not runner_accepted:
+            raise ValueError("economic invalid accepted attempt status")
+        f=_fixture(root,original)
+        audit=audit_signed_core(receipt,f,original,candidate["amount"])
+        if audit!=attempt.get("audit"):
+            raise ValueError("economic persisted signed audit differs")
+        reserve_receipt_signatures(receipt,seen)
+        clock=contextual_pricing_clock(f)
+        economics=signed_net_economics(receipt,start_mint=original["start_mint"],
+            source_slot=original["source_slot"],fixture=f,
+            observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
+        if economics!=attempt.get("economics") or economics.get("net_profit_verified") is not False:
+            raise ValueError("economic independently recomputed signed economics differ")
+        accepted.append({"id":rid,"source_slot":original["source_slot"],
+                         "start_mint":original["start_mint"],"amount":candidate["amount"],
+                         "receipt_sha256":attempt["receipt_sha256"],"economics":economics,**SAFE})
+    if {p.name for p in root.glob("receipt-EC-*.json")}!=receipt_names:
+        raise ValueError("economic retained signed receipt inventory differs")
+    positive=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
+                 and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted)
+    if (report.get("independently_accepted")!=len(accepted)
+            or report.get("distinct_packet_signatures")!=len(seen)
+            or report.get("packet_signatures")!=sorted(seen)
+            or report.get("positive_estimated_net_accepted")!=positive
+            or len(seen)!=2*len(accepted)):
+        raise ValueError("economic independent signed count or signature coverage differs")
+    result={"status":"ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+        "source_inventory_sha256":hashlib.sha256(source_raw).hexdigest(),
+        "offline_report_sha256":hashlib.sha256(report_raw).hexdigest(),
+        "candidate_inventory_sha256":source["candidate_inventory_sha256"],
+        "captured_fixtures_rechecked":checked,"size_plans_recomputed":plans,
+        "pricing_errors_not_recomputed":blocked,
+        "positive_modeled_candidates":len(ranked),"signed_attempts":len(attempts),
+        "signed_preparation_blocked":preparation_blocked,"rejected_receipts_not_promoted":rejected,
+        "independently_accepted":len(accepted),"positive_estimated_net_accepted":positive,
+        "packet_signatures":sorted(seen),"accepted":accepted,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    _write(root/"economic-independent-audit.json",result)
+    return result

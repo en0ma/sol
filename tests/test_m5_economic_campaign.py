@@ -178,4 +178,60 @@ class EconomicCampaignTests(unittest.TestCase):
             fixture["state_account_manifest_sha256"]=digest(accounts,keys,42)
             with self.assertRaises(ValueError):source_size_grid(fixture)
 
+    def test_independent_economic_audit_reopens_captured_inventory(self):
+        import hashlib,json,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import (candidate_manifest,audit_economic_campaign,
+            pricing_coverage,denominated_amounts,SIZE_GRID_POLICY)
+        manifest,checksum=candidate_manifest([route("A",2,"a")])
+        captured={**manifest[0],"status":"SOURCE_CAPTURED","source_slot":42,
+                  "fixture_sha256":"1"*64,"manifest_sha256":"x"*64}
+        source={"status":"ECONOMIC_SOURCE_RESEARCH_ONLY","excluded_from_primary_inventory":True,
+            "candidate_routes":manifest,"candidate_inventory_sha256":checksum,
+            "candidate_count":1,"routes":[captured],"unattempted_candidates":0,
+            "stop_reason":"CANDIDATES_EXHAUSTED","source_captured":1,
+            "search":{"primary_routes_excluded":0,"per_length":{
+                str(h):{"routes":int(h==2)} for h in range(2,7)}},**SAFE}
+        grid={"policy":SIZE_GRID_POLICY,"start_mint":"A","source_slot":42,
+            "manifest_sha256":"x"*64,"first_venue":"orca","first_pool":captured["legs"][0]["pool"],
+            "input_vault":"v","input_vault_base_units":50,"mint_decimals":9,
+            "additional_size_bound_base_units":0,"amounts":denominated_amounts(9,50),
+            "liquidity_bound_verified":False,**SAFE}
+        pricing={**captured,"size_grid":grid,"size_plan":row(captured["id"],"A",-1)["size_plan"],
+                 "net_profit_verified":False}
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            raw=json.dumps(source).encode()
+            (root/"economic-source-inventory.json").write_bytes(raw)
+            report={"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY",
+                "source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
+                "candidate_inventory_sha256":checksum,"source_captured":1,
+                "primary_exclusion_rechecked":True,"excluded_from_primary_inventory":True,
+                "net_profit_verified":False,"pricing_rows":[pricing],"attempts":[],
+                "ranked_positive":[],"positive_modeled_candidates":0,"independently_accepted":0,
+                "distinct_packet_signatures":0,"packet_signatures":[],
+                "positive_estimated_net_accepted":0,"unattempted_positive_candidates":0,
+                **pricing_coverage([captured],[pricing]),**SAFE}
+            path=root/"economic-offline-report.json"
+            path.write_text(json.dumps(report))
+            with patch("arb.m5_economic_campaign._fixture",return_value={}),patch(
+                "arb.m5_economic_campaign.source_size_grid",return_value=grid),patch(
+                "arb.m5_source_indicative_route_chain.primary_economic_size_plan",
+                return_value=pricing["size_plan"]):
+                audit=audit_economic_campaign(root,primary_rows=[])
+                self.assertEqual(audit["captured_fixtures_rechecked"],1)
+                self.assertEqual(audit["size_plans_recomputed"],1)
+                self.assertEqual(audit["independently_accepted"],0)
+                self.assertTrue((root/"economic-independent-audit.json").is_file())
+                for key,value in (("positive_modeled_candidates",1),("source_inventory_sha256","bad"),
+                                  ("priced_candidates",0),("distinct_packet_signatures",1)):
+                    path.write_text(json.dumps({**report,key:value}))
+                    with self.assertRaises(ValueError):
+                        audit_economic_campaign(root,primary_rows=[])
+                path.write_text(json.dumps(report))
+                (root/"receipt-EC-99999.json").write_text("{}")
+                with self.assertRaisesRegex(ValueError,"receipt inventory"):
+                    audit_economic_campaign(root,primary_rows=[])
+
 if __name__=="__main__":unittest.main()
