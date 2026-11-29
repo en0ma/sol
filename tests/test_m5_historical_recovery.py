@@ -48,6 +48,25 @@ class HistoricalRecoveryTests(unittest.TestCase):
         metrics[9]["distinct_packet_signatures"][0]="old-prefix"
         with self.assertRaises(ValueError):validate_baseline(original,metrics,baseline_run=RECENT_BASELINE_RUN)
 
+    def test_primary_323_requires_129_acceptances_and_excludes_original_packets(self):
+        from arb.m5_historical_recovery import PRIMARY_323_RUN
+        original,metrics=self.baseline()
+        for m in metrics:
+            while m["failures"] and sum(x["verified"] for x in metrics)<129:
+                r=m["failures"].pop(0);rid=r["id"]
+                m["verified"]+=1;m["independently_audited"]+=1
+                m["verified_route_ids"].append(rid)
+                m["distinct_packet_signatures"].extend((rid+"a",rid+"b"))
+                m["audited_source_bindings"].append({"id":rid,"fixture_sha256":"a"*64,
+                    "pools":["p","q","r"],"start_mint":"A"})
+        metrics[0]["distinct_final_rejected_packet_signatures"]=["old-final"]
+        rejected,failures,signatures=validate_baseline(original,metrics,baseline_run=PRIMARY_323_RUN)
+        self.assertEqual(len(rejected),11)
+        self.assertEqual(len(signatures),259)
+        self.assertEqual([len(rejected[i::3]) for i in range(3)],[4,4,3])
+        metrics[9]["distinct_rejected_prefix_packet_signatures"]=["old-final"]
+        with self.assertRaises(ValueError):validate_baseline(original,metrics,baseline_run=PRIMARY_323_RUN)
+
     def test_recent_baseline_artifact_digests_are_pinned(self):
         import tempfile
         from pathlib import Path
