@@ -39,12 +39,13 @@ class HistoricalRecoveryTests(unittest.TestCase):
             m["audited_source_bindings"].append({"id":rid,"fixture_sha256":"a"*64,
                 "pools":["p","q","r"],"start_mint":"A"})
         metrics[0]["distinct_rejected_retry_packet_signatures"]=["old-rejected"]
+        metrics[1]["distinct_rejected_prefix_packet_signatures"]=["old-prefix"]
         rejected,failures,signatures=validate_baseline(original,metrics,baseline_run=RECENT_BASELINE_RUN)
         self.assertEqual(len(rejected),23)
-        self.assertEqual(len(signatures),235)
+        self.assertEqual(len(signatures),236)
         self.assertEqual([len(rejected[i::3]) for i in range(3)],[8,8,7])
         with self.assertRaises(ValueError):validate_baseline(original,metrics)
-        metrics[9]["distinct_packet_signatures"][0]="old-rejected"
+        metrics[9]["distinct_packet_signatures"][0]="old-prefix"
         with self.assertRaises(ValueError):validate_baseline(original,metrics,baseline_run=RECENT_BASELINE_RUN)
 
     def test_recent_baseline_artifact_digests_are_pinned(self):

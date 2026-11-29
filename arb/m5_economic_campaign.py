@@ -1151,7 +1151,7 @@ def audit_signature_partition(primary_reports,economic_audit):
                 or len(items)!=len(set(items)) or (expected is not None and len(items)!=expected)):
             raise ValueError("invalid or duplicate audited signature inventory")
         return set(items)
-    accepted=set();rejected=set();terminal=set()
+    accepted=set();rejected=set();terminal=set();prefix=set()
     for report in primary_reports:
         count=report.get("verified")
         if type(count) is not int or not 0<=count<=14 or report.get("independently_audited")!=count:
@@ -1159,9 +1159,10 @@ def audit_signature_partition(primary_reports,economic_audit):
         a=signatures(report.get("distinct_packet_signatures"),2*count)
         r=signatures(report.get("distinct_rejected_retry_packet_signatures"))
         t=signatures(report.get("distinct_final_rejected_packet_signatures",[]))
-        if a&r or (a|r)&t or (accepted|rejected|terminal)&(a|r|t):
+        p=signatures(report.get("distinct_rejected_prefix_packet_signatures",[]))
+        if a&r or (a|r)&t or (a|r|t)&p or (accepted|rejected|terminal|prefix)&(a|r|t|p):
             raise ValueError("duplicate packet between primary audit shards")
-        accepted.update(a);rejected.update(r);terminal.update(t)
+        accepted.update(a);rejected.update(r);terminal.update(t);prefix.update(p)
     count=economic_audit.get("independently_accepted")
     if type(count) is not int or count<0:
         raise ValueError("invalid independent economic accepted count")
@@ -1169,13 +1170,14 @@ def audit_signature_partition(primary_reports,economic_audit):
     economic_rejected=signatures(economic_audit.get("rejected_packet_signatures",[]))
     if economic&economic_rejected:
         raise ValueError("economic accepted packet reuses rejected signature")
-    if (economic|economic_rejected)&(accepted|rejected|terminal):
+    if (economic|economic_rejected)&(accepted|rejected|terminal|prefix):
         raise ValueError("economic packet reuses primary signature")
     return {"status":"PRIMARY_AND_ECONOMIC_SIGNATURE_PARTITION_RECHECKED",
         "primary_accepted_packet_count":len(accepted),"primary_rejected_retry_packet_count":len(rejected),
         "primary_final_rejected_packet_count":len(terminal),
+        "primary_rejected_prefix_packet_count":len(prefix),
         "economic_accepted_packet_count":len(economic),
         "economic_rejected_packet_count":len(economic_rejected),
-        "distinct_audited_packet_count":len(accepted|rejected|terminal|economic|economic_rejected),
+        "distinct_audited_packet_count":len(accepted|rejected|terminal|prefix|economic|economic_rejected),
         "primary_and_economic_routes_counted_separately":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

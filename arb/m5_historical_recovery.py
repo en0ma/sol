@@ -98,7 +98,8 @@ def validate_baseline(original,metrics,*,baseline_run=BASELINE_RUN):
                 or len(set(packet_ids))!=len(packet_ids) or signatures.intersection(packet_ids)):
             raise ValueError("invalid historical accepted signature inventory")
         signatures.update(packet_ids);accepted.update(verified)
-        for field in ("distinct_rejected_retry_packet_signatures","distinct_final_rejected_packet_signatures"):
+        for field in ("distinct_rejected_retry_packet_signatures","distinct_final_rejected_packet_signatures",
+                "distinct_rejected_prefix_packet_signatures"):
             rejected_ids=r.get(field,[])
             if (not isinstance(rejected_ids,list) or any(not isinstance(s,str) or not s for s in rejected_ids)
                     or len(set(rejected_ids))!=len(rejected_ids)
@@ -178,7 +179,8 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard,b
     if [r["id"] for r in report["routes"]]!=expected_ids:
         raise ValueError("historical recovery attempted route inventory differs")
     fresh=(set(audit["distinct_packet_signatures"])|set(audit["distinct_rejected_retry_packet_signatures"])
-           |set(audit["distinct_final_rejected_packet_signatures"]))
+           |set(audit["distinct_final_rejected_packet_signatures"])
+           |set(audit["distinct_rejected_prefix_packet_signatures"]))
     if fresh&old_signatures:
         raise ValueError("historical recovery reuses accepted prior signature")
     write_json(root/"historical-independent-audit.json",audit)
@@ -190,6 +192,7 @@ def replay(rpc,source_directory,original_path,metrics_directory,output,*,shard,b
         "new_accepted_packet_signatures":audit["distinct_packet_signatures"],
         "new_rejected_retry_packet_signatures":audit["distinct_rejected_retry_packet_signatures"],
         "new_final_rejected_packet_signatures":audit["distinct_final_rejected_packet_signatures"],
+        "new_rejected_prefix_packet_signatures":audit["distinct_rejected_prefix_packet_signatures"],
         "rows":[{"id":r["id"],"prior_failure":failures[r["id"]],
             "fixture_sha256":r["source_fixture_sha256"],
             "replay_status":r["simulation_status"],
@@ -248,11 +251,13 @@ def aggregate_replays(original_path,metrics_directory,replays_directory,*,baseli
         signature_sets={}
         for kind,field in (("accepted","distinct_packet_signatures"),
                 ("rejected_retry","distinct_rejected_retry_packet_signatures"),
-                ("final_rejected","distinct_final_rejected_packet_signatures")):
+                ("final_rejected","distinct_final_rejected_packet_signatures"),
+                ("rejected_prefix","distinct_rejected_prefix_packet_signatures")):
             sigs=audit[field]
             summary_field={"accepted":"new_accepted_packet_signatures",
                 "rejected_retry":"new_rejected_retry_packet_signatures",
-                "final_rejected":"new_final_rejected_packet_signatures"}[kind]
+                "final_rejected":"new_final_rejected_packet_signatures",
+                "rejected_prefix":"new_rejected_prefix_packet_signatures"}[kind]
             if (not isinstance(sigs,list) or any(not isinstance(s,str) or not s for s in sigs)
                     or len(sigs)!=len(set(sigs)) or summary.get(summary_field)!=sigs
                     or set(sigs)&(seen|prior_signatures)
@@ -265,7 +270,12 @@ def aggregate_replays(original_path,metrics_directory,replays_directory,*,baseli
                 or set(terminal_by_id)&set(verified) or not set(terminal_by_id)<=set(ids)
                 or {r["signature"] for r in terminal_by_id.values()}!=signature_sets["final_rejected"]):
             raise ValueError("historical terminal rejection coverage differs")
-        observed_accepted=set();observed_retry=set()
+        prefix_by_key={(r["id"],r["attempt_index"]):r for r in audit["rejected_prefix_packet_evidence"]}
+        if (len(prefix_by_key)!=len(audit["rejected_prefix_packet_evidence"])
+                or {r["signature"] for r in prefix_by_key.values()}!=signature_sets["rejected_prefix"]
+                or not {rid for rid,_ in prefix_by_key}<=set(ids)):
+            raise ValueError("historical rejected prefix evidence coverage differs")
+        observed_accepted=set();observed_retry=set();observed_prefix=set()
         for source,result,recorded in zip(expected,summary["rows"],report["routes"]):
             rid=source["id"];path=source_fixture(root,source);fixture=read_json(path)
             slot=fixture["state_accounts_observed_slot"];slots.append(slot)
@@ -291,6 +301,22 @@ def aggregate_replays(original_path,metrics_directory,replays_directory,*,baseli
                 elif receipt["signed_transaction_signature"]!=binding["signature"]:
                     raise ValueError("historical terminal rejected signature differs")
             for i,attempt in enumerate(recorded.get("signed_exact_input_attempts",[])):
+                if "rejected_prefix_receipt" in attempt:
+                    name="rejected-prefix-%s-%02d.json"%(rid,i+1)
+                    prefix_path=root/name
+                    binding=prefix_by_key[(rid,i)]
+                    packet=read_json(prefix_path)
+                    if (attempt.get("status")!="PREFIX_OR_PREPARATION_REJECTED"
+                            or attempt["rejected_prefix_receipt"]!=name
+                            or attempt.get("rejected_prefix_receipt_sha256")!=file_sha(prefix_path)
+                            or binding.get("receipt_sha256")!=file_sha(prefix_path)
+                            or binding.get("fixture_sha256")!=source["source_fixture_sha256"]
+                            or binding.get("source_slot")!=slot
+                            or binding.get("amount")!=attempt["amount_base_units"]
+                            or binding.get("signature")!=packet["signed_transaction_signature"]
+                            or binding["signature"] in observed_prefix):
+                        raise ValueError("historical retained prefix receipt differs")
+                    observed_prefix.add(binding["signature"])
                 if attempt.get("status")!="RECEIPT_REJECTED_RETRY":
                     continue
                 name="rejected-retry-%s-%02d.json"%(rid,i+1)
@@ -304,7 +330,8 @@ def aggregate_replays(original_path,metrics_directory,replays_directory,*,baseli
             venue=failures[rid].get("venue") or "UNATTRIBUTED"
             venue_counts[venue]+=1;recovered_counts[venue]+=int(success)
             rows.append({**result,"source_slot":slot,**SAFE})
-        if observed_accepted!=signature_sets["accepted"] or observed_retry!=signature_sets["rejected_retry"]:
+        if (observed_accepted!=signature_sets["accepted"] or observed_retry!=signature_sets["rejected_retry"]
+                or observed_prefix!=signature_sets["rejected_prefix"]):
             raise ValueError("historical retained packet signature inventory differs")
     if len(rows)!=len(rejected) or len({r["id"] for r in rows})!=len(rejected):
         raise ValueError("historical replay global rejected route coverage differs")

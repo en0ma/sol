@@ -490,6 +490,7 @@ jobs:
                    "distinct_packet_signatures":audit["distinct_packet_signatures"],
                    "distinct_rejected_retry_packet_signatures":audit["distinct_rejected_retry_packet_signatures"],
                    "distinct_final_rejected_packet_signatures":audit["distinct_final_rejected_packet_signatures"],
+                   "distinct_rejected_prefix_packet_signatures":audit["distinct_rejected_prefix_packet_signatures"],
                    "audited_source_bindings":[{k:x[k] for k in ("id","fixture_sha256","start_mint","pools")} for x in audit["attempts"]],
                    "economic_rows":audit["economic_rows"],
                    "pre_sign_size_rows":audit["pre_sign_size_rows"],
@@ -837,8 +838,12 @@ jobs:
           terminal_signatures=[s for r in reports for s in r["distinct_final_rejected_packet_signatures"]]
           assert len(terminal_signatures)==len(set(terminal_signatures)), "duplicate final rejected packet across shards"
           assert not set(terminal_signatures)&(set(signatures)|set(rejected_signatures)), "terminal packet reused"
+          prefix_signatures=[s for r in reports for s in r["distinct_rejected_prefix_packet_signatures"]]
+          assert len(prefix_signatures)==len(set(prefix_signatures)), "duplicate rejected prefix packet across shards"
+          assert not set(prefix_signatures)&(set(signatures)|set(rejected_signatures)|set(terminal_signatures)), "prefix packet reused"
           print(json.dumps({"independently_rechecked_rejected_retry_packets":len(rejected_signatures),
-                            "independently_rechecked_terminal_rejected_packets":len(terminal_signatures)}))
+                            "independently_rechecked_terminal_rejected_packets":len(terminal_signatures),
+                            "independently_rechecked_rejected_prefix_packets":len(prefix_signatures)}))
           assert len(attempts)==140 and len(set(attempts))==140, "duplicate or missing attempted routes"
           assert len(verified)==len(set(verified)) and set(verified)<=set(attempts), "invalid verified route identities"
           selected_starts={mint for r in reports for mint in r["selected_start_mints"]}
