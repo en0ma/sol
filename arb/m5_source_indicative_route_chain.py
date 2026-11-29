@@ -219,6 +219,78 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}
 
 
+def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
+    """Search larger, source-denominated amounts for a confirmed dust failure.
+
+    Only a complete native route chain justifies these extra signed trials.
+    Preserve ordinary bounded retry sizes; the extra grid is not a claim
+    of monotonic pricing, minimum executable amount or vault liquidity.
+    """
+    from arb.m5_economic_campaign import source_size_grid
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    if (any(fixture.get(k) is not False for k in SAFE)
+            or type(amount_in) is not int or not 0<amount_in<2**64
+            or type(failed_leg) is not int or not 0<=failed_leg<len(venues)
+            or not isinstance(excluded,list) or len(set(excluded))!=len(excluded)
+            or any(type(a) is not int or not 0<a<2**64 for a in excluded)):
+        raise ValueError("invalid source-native dust sizing request")
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        return None
+    sizing=source_size_grid(fixture)
+    # Limit new probes to 0.01% of the first input vault and 10,000 times
+    # the original control. Existing ordinary retries are unchanged.
+    upper=min(sizing["input_vault_base_units"]//10000,amount_in*10000,2**64-1)
+    amounts=sorted({*sizing["amounts"],*(amount_in*f for f in (100,300,1000,3000,10000))}
+                   -set(excluded))
+    samples=[];eligible=[]
+    for amount in amounts:
+        if not amount_in<amount<=upper:
+            continue
+        model=contextual_economic_model(fixture,amount_in=amount)
+        status=model["status"]
+        output=model.get("output_base_units")
+        if (model.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                or model.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+                or model.get("input_base_units")!=amount or model.get("pricing_clock")!=clock
+                or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+            raise ValueError("dust model source identity mismatch")
+        sample={"amount":amount,"status":status,"output":output,
+                "blocked_leg":model.get("blocked_leg"),"blocked_venue":model.get("blocked_venue")}
+        if status=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+            trace=model.get("native_chain",{}).get("quoted_legs")
+            if not isinstance(trace,list) or len(trace)!=len(venues):
+                raise ValueError("dust model route trace missing")
+            current=amount
+            for i,leg in enumerate(trace):
+                out=leg.get("output_base_units")
+                if (leg.get("index")!=i or leg.get("pool")!=pools[i] or leg.get("venue")!=venues[i]
+                        or leg.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                        or leg.get("input_base_units")!=current
+                        or type(out) is not int or not 0<out<2**64):
+                    raise ValueError("dust model amount continuity mismatch")
+                current=out
+            if current!=output or model.get("gross_delta")!=current-amount:
+                raise ValueError("dust model terminal mismatch")
+            sample["failed_leg_input"]=trace[failed_leg]["input_base_units"]
+            sample["failed_leg_output"]=trace[failed_leg]["output_base_units"]
+            sample["estimated_net_delta"]=model.get("estimated_net_delta")
+            eligible.append(amount)
+        elif output is not None:
+            raise ValueError("blocked dust model claims terminal output")
+        samples.append(sample)
+    return {"status":"SOURCE_NATIVE_DUST_ROUTE_SIZE_HINT_ONLY",
+        "source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":fixture["route_mints"][0],"failed_leg_index":failed_leg,
+        "input_base_units":amount_in,"excluded_amounts":excluded,"size_grid":sizing,
+        "additional_input_bound_base_units":upper,"samples":samples,
+        "candidate_amounts":eligible[:3],"net_profit_verified":False,**SAFE}
+
+
 def source_range_route_size_plan(fixture,*,amount_in,failed_leg):
     """Reprice the whole closed route for a later-leg DAMM range rejection.
 

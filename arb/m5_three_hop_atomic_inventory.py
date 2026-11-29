@@ -871,6 +871,26 @@ def first_leg_source_size_plan(fixture,error,amount):
     return None
 
 
+def dust_route_retry_plan(fixture,error,venues,initial,excluded):
+    """Accept only observed amount-quantization error identities."""
+    if not signed_swap_failure(error):
+        return None
+    context=failed_instruction_context({"venues":venues,"pools":[""]*len(venues)},str(error))
+    venue=context.get("failed_venue");code=context.get("program_error_code")
+    message=str(error)
+    dust=(
+        (venue=="meteora_damm_v2" and code==6002 and "Error Code: ExceededSlippage." in message)
+        or (venue=="raydium_clmm" and code==6022 and "Error Code: TooSmallInputOrOutputAmount." in message)
+        or (venue=="raydium_cpmm" and code==2505 and "Left: 0" in message and "Right: 0" in message)
+        or (venue=="meteora_dlmm" and code==6039 and "Error Code: InsufficientOutAmount." in message)
+        or (venue=="orca" and code==6036 and "Error Code: AmountOutBelowMinimum." in message))
+    if not dust or not isinstance(fixture,dict) or fixture.get("contextual_source_clock") is None:
+        return None
+    from arb.m5_source_indicative_route_chain import source_dust_route_size_plan
+    return source_dust_route_size_plan(fixture,amount_in=initial,
+        failed_leg=context["failed_instruction_index"],excluded=excluded)
+
+
 def primary_retry_amounts(row,fixture,error,initial,requested):
     """Apply one bounded retry schedule to either a signed prefix or full rejection."""
     venues=row["venues"]
@@ -894,6 +914,19 @@ def primary_retry_amounts(row,fixture,error,initial,requested):
         amounts.extend(damm_v2_slippage_input_retries(error,venues,initial))
         if initial!=requested:
             amounts.insert(1,requested)
+    amounts=list(dict.fromkeys(amounts))
+    # Keep the established native first-leg selection invariant. Extended
+    # research is only added when that plan did not yield a candidate.
+    if size_plan is None or not size_plan["candidate_amounts"]:
+        try:
+            extra=dust_route_retry_plan(fixture,error,venues,initial,amounts)
+        except (ValueError,KeyError,TypeError,ArithmeticError,OSError,RuntimeError) as exc:
+            extra=None
+            row["source_dust_route_plan_blocker"]=type(exc).__name__
+        if extra is not None:
+            row["source_dust_route_plan"]=extra
+            row["source_dust_route_plan_trigger"]=str(error)
+            amounts.extend(extra["candidate_amounts"])
     return list(dict.fromkeys(amounts))
 
 
@@ -950,7 +983,8 @@ def audit_rejected_retry_receipts(root,report):
                     attempt["amount_base_units"],report["requested_exact_input_base_units"])
                 if len(schedule)<2 or schedule[:len(attempts)]!=[a["amount_base_units"] for a in attempts]:
                     raise ValueError("rejected retry amount schedule differs")
-                for key in ("source_size_plan","source_size_plan_trigger"):
+                for key in ("source_size_plan","source_size_plan_trigger",
+                            "source_dust_route_plan","source_dust_route_plan_trigger"):
                     if scratch.get(key)!=row.get(key):
                         raise ValueError("rejected retry source sizing differs")
     return seen
@@ -1123,6 +1157,22 @@ def audit_primary_size_plans(root,report):
             attempts=row.get("signed_exact_input_attempts")
             if not attempts or attempts[0].get("amount_base_units")!=plan["initial_signed_input"]:
                 raise ValueError("first primary signed attempt differs from size plan")
+        extra=row.get("source_dust_route_plan")
+        if extra is not None:
+            attempts=row.get("signed_exact_input_attempts",[])
+            if not attempts:
+                raise ValueError("source dust research lacks original failure attempt")
+            trigger=row.get("source_dust_route_plan_trigger")
+            if not isinstance(trigger,str) or not trigger:
+                raise ValueError("source dust research trigger missing")
+            scratch={"venues":row["venues"]}
+            schedule=primary_retry_amounts(scratch,fixture,ValueError(trigger),
+                attempts[0]["amount_base_units"],requested)
+            if (scratch.get("source_dust_route_plan")!=extra
+                    or schedule[:len(attempts)]!=[a["amount_base_units"] for a in attempts]
+                    or attempts[0].get("status") not in ("PREFIX_OR_PREPARATION_REJECTED","RECEIPT_REJECTED_RETRY")
+                    or not trigger.startswith(attempts[0].get("diagnostic",""))):
+                raise ValueError("source dust retry schedule differs on independent recomputation")
         evidence=compact_primary_size_evidence(row,fixture,plan,
                     fixture_sha256=digest,requested=requested)
         evidence["fee_source_audit"]=audit_fee_source(row,fixture,

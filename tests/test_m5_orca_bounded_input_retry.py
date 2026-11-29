@@ -584,6 +584,42 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"continuity"):
                 first_leg_source_size_plan(fixture,error,100000)
 
+    def test_source_dust_route_grid_requires_complete_chain(self):
+        from arb.m5_source_indicative_route_chain import source_dust_route_size_plan
+        from arb.m5_three_hop_atomic_inventory import dust_route_retry_plan,SAFE
+        from arb.source_snapshot_manifest import digest
+        venues=["orca","meteora_damm_v2","raydium_cpmm"]
+        pools=["p","q","r"];accounts={p:{"test":p} for p in pools}
+        fixture={"route_venues":venues,"route_pool_addresses":pools,"route_mints":["A","B","C","A"],
+            "state_account_addresses":pools,"state_account_count":3,"state_accounts_observed_slot":42,
+            "accounts":accounts,"state_account_manifest_sha256":digest(accounts,pools,42),
+            "contextual_source_clock":{"test_only":True},**SAFE}
+        clock={"clock":{"unix_timestamp":100}}
+        sizing={"input_vault_base_units":1000000000000,"amounts":[100000,300000,1000000,10000000,1000000000]}
+        error=ValueError("signed prefix simulation failed: {'InstructionError': [1, {'Custom': 6002}]}; Error Code: ExceededSlippage.")
+        def model(f,*,amount_in):
+            trace=[dict(index=i,venue=v,pool=p,source_slot=42,input_base_units=amount_in+i,
+                output_base_units=amount_in+i+1) for i,(v,p) in enumerate(zip(venues,pools))]
+            return {"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","input_base_units":amount_in,
+                "output_base_units":amount_in+3,"gross_delta":3,"pricing_clock":clock,
+                "source_slot":42,"manifest_sha256":f["state_account_manifest_sha256"],
+                "native_chain":{"quoted_legs":trace},"net_profit_verified":False,**SAFE}
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.m5_economic_campaign.source_size_grid",return_value=sizing),patch(
+            "arb.m5_source_indicative_route_chain.contextual_economic_model",side_effect=model):
+            p=dust_route_retry_plan(fixture,error,venues,100000,[100000,1000000,10000])
+            self.assertEqual(p["candidate_amounts"],[300000,10000000,30000000])
+            self.assertEqual(p["additional_input_bound_base_units"],100000000)
+            self.assertFalse(p["net_profit_verified"])
+            self.assertIsNone(dust_route_retry_plan(fixture,ValueError(str(error).replace("ExceededSlippage","other")),venues,100000,[100000]))
+        def bad(f,**kw):
+            r=model(f,**kw);r["native_chain"]["quoted_legs"][1]["input_base_units"]+=1;return r
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.m5_economic_campaign.source_size_grid",return_value=sizing),patch(
+            "arb.m5_source_indicative_route_chain.contextual_economic_model",side_effect=bad):
+            with self.assertRaisesRegex(ValueError,"continuity"):
+                source_dust_route_size_plan(fixture,amount_in=100000,failed_leg=1,excluded=[100000])
+
     def test_source_damm_dust_sizes_use_real_price_and_bounded_reserve(self):
         from arb.meteora_damm_v2_native_quote import bounded_dust_input_candidates
         # Primary #310 source-05, slot 474981954, C2C8RFRL pool.
