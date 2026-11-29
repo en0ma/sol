@@ -387,6 +387,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
         row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
         name=row["fixture"]
         route["fee_conversion_path_candidates"] = index.candidates(route["start_mint"], route["legs"],diverse=True)
+        row["fee_conversion_path_candidates"]=route["fee_conversion_path_candidates"]
         try:
             refresh = {}
             captured = capture_with_context_refresh(capture,rpc,graph,i,root/name,
@@ -409,6 +410,40 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
     return report
 
 
+def audit_economic_fee_topology(row,fixture):
+    """Rebind a supplemental contextual read to its original candidate plan.
+
+    Pricing may use the forward signed-route suffix instead, but an externally
+    captured fee-only fixture must never be substituted for the selected
+    path. This checks topology/bytes without executing a quote.
+    """
+    from arb.m5_fee_conversion_audit import audit_fee_source
+    from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+    plan=row.get("fee_conversion_path_candidates")
+    if not isinstance(plan,dict):
+        raise ValueError("economic original fee topology missing")
+    if plan.get("sample_policy")!="DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1":
+        raise ValueError("economic original fee topology policy differs")
+    paths=plan.get("paths")
+    if (not isinstance(paths,list) or any(not isinstance(p,dict) for p in paths)
+            or type(plan.get("direct_candidate_count")) is not int
+            or type(plan.get("two_leg_candidate_count")) is not int
+            or min(plan["direct_candidate_count"],plan["two_leg_candidate_count"])<0
+            or plan.get("candidate_count")!=plan["direct_candidate_count"]+plan["two_leg_candidate_count"]
+            or type(plan.get("candidate_sample_limit")) is not int
+            or not 1<=plan["candidate_sample_limit"]<=16
+            or len(paths)!=min(plan["candidate_sample_limit"],plan["candidate_count"])
+            or plan.get("candidate_sample_truncated") is not (plan["candidate_count"]>len(paths))):
+        raise ValueError("economic original fee topology sample coverage differs")
+    def forbidden_quote(*args,**kwargs):
+        raise ValueError("fee topology audit must not quote")
+    result=audit_fee_source(row,fixture,fixture_sha256=row["fixture_sha256"],
+        fee_lamports=MESSAGE_FEE_SCENARIO,pricing_clock=None,quote_conversion=forbidden_quote)
+    if result["start_mint"]!=row["start_mint"] or result["source_slot"]!=row["source_slot"]:
+        raise ValueError("economic fee topology source identity differs")
+    return result
+
+
 def _fixture(root, row):
     from arb.blockzilla_multihop import fixture_identity
     rid = row["id"]
@@ -424,6 +459,7 @@ def _fixture(root, row):
     fixture_identity(f,row)
     if f["state_accounts_observed_slot"] != row["source_slot"] or f["state_account_manifest_sha256"] != row["manifest_sha256"]:
         raise ValueError("economic source contextual identity mismatch")
+    audit_economic_fee_topology(row,f)
     return f
 
 
@@ -600,10 +636,14 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
     # Validate every captured fixture, including those outside the pricing
     # deadline. Recompute all retained successful plans from their source bytes.
     checked=0;plans=0;blocked=0
+    fee_topology_counts=defaultdict(int)
     by_id={r["id"]:r for r in rows}
     for original in captured:
         check_time()
         f=_fixture(root,original);checked+=1
+        # Reopen the original topology record even for unpriced captures.
+        fee_audit=audit_economic_fee_topology(original,f)
+        fee_topology_counts[fee_audit["status"]]+=1
         priced=by_id.get(original["id"])
         if priced is None:
             continue
@@ -684,6 +724,7 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
         "offline_report_sha256":hashlib.sha256(report_raw).hexdigest(),
         "candidate_inventory_sha256":source["candidate_inventory_sha256"],
         "captured_fixtures_rechecked":checked,"size_plans_recomputed":plans,
+        "fee_topology_status_counts":dict(sorted(fee_topology_counts.items())),
         "pricing_errors_not_recomputed":blocked,
         "positive_modeled_candidates":len(ranked),"signed_attempts":len(attempts),
         "signed_preparation_blocked":preparation_blocked,"rejected_receipts_not_promoted":rejected,

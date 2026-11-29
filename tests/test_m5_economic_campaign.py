@@ -216,12 +216,14 @@ class EconomicCampaignTests(unittest.TestCase):
             path=root/"economic-offline-report.json"
             path.write_text(json.dumps(report))
             with patch("arb.m5_economic_campaign._fixture",return_value={}),patch(
+                "arb.m5_economic_campaign.audit_economic_fee_topology",return_value={"status":"NOT_CAPTURED"}),patch(
                 "arb.m5_economic_campaign.source_size_grid",return_value=grid),patch(
                 "arb.m5_source_indicative_route_chain.primary_economic_size_plan",
                 return_value=pricing["size_plan"]):
                 audit=audit_economic_campaign(root,primary_rows=[])
                 self.assertEqual(audit["captured_fixtures_rechecked"],1)
                 self.assertEqual(audit["size_plans_recomputed"],1)
+                self.assertEqual(audit["fee_topology_status_counts"],{"NOT_CAPTURED":1})
                 self.assertEqual(audit["independently_accepted"],0)
                 self.assertTrue((root/"economic-independent-audit.json").is_file())
                 for key,value in (("positive_modeled_candidates",1),("source_inventory_sha256","bad"),
@@ -233,5 +235,35 @@ class EconomicCampaignTests(unittest.TestCase):
                 (root/"receipt-EC-99999.json").write_text("{}")
                 with self.assertRaisesRegex(ValueError,"receipt inventory"):
                     audit_economic_campaign(root,primary_rows=[])
+
+    def test_economic_fee_topology_binds_original_selected_path(self):
+        from arb.m5_economic_campaign import audit_economic_fee_topology
+        from arb.m5_fee_conversion_paths import FeeConversionIndex
+        from arb.m5_fee_conversion_source import bind_fee_capture
+        from arb.source_snapshot_manifest import digest
+        # Synthetic manifest fixture, not execution evidence.
+        pools=[dict(venue="orca",address="direct",mints=[WSOL,"A"],verified=True),
+               dict(venue="orca",address="other",mints=[WSOL,"A"],verified=True)]
+        plan=FeeConversionIndex(pools).candidates("A",[],diverse=True)
+        accounts={k:{"test":k} for k in ("parent",WSOL,"A","direct","other")}
+        parent={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL","route_mints":["A","B","A"],
+            "state_accounts_observed_slot":42,"state_account_count":1,"state_account_addresses":["parent"],
+            "state_account_manifest_sha256":digest(accounts,["parent"],42),
+            "accounts":{"parent":accounts["parent"]},**SAFE}
+        prepared={"status":"FEE_ONLY_PATH_PREPARED","candidate_index":0,
+            "route_mints":[WSOL,"A"],"route_pool_addresses":["direct"],"route_venues":["orca"],
+            "leg_evidence_by_index":[{"pool":"direct","venue":"orca","auxiliary":{}}],
+            "required_addresses":["direct",WSOL,"A"],"optional_addresses":[],
+            "combined_addresses":["parent","direct",WSOL,"A"],"preflight_failures":[],**SAFE}
+        parent["fee_conversion_source"]=bind_fee_capture(parent,prepared,accounts,validate_fixture=lambda f:None)
+        r={"id":"EC-00000","start_mint":"A","source_slot":42,
+            "fixture_sha256":"a"*64,"fee_conversion_path_candidates":plan}
+        self.assertEqual(audit_economic_fee_topology(r,parent)["status"],"CAPTURED_CLOCK_UNAVAILABLE")
+        wrong=deepcopy(r);wrong["fee_conversion_path_candidates"]["paths"].reverse()
+        with self.assertRaisesRegex(ValueError,"differs from original topology"):
+            audit_economic_fee_topology(wrong,parent)
+        wrong=deepcopy(r);wrong["fee_conversion_path_candidates"]["candidate_count"]=3
+        with self.assertRaises(ValueError):audit_economic_fee_topology(wrong,parent)
+        with self.assertRaises(ValueError):audit_economic_fee_topology({"id":"EC-00000"},parent)
 
 if __name__=="__main__":unittest.main()
