@@ -255,7 +255,8 @@ jobs:
                         batch=tuple((a,b) for a in ORDER for b in ORDER if a!=b),
                         maximum_per_venue=None,
                         require_dlmm_swap_eligible=True,
-                        prefer_start_mint_coverage=True,historical_recovery=True)
+                        prefer_start_mint_coverage=True,historical_recovery=True,
+                        batch_pool_headers=True)
           assert readiness["source_pool_count_limit"] is None
           assert readiness["source_pool_per_venue_limit"] is None
           assert readiness["all_selected_pool_hints_attempted"] is True
@@ -277,6 +278,7 @@ jobs:
               "per_venue_attempted":readiness["source_pool_attempts_by_venue"],
               "per_venue_authenticated":readiness["source_authenticated_pool_counts_by_venue"],
               "authentication_failures":len(readiness["failed_pool_checks"]),
+              "source_pool_header_batch_metrics":readiness["source_pool_header_batch_metrics"],
               "activation_rejections":len(readiness["source_swap_eligibility_rejections"]),
               "pool_count_limit":None,"signed_control_target":140,
               "cycle_search_exhaustive":False,

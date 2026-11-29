@@ -119,6 +119,11 @@ def snapshot(rpc, pool, venue):
         raise ValueError("unsupported venue")
     result=call(rpc,"getAccountInfo",[pool,{"encoding":"base64","commitment":"confirmed"}])
     info=result.get("value") if isinstance(result,dict) else None
+    return _snapshot_account(rpc,pool,venue,info)
+
+
+def _snapshot_account(rpc,pool,venue,info):
+    """Use the same native companion authentication after either RPC read."""
     if not isinstance(info,dict) or info.get("owner")!=PROGRAMS[venue] or info.get("executable") is not False:
         raise ValueError("missing or wrongly owned "+venue+" pool")
     data=info.get("data")
@@ -170,6 +175,62 @@ def snapshot(rpc, pool, venue):
             ("status","pair_type","activation_type","activation_point",
              "pre_activation_duration","pre_activation_swap_address")}
     return result
+
+def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
+    """Yield one outcome per requested pool using bounded contextual headers.
+
+    No count ceiling: every address is attempted. Header bytes are fetched
+    fresh from the local source fork and used only for this verification
+    group. Native companion checks remain identical to snapshot(). Header
+    and companion contexts can differ; neither is a same-slot route fixture.
+    A failed batch is explicitly attributed to every affected address and
+    never replaced with indexer hints or cached account state.
+    """
+    local_rpc_only(rpc)
+    if (venue not in PROGRAMS or type(batch_size) is not int or not 1<=batch_size<=100
+            or not isinstance(addresses,list)
+            or any(not isinstance(p,str) or not p for p in addresses)
+            or len(set(addresses))!=len(addresses)
+            or (metrics is not None and not isinstance(metrics,dict))):
+        raise ValueError("invalid source pool header batch inventory")
+    if metrics is None:
+        metrics={}
+    metrics.update(requested_pool_headers=len(addresses),header_rpc_calls=0,
+                   failed_header_batches=0,returned_pool_headers=0,
+                   companion_checks_attempted=0,header_batch_size=batch_size)
+    for offset in range(0,len(addresses),batch_size):
+        keys=addresses[offset:offset+batch_size]
+        metrics["header_rpc_calls"]+=1
+        try:
+            response=call(rpc,"getMultipleAccounts",[keys,
+                {"encoding":"base64","commitment":"confirmed"}])
+            if not isinstance(response,dict):
+                raise ValueError("malformed pool header batch response")
+            slot=response.get("context",{}).get("slot")
+            values=response.get("value")
+            if (type(slot) is not int or slot<0 or not isinstance(values,list)
+                    or len(values)!=len(keys)):
+                raise ValueError("malformed contextual pool header batch")
+        except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+            metrics["failed_header_batches"]+=1
+            for pool in keys:
+                yield pool,None,exc
+            continue
+        metrics["returned_pool_headers"]+=len(values)
+        for pool,info in zip(keys,values):
+            try:
+                # Fail closed before the companion verifier for absent or
+                # wrongly owned pool bytes, just as the single-read path does.
+                if not isinstance(info,dict) or info.get("owner")!=PROGRAMS[venue] or info.get("executable") is not False:
+                    raise ValueError("missing or wrongly owned "+venue+" pool")
+                metrics["companion_checks_attempted"]+=1
+                verified=_snapshot_account(rpc,pool,venue,info)
+                verified["source_pool_header_context_slot"]=slot
+                verified["pool_and_companion_same_slot_proven"]=False
+                yield pool,verified,None
+            except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+                yield pool,None,exc
+
 
 def candidates(registry):
     entries=registry.get("pools")
@@ -371,8 +432,10 @@ def permissioned_dlmm_clock_parity_unverified(activation, *, offline_clock_attes
 
 def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
           require_dlmm_swap_eligible=False,prefer_start_mint_coverage=False,
-          historical_recovery=False):
+          historical_recovery=False,batch_pool_headers=False):
     local_rpc_only(rpc)
+    if type(batch_pool_headers) is not bool:
+        raise ValueError("invalid source pool header batching option")
     if maximum_per_venue is not None and (type(maximum_per_venue) is not int
             or not 1<=maximum_per_venue<=48):
         raise ValueError("invalid source probe venue budget")
@@ -391,11 +454,21 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
     failures=[]
     clock=source_clock(rpc) if require_dlmm_swap_eligible else None
     rejected_swap_pools=[]
+    header_metrics={}
     for venue in sorted(relevant):
         pools[venue]=[]
-        for pool in entries[venue]:
+        if batch_pool_headers:
+            metrics={}
+            header_metrics[venue]=metrics
+            outcomes=snapshot_inventory(rpc,venue,entries[venue],metrics=metrics)
+        else:
+            outcomes=((pool,None,None) for pool in entries[venue])
+        for pool,authenticated,error in outcomes:
             try:
-                authenticated=snapshot(rpc,pool,venue)
+                if error is not None:
+                    raise error
+                if not batch_pool_headers:
+                    authenticated=snapshot(rpc,pool,venue)
                 if require_dlmm_swap_eligible and venue=="meteora_dlmm":
                     from arb.meteora_dlmm import swap_activation_evidence
                     activation=authenticated.get("source_swap_activation")
@@ -459,6 +532,8 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
             "source_pool_count_limit":None if maximum_per_venue is None else 200,
             "source_pool_per_venue_limit":maximum_per_venue,
             "source_pool_attempts_by_venue":{v:len(entries[v]) for v in sorted(relevant)},
+            "source_pool_header_batching_enabled":batch_pool_headers,
+            "source_pool_header_batch_metrics":header_metrics,
             "all_selected_pool_hints_attempted":True,
             "source_authenticated_pool_counts_by_venue":{v:len(rows) for v,rows in pools.items()},
             "route_candidates":routes,"failed_pool_checks":failures,
