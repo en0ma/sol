@@ -344,7 +344,7 @@ def main():
     args=p.parse_args()
     graph=json.loads(Path(args.graph).read_text())
     targets=[i for i,r in enumerate(graph.get("routes",[]))
-             if 2<=r.get("hops",0)<=6]
+             if 3<=r.get("hops",0)<=6]
     result={"status":"NO_AUTHENTICATED_FOUR_TO_SIX_CYCLE",**SAFE}
     failures=[]
     # A candidate graph is not an authenticated fixture. If the first

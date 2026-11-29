@@ -282,6 +282,13 @@ def pump_triangles(baseline,new_pools):
 def fixture_identity(fixture,row):
     verify(fixture)
     legs=row["legs"]
+    if (not isinstance(legs,list) or type(row.get("hops")) is not int
+            or not 2<=len(legs)<=6 or row["hops"]!=len(legs)
+            or len({leg["pool"] for leg in legs})!=len(legs)
+            or legs[0]["input"]!=legs[-1]["output"]
+            or any(leg["input"]==leg["output"] for leg in legs)
+            or any(a["output"]!=b["input"] for a,b in zip(legs,legs[1:]))):
+        raise ValueError("invalid closed distinct-pool audit route topology")
     if (fixture.get("fixture_kind")!="AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE"
             or fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL"
             or any(fixture.get(k) is not False for k in SAFE)
@@ -600,7 +607,7 @@ def accepted_receipt_metadata(receipt,*,hops,amount):
     This is supplementary to independent signature decoding, CPI, SPL and
     rollback checks; it cannot establish execution by itself.
     """
-    if (type(hops) is not int or not 3<=hops<=6
+    if (type(hops) is not int or not 2<=hops<=6
             or type(amount) is not int or not 0<amount<2**64):
         raise ValueError("invalid accepted receipt route budget")
     if (receipt.get("status")!="SIGNED_N_LEG_ATOMIC_AND_ROLLBACK_VERIFIED"

@@ -236,6 +236,29 @@ class MultihopTests(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 accepted_receipt_metadata(altered,hops=3,amount=100)
 
+    def test_two_hop_receipt_metadata_requires_final_leg_failure(self):
+        from arb.blockzilla_multihop import accepted_receipt_metadata,SAFE
+        err={"InstructionError":[1,{"Custom":6003}]}
+        raw=base64.b64encode(b"packet").decode()
+        receipt={"status":"SIGNED_N_LEG_ATOMIC_AND_ROLLBACK_VERIFIED",
+            "execution_environment":"ISOLATED_SURFPOOL_OFFLINE",
+            "signed_packet_crypto_bound":True,"signed_atomic_simulation_verified":True,
+            "signed_cpi_per_leg_verified":True,"rollback_failure_case_verified":True,
+            "initial_balances_base_units":[100,0,0],"negative_failure_instruction_index":1,
+            "positive_error":"None","negative_error":str(err),"positive_units_consumed":1000,
+            "signed_transaction_wire_base64":raw,"negative_signed_transaction_wire_base64":raw,
+            "signed_packet_bytes":6,"negative_packet_bytes":6,
+            "recorded_n_leg_audit_evidence":{"persistent_before":[100,0,0],
+                "positive_response":{"err":None,"unitsConsumed":1000},
+                "negative_response":{"err":err}},**SAFE}
+        self.assertEqual(accepted_receipt_metadata(receipt,hops=2,amount=100)
+                         ["recorded_failure_instruction_index"],1)
+        with self.assertRaisesRegex(ValueError,"route budget"):
+            accepted_receipt_metadata(receipt,hops=1,amount=100)
+        with self.assertRaisesRegex(ValueError,"rollback declaration"):
+            accepted_receipt_metadata({**receipt,"negative_failure_instruction_index":0},
+                                      hops=2,amount=100)
+
     def test_replayed_positive_or_negative_packet_rejected(self):
         from arb.blockzilla_multihop import reserve_receipt_signatures
         seen=set()

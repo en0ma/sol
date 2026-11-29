@@ -334,17 +334,48 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         self.assertEqual(result["simulations_verified"],0)
 
     def test_primary_audit_rejects_missing_raw_receipt(self):
+        import hashlib
         from arb.m5_three_hop_atomic_inventory import audit_primary_shard,SAFE
+        from arb.source_snapshot_manifest import digest
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
-            routes=[{"id":f"3H-{i+1:02d}","fixture":f"source-{i:02d}.json",
-                "source_status":"CAPTURED","atomic_build_status":"SIGNED_ATOMIC_PACKET_BUILT",
-                "simulation_status":"SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED",**SAFE}
-                for i in range(14)]
-            (root/"three-hop-inventory.json").write_text(json.dumps({
-                "status":"OFFLINE_THREE_HOP_ATOMIC_BUILD_AND_SIMULATION_INVENTORY",
-                "routes":routes,"shard_index":0,"simulations_verified":14,**SAFE}))
-            with self.assertRaises(FileNotFoundError):
+            routes=[]
+            # Synthetic unit-test fixture bytes only; no native quote, signature,
+            # or source-chain authentication is claimed by this test.
+            for i in range(14):
+                rid=f"3H-{i+1:02d}"
+                name=f"source-{i:02d}.json"
+                mints=["A","B","C","A"]
+                venues=["orca","raydium_cpmm","meteora_damm_v2"]
+                pools=[f"p{i}-{j}" for j in range(3)]
+                accounts={p:{"test":p} for p in pools}
+                fixture={"route_mints":mints,"route_venues":venues,
+                    "route_pool_addresses":pools,"state_accounts_observed_slot":42,
+                    "state_account_count":len(pools),"state_account_addresses":pools,
+                    "state_account_manifest_sha256":digest(accounts,pools,42),
+                    "accounts":accounts,**SAFE}
+                raw=json.dumps(fixture).encode()
+                (root/name).write_bytes(raw)
+                routes.append({"id":rid,"fixture":name,"mints":mints,"venues":venues,
+                    "pools":pools,"source_fixture_sha256":hashlib.sha256(raw).hexdigest(),
+                    "source_status":"CAPTURED","atomic_build_status":"SIGNED_ATOMIC_PACKET_BUILT",
+                    "simulation_status":"SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED",
+                    "signed_exact_input_base_units":100000,**SAFE})
+            report={"status":"OFFLINE_THREE_HOP_ATOMIC_BUILD_AND_SIMULATION_INVENTORY",
+                "routes":routes,"shard_index":0,"simulations_verified":14,
+                "requested_exact_input_base_units":100000,**SAFE}
+            path=root/"three-hop-inventory.json"
+            path.write_text(json.dumps(report))
+            with self.assertRaises(FileNotFoundError) as failure:
+                audit_primary_shard(root)
+            self.assertEqual(Path(failure.exception.filename),root/"receipt-3H-01.json")
+            # The previous failing prerequisite remains an independent gate.
+            path.write_text(json.dumps({**report,"requested_exact_input_base_units":True}))
+            with self.assertRaisesRegex(ValueError,"invalid primary requested size inventory"):
+                audit_primary_shard(root)
+            path.write_text(json.dumps(report))
+            (root/"source-00.json").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError,"source digest mismatch"):
                 audit_primary_shard(root)
 
     def test_other_venue_failure_does_not_trigger_retry(self):
