@@ -92,4 +92,47 @@ class SourceBinDecoderTests(unittest.TestCase):
         result=dynamic_fee_rate_by_bin(bytes(raw),verified_empty_arrays=[-3,-2,-1],**kwargs)
         self.assertEqual([x["bin_id"] for x in result["rates"]],[-211,0])
         self.assertFalse(result["protocol_exact_verified"])
+class DirectionalCapacitySizingTests(unittest.TestCase):
+    @staticmethod
+    def bin(idx,x,y,price=1<<64,opened=0,side=1):
+        return dict(bin_id=idx,amount_x=x,amount_y=y,price_q64=price,
+                    open_order_amount=opened,processed_order_remaining_amount=0,
+                    limit_order_ask_side=side)
+
+    def test_empty_active_and_funded_later_bins(self):
+        from arb.meteora_dlmm_source_bin_decoder import directional_mm_capacity,directional_mm_input_candidates
+        bins=[self.bin(8,10,0),self.bin(7,0,100),self.bin(6,0,200)]
+        cap=directional_mm_capacity(bins,x_to_y=True,limit_order_support=False)
+        self.assertEqual((cap["zero_fee_input_capacity"],cap["gross_output_capacity"],cap["funded_bins"]),(300,300,2))
+        candidates=directional_mm_input_candidates(bins,amount_in=1000,x_to_y=True,
+                    fee_on_input=True,limit_order_support=False)
+        self.assertTrue(candidates)
+        self.assertTrue(all(0<c["amount"]<300 and 0<c["maximum_fee_output"]<=c["zero_fee_output"]<300 for c in candidates))
+        self.assertEqual(directional_mm_input_candidates(bins,amount_in=100,x_to_y=True,
+            fee_on_input=True,limit_order_support=False),[])
+
+    def test_no_directional_output_and_matching_order_stop(self):
+        from arb.meteora_dlmm_source_bin_decoder import directional_mm_capacity,directional_mm_input_candidates
+        empty=[self.bin(8,100,0),self.bin(7,50,0)]
+        self.assertEqual(directional_mm_input_candidates(empty,amount_in=1000,x_to_y=True,
+            fee_on_input=True,limit_order_support=False),[])
+        ordered=[self.bin(8,0,10),self.bin(7,0,500,opened=1,side=0),self.bin(6,0,500)]
+        cap=directional_mm_capacity(ordered,x_to_y=True,limit_order_support=True)
+        self.assertTrue(cap["matching_orders_blocked"])
+        self.assertEqual(cap["gross_output_capacity"],10)
+        self.assertEqual(len(cap["bins"]),1)
+
+    def test_reverse_and_output_fee_use_native_integer_bounds(self):
+        from arb.meteora_dlmm_source_bin_decoder import directional_mm_capacity,directional_mm_input_candidates
+        bins=[self.bin(2,100,0,price=2<<64),self.bin(3,100,0,price=3<<64)]
+        self.assertEqual(directional_mm_capacity(bins,x_to_y=False,limit_order_support=False)["zero_fee_input_capacity"],500)
+        candidates=directional_mm_input_candidates(bins,amount_in=1000,x_to_y=False,
+            fee_on_input=False,limit_order_support=False)
+        self.assertTrue(candidates)
+        self.assertTrue(all(0<c["maximum_fee_output"]<=c["zero_fee_output"]<200 for c in candidates))
+        with self.assertRaises(ValueError):
+            directional_mm_capacity(bins[::-1],x_to_y=False,limit_order_support=False)
+        with self.assertRaises(ValueError):
+            directional_mm_capacity([{**bins[0],"amount_x":True}],x_to_y=False,limit_order_support=False)
+
 if __name__=="__main__":unittest.main()

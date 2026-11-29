@@ -695,9 +695,28 @@ def first_leg_source_size_plan(fixture,error,amount):
     if context.get("failed_venue")=="meteora_damm_v2" and context.get("program_error_code")==6002:
         from arb.meteora_damm_v2_native_quote import source_dust_size_plan
         return source_dust_size_plan(fixture,amount_in=amount)
-    if context.get("failed_venue")=="meteora_dlmm" and context.get("program_error_code")==6036:
-        from arb.meteora_dlmm_source_bin_decoder import source_active_bin_size_plan
-        return source_active_bin_size_plan(fixture,amount_in=amount)
+    if (context.get("failed_venue")=="meteora_dlmm"
+            and context.get("program_error_code") in (6036,6037)):
+        from arb.meteora_dlmm_source_bin_decoder import (
+            source_active_bin_size_plan,source_directional_bin_size_plan)
+        active=None
+        if context["program_error_code"]==6036:
+            try:
+                active=source_active_bin_size_plan(fixture,amount_in=amount)
+            except (ValueError,KeyError,TypeError,ArithmeticError):
+                # A missing active-bin sizing hypothesis is not a source
+                # exemption; the alternative independently verifies the
+                # original bitmap, accounts and directional bin sequence.
+                pass
+            if active is not None and active["candidate_amounts"]:
+                return active
+        try:
+            directional=source_directional_bin_size_plan(fixture,amount_in=amount)
+        except (ValueError,KeyError,TypeError,ArithmeticError):
+            if active is not None:
+                return active
+            raise
+        return directional
     return None
 
 

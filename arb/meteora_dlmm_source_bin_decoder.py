@@ -288,3 +288,158 @@ def source_active_bin_size_plan(fixture,*,amount_in):
         "active_bin_array":decoded["bin_array_pda"],"price_q64":str(bin_record["price_q64"]),
         "output_capacity":bin_record["amount_y" if direction else "amount_x"],
         "candidate_amounts":candidates,"protocol_exact_verified":False,**SAFE}
+
+
+def directional_mm_capacity(bins, *, x_to_y, limit_order_support):
+    """Compute zero-fee exact-input capacity of the retained MM-only prefix.
+
+    This is a bounded source inventory calculation, NOT executable liquidity.
+    Stop before matching limit orders, even when the bin also holds MM funds.
+    No price or liquidity is inferred for missing arrays.
+    """
+    if (type(x_to_y) is not bool or type(limit_order_support) is not bool
+            or not isinstance(bins,list) or len(bins)>560):
+        raise ValueError("invalid DLMM directional capacity inventory")
+    q=1<<64
+    prefix=[]; capacity=0; output=0; funded=0; prior=None
+    stopped=False
+    for b in bins:
+        if (not isinstance(b,dict) or any(type(b.get(k)) is not int for k in
+                ("bin_id","price_q64","amount_x","amount_y"))
+                or not 0<=b["amount_x"]<2**64 or not 0<=b["amount_y"]<2**64
+                or not 0<=b["price_q64"]<2**128):
+            raise ValueError("invalid directional DLMM bin")
+        idx=b["bin_id"]
+        if prior is not None and (idx>=prior if x_to_y else idx<=prior):
+            raise ValueError("invalid directional DLMM bin order")
+        prior=idx
+        if limit_order_support:
+            opened=b.get("open_order_amount"); processing=b.get("processed_order_remaining_amount")
+            side=b.get("limit_order_ask_side")
+            if (type(opened) is not int or not 0<=opened<2**64
+                    or type(processing) is not int or not 0<=processing<2**64
+                    or type(side) is not int or side not in (0,1)):
+                raise ValueError("invalid directional DLMM order inventory")
+            if bool(side)!=x_to_y and (opened or processing):
+                stopped=True
+                break
+        out=b["amount_y" if x_to_y else "amount_x"]
+        price=b["price_q64"]
+        if out:
+            if not price:
+                raise ValueError("funded DLMM bin has no price")
+            numerator,denominator=(price,q) if x_to_y else (q,price)
+            capacity+=(out*denominator+numerator-1)//numerator
+            output+=out
+            funded+=1
+        prefix.append(b)
+    return {"bins":prefix,"zero_fee_input_capacity":capacity,
+            "gross_output_capacity":output,"funded_bins":funded,
+            "matching_orders_blocked":stopped}
+
+
+def directional_mm_input_candidates(bins, *, amount_in, x_to_y, fee_on_input,
+                                    limit_order_support):
+    """Select smaller sizes that fully fill at both explicit fee endpoints.
+
+    Test zero fee and protocol maximum, not guessed effective fees. Use
+    the existing integer native quote engine, with a strict positive output
+    and no exhaustion of the retained aggregate output inventory.
+    """
+    from arb.meteora_dlmm_bin_quote import quote_bins
+    from arb.meteora_dlmm_source_fee_decoder import MAX_FEE_NUMERATOR
+    if type(amount_in) is not int or not 0<amount_in<2**64 or type(fee_on_input) is not bool:
+        raise ValueError("invalid DLMM directional sizing amount")
+    coverage=directional_mm_capacity(bins,x_to_y=x_to_y,
+                                     limit_order_support=limit_order_support)
+    prefix=coverage["bins"]
+    cap=coverage["zero_fee_input_capacity"]
+    if not prefix or not cap or coverage["gross_output_capacity"]<2:
+        return []
+    def endpoints(size):
+        try:
+            quotes=[quote_bins(amount_in=size,swap_x_for_y=x_to_y,bins=prefix,
+                    total_fee_rate=rate,max_bins=len(prefix),fee_on_input=fee_on_input,
+                    limit_order_support=limit_order_support)
+                    for rate in (0,MAX_FEE_NUMERATOR)]
+        except ValueError:
+            return None
+        if all(q["exact_input_filled"] and 0<q["amount_out"]<coverage["gross_output_capacity"]
+               for q in quotes):
+            return quotes
+        return None
+    if endpoints(amount_in) is not None:
+        # A runtime rejection with adequate modeled depth is not evidence
+        # that changing the amount can repair an account or activation fault.
+        return []
+    upper=min(amount_in-1,cap-1,2**64-1)
+    if upper<1:
+        return []
+    # Distinct bounded probes cover a large-depth bin and tiny capacities.
+    sizes=sorted({upper,upper*3//4,upper//2,upper//4,upper//10,
+                  amount_in//10,amount_in//100,amount_in//1000},reverse=True)
+    results=[]
+    for size in sizes:
+        if not 0<size<=upper:
+            continue
+        quotes=endpoints(size)
+        if quotes is not None:
+            results.append({"amount":size,"zero_fee_output":quotes[0]["amount_out"],
+                "maximum_fee_output":quotes[1]["amount_out"],
+                "zero_fee_bins":[b["bin_id"] for b in quotes[0]["bins_traversed"]],
+                "maximum_fee_bins":[b["bin_id"] for b in quotes[1]["bins_traversed"]]})
+            if len(results)==3:
+                break
+    return results
+
+
+def source_directional_mm_coverage(fixture, leg_index):
+    """Bind capacity calculations to the actual direction and captured bitmap."""
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.meteora_dlmm_source_fee_decoder import static_parameters,limit_order_supported
+    from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE
+    rows=extract_pool_states(fixture)
+    if (type(leg_index) is not int or not 0<=leg_index<len(rows)
+            or rows[leg_index]["venue"]!="meteora_dlmm"
+            or any(fixture.get(k) is not False for k in SAFE)):
+        raise ValueError("authenticated DLMM directional source leg required")
+    row=rows[leg_index];pool=row["address"];state=row["decoded_pool_state"]
+    mint=fixture["route_mints"][leg_index]
+    if mint not in (state["token_x_mint"],state["token_y_mint"]):
+        raise ValueError("DLMM source sizing direction mismatch")
+    direction=mint==state["token_x_mint"]
+    proof=fixture["leg_evidence_by_index"][leg_index]["auxiliary"]
+    source=proof.get("directional_bin_source")
+    if not isinstance(source,dict) or source.get("mode")!=BITMAP_PATH_MODE:
+        raise ValueError("DLMM directional sizing requires initialized bitmap source")
+    walk=bitmap_directional_bins(fixture,pool=pool,active_id=state["active_id"],
+        x_to_y=direction,proof=proof)
+    raw=base64.b64decode(fixture["accounts"][pool]["data"][0],validate=True)
+    mode=static_parameters(raw)["collect_fee_mode"]
+    if mode not in (0,1):
+        raise ValueError("unsupported DLMM fee collection mode")
+    orders=limit_order_supported(raw)
+    cap=directional_mm_capacity(walk["bins"],x_to_y=direction,limit_order_support=orders)
+    evidence={"status":"SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY","pool":pool,
+        "source_slot":row["snapshot_slot"],"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "input_mint":mint,"leg_index":leg_index,"input_is_x":direction,
+        "active_bin_id":state["active_id"],"array_indexes":[a["array_index"] for a in walk["arrays"]],
+        "coverage_status":walk["coverage_status"],"bitmap_path_stop_reason":source.get("stop_reason"),
+        "walked_bins":len(walk["bins"]),"funded_bins":cap["funded_bins"],
+        "zero_fee_input_capacity":str(cap["zero_fee_input_capacity"]),
+        "gross_output_capacity":str(cap["gross_output_capacity"]),
+        "matching_orders_blocked":cap["matching_orders_blocked"],
+        "fee_on_input":mode==0 or not direction,"limit_order_support":orders,
+        "protocol_exact_verified":False,**SAFE}
+    return evidence,walk["bins"]
+
+
+def source_directional_bin_size_plan(fixture, *, amount_in):
+    """First-leg fallback when the old active-bin-only plan has no trial."""
+    evidence,bins=source_directional_mm_coverage(fixture,0)
+    candidates=directional_mm_input_candidates(bins,amount_in=amount_in,
+        x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
+        limit_order_support=evidence["limit_order_support"])
+    return {**evidence,"status":"SOURCE_DLMM_DIRECTIONAL_SIZE_HINT_ONLY",
+        "input_base_units":amount_in,"candidate_amounts":[c["amount"] for c in candidates],
+        "candidate_fee_endpoint_models":candidates}
