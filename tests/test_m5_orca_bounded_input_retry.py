@@ -458,12 +458,13 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         for rollback in (True,False):
             with self.subTest(rollback=rollback),tempfile.TemporaryDirectory() as directory:
                 root=self.report(directory)
+                decisions=iter((error,None))
                 with patch.dict(os.environ,{"SURFPOOL_EXPLICITLY_OFFLINE":"1",
                                             "SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
                     "arb.pumpswap_local_simulation.local_rpc_only"),patch(
                     "arb.dlmm_offline_clock.align_permissioned_dlmm_clock",return_value={}),patch(
                     "arb.m5_three_hop_atomic_inventory.recorded_positive_failure",
-                    side_effect=[error,None]),patch(
+                    side_effect=lambda *args:next(decisions)),patch(
                     "arb.next_ten_signed_atomic_offline.run_four_to_six_venue",
                     side_effect=[rejected,dict(self.signed_receipt(),rollback_failure_case_verified=rollback)]) as sign:
                     result=offline_simulate("http://127.0.0.1:8899",root,amount=100000)
