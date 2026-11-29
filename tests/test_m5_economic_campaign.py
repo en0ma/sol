@@ -169,6 +169,22 @@ class EconomicCampaignTests(unittest.TestCase):
             extract_pool_states(f)
             self.assertEqual(decode.call_count,3)
 
+    def test_native_boundary_refinement_without_positive_gross(self):
+        from arb.m5_economic_campaign import refinement_amounts
+        complete=lambda amount:{"amount":amount,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","gross":-1}
+        blocked=lambda amount:{"amount":amount,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+            "gross":None,"reason":"NATIVE_ROUTE_MODEL_BLOCKED"}
+        samples=[blocked(100),complete(1000),complete(10000),blocked(100000)]
+        extras=refinement_amounts(samples,upper=50000)
+        self.assertEqual(len(extras),8)
+        self.assertIn(316,extras)
+        self.assertIn(22360,extras)
+        self.assertTrue(all(100<a<1000 or 10000<a<50000 for a in extras))
+        self.assertEqual(refinement_amounts([complete(100),complete(1000)],upper=1000),[])
+        self.assertEqual(refinement_amounts([complete(100),{**blocked(1000),
+            "reason":"CONTEXTUAL_CLOCK_MODEL_UNAVAILABLE"}],upper=1000),[])
+        self.assertEqual(refinement_amounts(samples,upper=100),[])
+
     def test_refinement_retains_base_samples_and_ranks_only_costed_net(self):
         from unittest.mock import patch
         from arb.m5_economic_campaign import (economic_size_plan,refinement_amounts,

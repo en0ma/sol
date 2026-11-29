@@ -152,7 +152,7 @@ def expected_size_grid(row):
     return expected
 
 
-REFINEMENT_POLICY="POSITIVE_GROSS_NEIGHBOR_INTERVAL_V1"
+REFINEMENT_POLICY="POSITIVE_GROSS_AND_NATIVE_COMPLETION_BOUNDARY_V2"
 
 
 def refinement_amounts(base_samples,*,upper):
@@ -194,6 +194,36 @@ def refinement_amounts(base_samples,*,upper):
                     chosen.append(n)
                     if len(chosen)==8:
                         return sorted(chosen)
+    # Search the discrete gaps between complete and blocked native
+    # observations even when every known gross is negative. These are
+    # real source-native probes, not inferred capacity or price.
+    intervals=[]
+    for left,right in zip(base_samples,base_samples[1:]):
+        a,b=left["amount"],right["amount"]
+        complete=lambda s:s.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+        if complete(left)==complete(right):
+            continue
+        if not complete(left) and left.get("reason")=="CONTEXTUAL_CLOCK_MODEL_UNAVAILABLE":
+            continue
+        if not complete(right) and right.get("reason")=="CONTEXTUAL_CLOCK_MODEL_UNAVAILABLE":
+            continue
+        if a>=upper or b-a<=1:
+            continue
+        # Rank by relative interval width without floating point or
+        # comparison between denominations. Prioritize large unexplored
+        # multiplicative gaps over near-identical input sizes.
+        intervals.append((a,min(b,upper)))
+    from fractions import Fraction
+    intervals.sort(key=lambda p:(-Fraction(p[1]-p[0],p[0]),p[0]))
+    from math import isqrt
+    for a,b in intervals:
+        if b-a<=1:
+            continue
+        for n in (isqrt(a*b),a+(b-a)//2,a+(b-a)//4,a+3*(b-a)//4):
+            if a<n<b and n not in original and n not in chosen:
+                chosen.append(n)
+                if len(chosen)==8:
+                    return sorted(chosen)
     return sorted(chosen)
 
 
