@@ -521,6 +521,94 @@ def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
     return None if model is None else {**model,"pricing_clock":clock}
 
 
+def contextual_mm_prefix_candidates(bins,rates,*,amount_in,x_to_y,fee_on_input,limit_order_support):
+    """Probe exact cumulative input boundaries of the retained MM walk.
+
+    Unlike a zero/max-fee intersection, this uses only one explicit source
+    fee trajectory. Every proposed amount is repriced by quote_bins; no
+    capacity from matching limit orders or unknown arrays is included.
+    """
+    from arb.meteora_dlmm_bin_quote import quote_bins,DEN,Q
+    from arb.meteora_dlmm_source_fee_decoder import MAX_FEE_NUMERATOR
+    if (type(amount_in) is not int or not 0<amount_in<2**64
+            or type(fee_on_input) is not bool or not isinstance(rates,list)
+            or len(rates)!=len(bins)
+            or any(not isinstance(r,dict) or r.get("bin_id")!=b["bin_id"]
+                or type(r.get("effective_fee_rate")) is not int
+                or not 0<=r["effective_fee_rate"]<=MAX_FEE_NUMERATOR
+                for b,r in zip(bins,rates))):
+        raise ValueError("invalid contextual MM prefix sizing parameters")
+    coverage=directional_mm_capacity(bins,x_to_y=x_to_y,limit_order_support=limit_order_support)
+    prefix=coverage["bins"]
+    if not prefix or not coverage["funded_bins"] or coverage["matching_orders_blocked"]:
+        return []
+    enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]}
+              for b,r in zip(prefix,rates)]
+    output_key="amount_y" if x_to_y else "amount_x"
+    cumulative=0;boundaries=[]
+    for b in enriched:
+        capacity=b[output_key]
+        if not capacity:
+            continue
+        price=b["price_q64"];rate=b["effective_fee_rate"]
+        net=(capacity*Q+price-1)//price if x_to_y else (capacity*price+Q-1)//Q
+        gross=net+(net*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else net
+        cumulative+=gross
+        if cumulative>=amount_in or cumulative>=2**64:
+            break
+        boundaries.append((cumulative,b["bin_id"]))
+    # Select at most three distinct complete, largest-first prefix drains.
+    # A rejected zero-output bin cannot be skipped by this model.
+    results=[]
+    for size,bin_id in reversed(boundaries[-8:]):
+        try:
+            q=quote_bins(amount_in=size,swap_x_for_y=x_to_y,bins=enriched,
+                total_fee_rate=0,max_bins=len(enriched),fee_on_input=fee_on_input,
+                limit_order_support=limit_order_support)
+        except ValueError:
+            continue
+        trace=q["bins_traversed"]
+        if (q["exact_input_filled"] is not True or q["fee_on_input"] is not fee_on_input
+                or sum(b["gross_input_base_units"] for b in trace)!=size
+                or trace[-1]["bin_id"]!=bin_id
+                or not 0<q["amount_out"]<2**64
+                or sum(b["output_base_units"] for b in trace)!=q["amount_out"]
+                or sum(b["fee_input_base_units"] for b in trace)!=q["fee_input_base_units"]
+                or sum(b["fee_output_base_units"] for b in trace)!=q["fee_output_base_units"]):
+            raise ValueError("contextual MM prefix amount reconciliation failed")
+        results.append({"amount":size,"output":q["amount_out"],
+            "fee_input":q["fee_input_base_units"],"fee_output":q["fee_output_base_units"],
+            "last_bin_id":bin_id,"consumed_bin_ids":[b["bin_id"] for b in trace],
+            "fee_on_input":fee_on_input,"protocol_exact_verified":False,**SAFE})
+        if len(results)==3:
+            break
+    return results
+
+
+def source_contextual_mm_prefix_candidates(fixture,evidence,bins,*,amount_in):
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm import decode
+    from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
+    if not bins or not evidence["funded_bins"] or evidence["matching_orders_blocked"]:
+        return None
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        return None
+    raw=base64.b64decode(fixture["accounts"][evidence["pool"]]["data"][0],validate=True)
+    state=decode(raw)
+    schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
+        observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
+        visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=evidence["input_is_x"],
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"])
+    if schedule["fee_on_input"] is not evidence["fee_on_input"]:
+        raise ValueError("contextual MM prefix source fee denomination differs")
+    candidates=contextual_mm_prefix_candidates(bins,schedule["rates"],amount_in=amount_in,
+        x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
+        limit_order_support=evidence["limit_order_support"])
+    return {"pricing_clock":clock,"candidates":candidates,
+        "protocol_exact_verified":False,**SAFE}
+
+
 def source_directional_bin_size_plan(fixture, *, amount_in):
     """First-leg fallback when the old active-bin-only plan has no trial."""
     evidence,bins=source_directional_mm_coverage(fixture,0)
@@ -528,7 +616,11 @@ def source_directional_bin_size_plan(fixture, *, amount_in):
         x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
         limit_order_support=evidence["limit_order_support"])
     singleton=source_single_output_boundary(fixture,evidence,bins,amount_in=amount_in) if not candidates else None
+    prefix=(source_contextual_mm_prefix_candidates(fixture,evidence,bins,amount_in=amount_in)
+            if not candidates and singleton is None else None)
     return {**evidence,"status":"SOURCE_DLMM_DIRECTIONAL_SIZE_HINT_ONLY",
         "input_base_units":amount_in,"candidate_amounts":[c["amount"] for c in candidates]+
-            ([singleton["amount"]] if singleton is not None else []),
-        "candidate_fee_endpoint_models":candidates,"single_output_boundary_model":singleton}
+            ([singleton["amount"]] if singleton is not None else [])+
+            ([c["amount"] for c in prefix["candidates"]] if prefix is not None else []),
+        "candidate_fee_endpoint_models":candidates,"single_output_boundary_model":singleton,
+        "contextual_prefix_model":prefix}

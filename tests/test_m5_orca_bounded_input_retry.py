@@ -722,6 +722,24 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         self.assertFalse(result["protocol_exact_verified"])
         self.assertIsNone(single_output_boundary_input([{**b,"amount_y":1}],rates,**kw))
 
+    def test_contextual_dlmm_prefix_boundaries_reprice_fee_modes(self):
+        from arb.meteora_dlmm_source_bin_decoder import contextual_mm_prefix_candidates
+        bins=[dict(bin_id=i,price_q64=1<<64,amount_x=100,amount_y=capacity,
+                   open_order_amount=0,processed_order_remaining_amount=0,
+                   limit_order_ask_side=1) for i,capacity in ((10,3),(9,5),(8,10))]
+        rates=[dict(bin_id=i,effective_fee_rate=10000000) for i in (10,9,8)]
+        kw=dict(amount_in=100,x_to_y=True,limit_order_support=True)
+        inp=contextual_mm_prefix_candidates(bins,rates,fee_on_input=True,**kw)
+        self.assertEqual([(r["amount"],r["output"],r["fee_input"]) for r in inp],
+                         [(21,18,3),(10,8,2),(4,3,1)])
+        out=contextual_mm_prefix_candidates(bins,rates,fee_on_input=False,**kw)
+        self.assertEqual([(r["amount"],r["output"],r["fee_output"]) for r in out],
+                         [(18,15,3),(8,6,2),(3,2,1)])
+        self.assertEqual(contextual_mm_prefix_candidates(bins,rates,fee_on_input=True,
+                         **{**kw,"amount_in":4}),[])
+        with self.assertRaises(ValueError):
+            contextual_mm_prefix_candidates(bins,rates[::-1],fee_on_input=True,**kw)
+
     def test_source_dlmm_active_capacity_sizing(self):
         from arb.meteora_dlmm_source_bin_decoder import bounded_active_bin_input_candidates
         # Primary #310 source-35, active -904: five output units, no orders.
