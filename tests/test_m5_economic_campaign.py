@@ -289,6 +289,33 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):audit_signature_partition(primary[:-1],economic)
         with self.assertRaises(ValueError):audit_signature_partition(primary,{**economic,"independently_accepted":True})
 
+    def test_historical_economic_compatibility_pinned_to_source_and_primary(self):
+        import hashlib,json
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import historical_source_identity,audit_historical_fee_partition
+        raw=b"original historical inventory bytes";primary=[{"id":"original"}]
+        source_hash=hashlib.sha256(raw).hexdigest()
+        primary_hash=hashlib.sha256(json.dumps(primary,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        self.assertIsNone(historical_source_identity(raw,primary,False))
+        with self.assertRaises(ValueError):historical_source_identity(raw,primary,True)
+        with patch("arb.m5_economic_campaign.HISTORICAL_ECONOMIC_SOURCE_SHA256",source_hash),patch(
+            "arb.m5_economic_campaign.HISTORICAL_PRIMARY_ROWS_SHA256",primary_hash):
+            binding=historical_source_identity(raw,primary,True)
+            self.assertFalse(binding["fresh_source_capture"])
+            self.assertFalse(binding["original_fee_topology_sample_available"])
+            with self.assertRaises(ValueError):historical_source_identity(raw+b" ",primary,True)
+            with self.assertRaises(ValueError):historical_source_identity(raw,[],True)
+        self.assertEqual(audit_historical_fee_partition({})["status"],"HISTORICAL_FEE_NOT_CAPTURED")
+        envelope={"status":"FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED","conversion_quoted":False,**SAFE}
+        with patch("arb.m5_fee_conversion_source.verify_fee_capture",return_value={
+                "state_account_manifest_sha256":"x"*64}) as verify:
+            result=audit_historical_fee_partition({"fee_conversion_source":envelope})
+            self.assertEqual(result["fee_manifest_sha256"],"x"*64)
+            self.assertFalse(result["original_topology_selection_verified"])
+            verify.assert_called_once()
+        with self.assertRaises(ValueError):audit_historical_fee_partition({"fee_conversion_source":{
+            **envelope,"status":"FEE_ONLY_PATH_UNAVAILABLE","fixture":{}}})
+
     def test_economic_fee_topology_binds_original_selected_path(self):
         from arb.m5_economic_campaign import audit_economic_fee_topology
         from arb.m5_fee_conversion_paths import FeeConversionIndex

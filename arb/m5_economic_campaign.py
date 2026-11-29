@@ -15,6 +15,52 @@ WSOL = "So11111111111111111111111111111111111111112"
 GRID = (10000, 30000, 100000, 300000, 1000000, 3000000, 10000000, 30000000)
 BASE = 100000
 SIZE_GRID_POLICY = "SOURCE_MINT_DECIMALS_AND_INPUT_VAULT_V1"
+HISTORICAL_ECONOMIC_RUN = 46240661507
+HISTORICAL_ECONOMIC_SOURCE_SHA256 = "0cdb01b422ad2a1c0a6e1a793fb80f4eacd8d974e606ba0afda60caf1299203c"
+HISTORICAL_PRIMARY_ROWS_SHA256 = "cbb1e48a64ca8b06bca49d440df6d33f301f303c4f933719dbe1fe39d422a0dd"
+
+
+def historical_source_identity(raw,primary_rows,historical_baseline):
+    """Allow the old fee topology schema ONLY for one pinned actual source.
+
+    A historical experiment cannot accept a caller-selected legacy fixture
+    or masquerade as current source capture. The canonical source inventory
+    binds every captured fixture hash and the full ordered candidate manifest.
+    """
+    if type(historical_baseline) is not bool:
+        raise ValueError("explicit historical economic baseline option required")
+    if not historical_baseline:
+        return None
+    if (not isinstance(raw,bytes) or not isinstance(primary_rows,list)
+            or hashlib.sha256(raw).hexdigest()!=HISTORICAL_ECONOMIC_SOURCE_SHA256
+            or hashlib.sha256(json.dumps(primary_rows,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                !=HISTORICAL_PRIMARY_ROWS_SHA256):
+        raise ValueError("historical economic source or primary exclusion identity differs")
+    return {"run":HISTORICAL_ECONOMIC_RUN,"source_inventory_sha256":HISTORICAL_ECONOMIC_SOURCE_SHA256,
+        "primary_rows_sha256":HISTORICAL_PRIMARY_ROWS_SHA256,
+        "fresh_source_capture":False,"original_fee_topology_sample_available":False,**SAFE}
+
+
+def audit_historical_fee_partition(fixture):
+    """Check actual historical partition, not an invented candidate list."""
+    from arb.m5_fee_conversion_source import verify_fee_capture
+    from arb.m5_fee_conversion_audit import BLOCKED,CAPTURED
+    envelope=fixture.get("fee_conversion_source")
+    if envelope is None:
+        return {"status":"HISTORICAL_FEE_NOT_CAPTURED"}
+    if (not isinstance(envelope,dict) or any(envelope.get(k) is not False for k in SAFE)
+            or envelope.get("conversion_quoted") is not False):
+        raise ValueError("unsafe historical fee source")
+    if envelope.get("status") in BLOCKED:
+        if "fixture" in envelope:
+            raise ValueError("blocked historical fee source contains fixture")
+        return {"status":"HISTORICAL_"+envelope["status"]}
+    if envelope.get("status")!=CAPTURED:
+        raise ValueError("unknown historical fee source status")
+    fee=verify_fee_capture(fixture,envelope)
+    return {"status":"HISTORICAL_FEE_PARTITION_RECHECKED",
+        "fee_manifest_sha256":fee["state_account_manifest_sha256"],
+        "original_topology_selection_verified":False}
 
 
 def denominated_amounts(decimals, input_vault_base_units):
@@ -444,7 +490,7 @@ def audit_economic_fee_topology(row,fixture):
     return result
 
 
-def _fixture(root, row):
+def _fixture(root, row, *, historical=False):
     from arb.blockzilla_multihop import fixture_identity
     rid = row["id"]
     if not rid.startswith("EC-") or not rid[3:].isdigit() or rid != "EC-%05d" % int(rid[3:]):
@@ -459,7 +505,10 @@ def _fixture(root, row):
     fixture_identity(f,row)
     if f["state_accounts_observed_slot"] != row["source_slot"] or f["state_account_manifest_sha256"] != row["manifest_sha256"]:
         raise ValueError("economic source contextual identity mismatch")
-    audit_economic_fee_topology(row,f)
+    if historical:
+        audit_historical_fee_partition(f)
+    else:
+        audit_economic_fee_topology(row,f)
     return f
 
 
@@ -540,7 +589,8 @@ def reserve_economic_rejected_signature(evidence,accepted,rejected):
     rejected.add(signature)
 
 
-def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None):
+def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
+            historical_baseline=False):
     import os
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
@@ -556,6 +606,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         raise ValueError("invalid economic offline runtime budgets")
     root = Path(directory)
     raw = (root/"economic-source-inventory.json").read_bytes()
+    historical=historical_source_identity(raw,primary_rows,historical_baseline)
     source = json.loads(raw)
     captured = validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
@@ -566,7 +617,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     for r in captured:
         if time.monotonic() >= deadline:
             break
-        f = _fixture(root,r)
+        f = _fixture(root,r,historical=True) if historical is not None else _fixture(root,r)
         row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
         try:
             row["size_grid"]=source_size_grid(f)
@@ -581,13 +632,18 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         "primary_exclusion_rechecked":primary_rows is not None,
         "positive_modeled_candidates":len(ranked),"ranked_positive":ranked,"pricing_rows":rows,
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
+    if historical is not None:
+        report["historical_source_identity"]=historical
+        if len(rows)!=len(captured):
+            raise RuntimeError("historical economic replay pricing coverage incomplete")
     _write(root/"economic-offline-report.json",report)
     deadline = time.monotonic()+signing_seconds
     seen = set(); rejected_signatures=set(); program_cache = {}
     for candidate in ranked:
         if time.monotonic() >= deadline:
             break
-        r = originals[candidate["id"]]; f = _fixture(root,r)
+        r = originals[candidate["id"]]
+        f = _fixture(root,r,historical=True) if historical is not None else _fixture(root,r)
         priced=next(x for x in rows if x["id"]==r["id"])
         grid=source_size_grid(f)
         if grid!=priced["size_grid"]:
@@ -637,7 +693,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     return report
 
 
-def audit_economic_campaign(directory, *, primary_rows, results_directory=None,audit_seconds=1800):
+def audit_economic_campaign(directory, *, primary_rows, results_directory=None,audit_seconds=1800,
+                            historical_baseline=False):
     """Independent artifact recheck; no signer, network or simulator is used.
 
     Authenticate retained source identities, independently recompute every
@@ -655,7 +712,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     results=Path(results_directory) if results_directory is not None else root
     source_raw=(root/"economic-source-inventory.json").read_bytes()
     report_raw=(results/"economic-offline-report.json").read_bytes()
+    historical=historical_source_identity(source_raw,primary_rows,historical_baseline)
     source=json.loads(source_raw); report=json.loads(report_raw)
+    if report.get("historical_source_identity")!=historical:
+        raise ValueError("economic replay historical source identity differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
     if (not isinstance(report,dict)
@@ -671,6 +731,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             or not isinstance(report.get("attempts"),list)):
         raise ValueError("invalid persisted economic campaign identity")
     rows=report["pricing_rows"]; attempts=report["attempts"]
+    if historical is not None and len(rows)!=len(captured):
+        raise ValueError("historical economic replay pricing coverage incomplete")
+    def load_fixture(row):
+        return _fixture(root,row,historical=True) if historical is not None else _fixture(root,row)
     coverage=pricing_coverage(captured,rows)
     if any(report.get(k)!=v for k,v in coverage.items()):
         raise ValueError("economic persisted pricing coverage differs")
@@ -694,9 +758,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     by_id={r["id"]:r for r in rows}
     for original in captured:
         check_time()
-        f=_fixture(root,original);checked+=1
+        f=load_fixture(original);checked+=1
         # Reopen the original topology record even for unpriced captures.
-        fee_audit=audit_economic_fee_topology(original,f)
+        fee_audit=(audit_historical_fee_partition(f) if historical is not None
+                   else audit_economic_fee_topology(original,f))
         fee_topology_counts[fee_audit["status"]]+=1
         priced=by_id.get(original["id"])
         if priced is None:
@@ -746,7 +811,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if attempt.get("status")=="SIGNED_RECEIPT_NOT_ACCEPTED":
             if runner_accepted or "audit" in attempt or "economics" in attempt:
                 raise ValueError("economic rejected attempt contains acceptance evidence")
-            f=_fixture(root,original)
+            f=load_fixture(original)
             failure=audit_economic_rejected_packet(receipt,f,original,candidate["amount"])
             if failure!=attempt.get("rejected_packet_audit"):
                 raise ValueError("economic rejected packet evidence differs on recomputation")
@@ -757,7 +822,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             continue
         if attempt.get("status")!="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED" or not runner_accepted:
             raise ValueError("economic invalid accepted attempt status")
-        f=_fixture(root,original)
+        f=load_fixture(original)
         audit=audit_signed_core(receipt,f,original,candidate["amount"])
         if audit!=attempt.get("audit"):
             raise ValueError("economic persisted signed audit differs")
@@ -798,6 +863,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "rejected_packet_signatures":sorted(rejected_signatures),
         "rejected_packet_evidence":rejected_packet_evidence,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    if historical is not None:
+        result["historical_source_identity"]=historical
     _write(results/"economic-independent-audit.json",result)
     return result
 

@@ -1,0 +1,181 @@
+name: M5 Historical Economic Size Grid Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-historical-economic-research.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  economic-offline-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install offline Surfpool and signer dependencies
+        run: |
+          bash ci/install_surfpool.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/economic-primary-original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install and checksum pinned native reference
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - name: Price candidates before signing and independently verify selected receipts
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/economic-offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time,json,os
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import offline
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:raise SystemExit("economic offline fork unavailable")
+          root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
+          original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
+                               "three-hop-inventory.json").read_text())
+          report=offline("http://127.0.0.1:8899",root,pricing_seconds=1800,signing_seconds=900,
+                         primary_rows=original["routes"],historical_baseline=True)
+          print(json.dumps({k:v for k,v in report.items()
+              if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
+          PY
+      - name: Retain compact signed results separately from original source
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/economic-results"
+          cp "$RUNNER_TEMP/economic-offline.log" "$RUNNER_TEMP/economic-results/" || true
+          cp "$RUNNER_TEMP/economic-campaign/economic-offline-report.json" "$RUNNER_TEMP/economic-results/" || true
+          find "$RUNNER_TEMP/economic-campaign" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/economic-results/" ';'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-historical-economic-results
+          path: ${{ runner.temp }}/economic-results/
+          if-no-files-found: error
+
+  economic-independent-audit:
+    needs: economic-offline-research
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install offline packet decoder (no simulator or source RPC)
+        run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-historical-economic-results
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/economic-primary-original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install and checksum pinned native reference
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - name: Independently reopen original source and signed result artifacts
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign
+          root=Path(os.environ["RUNNER_TEMP"])
+          original=json.loads((root/"economic-primary-original"/"three-hop-inventory.json").read_text())
+          report=audit_economic_campaign(root/"economic-campaign",primary_rows=original["routes"],
+              results_directory=root/"economic-results",audit_seconds=1800,historical_baseline=True)
+          print(json.dumps({k:v for k,v in report.items() if k not in ("accepted","packet_signatures")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-historical-economic-audit
+          path: ${{ runner.temp }}/economic-results/economic-independent-audit.json
+          if-no-files-found: error
+
+  verify-cross-campaign-packet-partition:
+    needs: economic-independent-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46240661507
+          github-token: ${{ github.token }}
+          pattern: m5-three-hop-metrics-*
+          path: ${{ runner.temp }}/shard-metrics
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-historical-economic-audit
+          path: ${{ runner.temp }}/economic-audit
+      - name: Reconcile disjoint primary and economic signatures
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_signature_partition
+          root=Path(os.environ["RUNNER_TEMP"])
+          reports=[json.loads(p.read_text()) for p in (root/"shard-metrics").glob("*/three-hop-shard-metrics.json")]
+          economic=json.loads((root/"economic-audit/economic-independent-audit.json").read_text())
+          assert economic['historical_source_identity']['run']==46240661507
+          report=audit_signature_partition(reports,economic)
+          report['historical_source_identity']=economic['historical_source_identity']
+          (root/"cross-campaign-packet-partition.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-historical-economic-packet-partition
+          path: ${{ runner.temp }}/cross-campaign-packet-partition.json
+          if-no-files-found: error
+
