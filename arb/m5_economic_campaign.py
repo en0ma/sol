@@ -584,7 +584,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     return report
 
 
-def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
+def audit_economic_campaign(directory, *, primary_rows, results_directory=None,audit_seconds=1800):
     """Independent artifact recheck; no signer, network or simulator is used.
 
     Authenticate retained source identities, independently recompute every
@@ -599,8 +599,9 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
     if type(audit_seconds) is not int or not 1<=audit_seconds<=1800:
         raise ValueError("invalid economic independent audit budget")
     root=Path(directory)
+    results=Path(results_directory) if results_directory is not None else root
     source_raw=(root/"economic-source-inventory.json").read_bytes()
-    report_raw=(root/"economic-offline-report.json").read_bytes()
+    report_raw=(results/"economic-offline-report.json").read_bytes()
     source=json.loads(source_raw); report=json.loads(report_raw)
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
@@ -674,11 +675,11 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
         if attempt.get("status")=="SIGNED_PREPARATION_BLOCKED":
             if (not isinstance(attempt.get("error_class"),str)
                     or any(k in attempt for k in ("receipt_sha256","audit","economics"))
-                    or (root/name).exists()):
+                    or (results/name).exists()):
                 raise ValueError("economic preparation blocker contains receipt claim")
             preparation_blocked+=1
             continue
-        raw=(root/name).read_bytes();receipt_names.add(name)
+        raw=(results/name).read_bytes();receipt_names.add(name)
         if hashlib.sha256(raw).hexdigest()!=attempt.get("receipt_sha256"):
             raise ValueError("economic retained signed receipt digest mismatch")
         receipt=json.loads(raw)
@@ -709,7 +710,7 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
         accepted.append({"id":rid,"source_slot":original["source_slot"],
                          "start_mint":original["start_mint"],"amount":candidate["amount"],
                          "receipt_sha256":attempt["receipt_sha256"],"economics":economics,**SAFE})
-    if {p.name for p in root.glob("receipt-EC-*.json")}!=receipt_names:
+    if {p.name for p in results.glob("receipt-EC-*.json")}!=receipt_names:
         raise ValueError("economic retained signed receipt inventory differs")
     positive=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
                  and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted)
@@ -731,5 +732,47 @@ def audit_economic_campaign(directory, *, primary_rows, audit_seconds=1800):
         "independently_accepted":len(accepted),"positive_estimated_net_accepted":positive,
         "packet_signatures":sorted(seen),"accepted":accepted,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
-    _write(root/"economic-independent-audit.json",result)
+    _write(results/"economic-independent-audit.json",result)
     return result
+
+
+def audit_signature_partition(primary_reports,economic_audit):
+    """Keep independently audited primary and economic packet sets disjoint.
+
+    This is a cross-artifact identity check, not another execution claim.
+    The primary shard and economic auditors separately decode raw packets.
+    """
+    if (not isinstance(primary_reports,list) or len(primary_reports)!=10
+            or any(not isinstance(r,dict) or type(r.get("shard")) is not int for r in primary_reports)
+            or {r["shard"] for r in primary_reports}!=set(range(10))):
+        raise ValueError("missing or duplicate primary signature shards")
+    if (not isinstance(economic_audit,dict)
+            or economic_audit.get("status")!="ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED"
+            or any(economic_audit.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))):
+        raise ValueError("independent economic acceptance artifact required")
+    def signatures(items,expected=None):
+        if (not isinstance(items,list) or any(not isinstance(s,str) or not s for s in items)
+                or len(items)!=len(set(items)) or (expected is not None and len(items)!=expected)):
+            raise ValueError("invalid or duplicate audited signature inventory")
+        return set(items)
+    accepted=set();rejected=set()
+    for report in primary_reports:
+        count=report.get("verified")
+        if type(count) is not int or not 0<=count<=14 or report.get("independently_audited")!=count:
+            raise ValueError("primary independently audited count differs")
+        a=signatures(report.get("distinct_packet_signatures"),2*count)
+        r=signatures(report.get("distinct_rejected_retry_packet_signatures"))
+        if a&r or (accepted|rejected)&(a|r):
+            raise ValueError("duplicate packet between primary audit shards")
+        accepted.update(a);rejected.update(r)
+    count=economic_audit.get("independently_accepted")
+    if type(count) is not int or count<0:
+        raise ValueError("invalid independent economic accepted count")
+    economic=signatures(economic_audit.get("packet_signatures"),2*count)
+    if economic&(accepted|rejected):
+        raise ValueError("economic packet reuses primary signature")
+    return {"status":"PRIMARY_AND_ECONOMIC_SIGNATURE_PARTITION_RECHECKED",
+        "primary_accepted_packet_count":len(accepted),"primary_rejected_retry_packet_count":len(rejected),
+        "economic_accepted_packet_count":len(economic),"distinct_audited_packet_count":len(accepted|rejected|economic),
+        "primary_and_economic_routes_counted_separately":True,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

@@ -213,28 +213,49 @@ class EconomicCampaignTests(unittest.TestCase):
                 "distinct_packet_signatures":0,"packet_signatures":[],
                 "positive_estimated_net_accepted":0,"unattempted_positive_candidates":0,
                 **pricing_coverage([captured],[pricing]),**SAFE}
-            path=root/"economic-offline-report.json"
+            results=root/"independent-results";results.mkdir()
+            path=results/"economic-offline-report.json"
             path.write_text(json.dumps(report))
             with patch("arb.m5_economic_campaign._fixture",return_value={}),patch(
                 "arb.m5_economic_campaign.audit_economic_fee_topology",return_value={"status":"NOT_CAPTURED"}),patch(
                 "arb.m5_economic_campaign.source_size_grid",return_value=grid),patch(
                 "arb.m5_source_indicative_route_chain.primary_economic_size_plan",
                 return_value=pricing["size_plan"]):
-                audit=audit_economic_campaign(root,primary_rows=[])
+                audit=audit_economic_campaign(root,primary_rows=[],results_directory=results)
                 self.assertEqual(audit["captured_fixtures_rechecked"],1)
                 self.assertEqual(audit["size_plans_recomputed"],1)
                 self.assertEqual(audit["fee_topology_status_counts"],{"NOT_CAPTURED":1})
                 self.assertEqual(audit["independently_accepted"],0)
-                self.assertTrue((root/"economic-independent-audit.json").is_file())
+                self.assertTrue((results/"economic-independent-audit.json").is_file())
                 for key,value in (("positive_modeled_candidates",1),("source_inventory_sha256","bad"),
                                   ("priced_candidates",0),("distinct_packet_signatures",1)):
                     path.write_text(json.dumps({**report,key:value}))
                     with self.assertRaises(ValueError):
-                        audit_economic_campaign(root,primary_rows=[])
+                        audit_economic_campaign(root,primary_rows=[],results_directory=results)
                 path.write_text(json.dumps(report))
-                (root/"receipt-EC-99999.json").write_text("{}")
+                (results/"receipt-EC-99999.json").write_text("{}")
                 with self.assertRaisesRegex(ValueError,"receipt inventory"):
-                    audit_economic_campaign(root,primary_rows=[])
+                    audit_economic_campaign(root,primary_rows=[],results_directory=results)
+
+    def test_cross_campaign_signature_partition_rejects_replay(self):
+        from arb.m5_economic_campaign import audit_signature_partition
+        primary=[dict(shard=i,verified=1,independently_audited=1,
+            distinct_packet_signatures=[f"p{i}",f"n{i}"],
+            distinct_rejected_retry_packet_signatures=[f"r{i}"]) for i in range(10)]
+        economic=dict(status="ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+            independently_accepted=1,packet_signatures=["ep","en"],
+            net_profit_verified=False,independent_svm_replay=False,**SAFE)
+        result=audit_signature_partition(primary,economic)
+        self.assertEqual(result["distinct_audited_packet_count"],32)
+        self.assertFalse(result["net_profit_verified"])
+        for replay in ("p0","n9","r4"):
+            with self.assertRaisesRegex(ValueError,"reuses primary"):
+                audit_signature_partition(primary,{**economic,"packet_signatures":[replay,"en"]})
+        bad=deepcopy(primary);bad[4]["distinct_packet_signatures"][0]="r3"
+        with self.assertRaisesRegex(ValueError,"duplicate packet"):
+            audit_signature_partition(bad,economic)
+        with self.assertRaises(ValueError):audit_signature_partition(primary[:-1],economic)
+        with self.assertRaises(ValueError):audit_signature_partition(primary,{**economic,"independently_accepted":True})
 
     def test_economic_fee_topology_binds_original_selected_path(self):
         from arb.m5_economic_campaign import audit_economic_fee_topology
