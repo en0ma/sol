@@ -244,8 +244,20 @@ def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
     # Limit new probes to 0.01% of the first input vault and 10,000 times
     # the original control. Existing ordinary retries are unchanged.
     upper=min(sizing["input_vault_base_units"]//10000,amount_in*10000,2**64-1)
-    amounts=sorted({*sizing["amounts"],*(amount_in*f for f in (100,300,1000,3000,10000))}
-                   -set(excluded))
+    amounts={*sizing["amounts"],*(amount_in*f for f in (100,300,1000,3000,10000))}
+    boundary=None
+    if venues[0]=="raydium_cpmm" and upper>amount_in:
+        from arb.fixture_config_quote_projection import source_cpmm_output_boundaries
+        try:
+            boundary=source_cpmm_output_boundaries(fixture,leg_index=0,
+                observed_unix=clock["clock"]["unix_timestamp"],targets=(1,16,32,128,1024),
+                maximum_input=upper)
+        except (ValueError,KeyError,TypeError,ArithmeticError):
+            # Ordinary size-grid research is still valid without this hint.
+            pass
+        if boundary is not None:
+            amounts.update(boundary["candidate_amounts"])
+    amounts=sorted(amounts-set(excluded))
     samples=[];eligible=[]
     for amount in amounts:
         if not amount_in<amount<=upper:
@@ -288,6 +300,7 @@ def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
         "start_mint":fixture["route_mints"][0],"failed_leg_index":failed_leg,
         "input_base_units":amount_in,"excluded_amounts":excluded,"size_grid":sizing,
         "additional_input_bound_base_units":upper,"samples":samples,
+        "first_leg_cpmm_boundaries":boundary,
         "candidate_amounts":eligible[:3],"net_profit_verified":False,**SAFE}
 
 

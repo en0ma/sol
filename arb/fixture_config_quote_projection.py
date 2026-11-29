@@ -150,3 +150,48 @@ def quote_cpmm_creator_fee_source(fixture,*,observed_unix,leg,amount_in):
                 "amount_in":amount_in,"amount_out":detail["estimated_output_base_units"],
                 "snapshot_slot":state["slot"]},
             "venue_fee_detail":detail,"protocol_exact_verified":False,**SAFE}
+
+
+def source_cpmm_output_boundaries(fixture,*,leg_index,observed_unix,targets,maximum_input):
+    """Bind inverse amount hints to a real captured CPMM leg's fee liabilities."""
+    from arb.cpmm_creator_fee_quote import minimum_input_for_output
+    if (type(leg_index) is not int or not 0<=leg_index<6
+            or type(maximum_input) is not int or not 0<maximum_input<2**64
+            or not isinstance(targets,(list,tuple)) or not 1<=len(targets)<=8
+            or any(type(t) is not int or not 0<t<2**64 for t in targets)
+            or len(set(targets))!=len(targets)
+            or any(fixture.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid CPMM source output boundary request")
+    rows=extract_pool_states(fixture)
+    if leg_index>=len(rows) or rows[leg_index]["venue"]!="raydium_cpmm":
+        raise ValueError("source CPMM leg required")
+    source=rows[leg_index];mint=fixture["route_mints"][leg_index]
+    idx=source["mints"].index(mint)
+    matches=[r for r in derive(fixture,observed_unix=observed_unix)["snapshots"]
+             if r["venue"]=="raydium_cpmm" and r["address"]==source["address"]]
+    if len(matches)!=1:
+        raise ValueError("CPMM source boundary identity differs")
+    row=matches[0];reserves=row["cpmm_effective_reserves_base_units"]
+    if (row["slot"]!=source["snapshot_slot"] or row["mints"]!=source["mints"]
+            or not isinstance(reserves,list) or len(reserves)!=2
+            or type(row.get("creator_fee_enabled")) is not bool):
+        raise ValueError("CPMM boundary fee or reserve identity differs")
+    samples=[]
+    for target in targets:
+        try:
+            model=minimum_input_for_output(reserves[idx],reserves[1-idx],target,
+                row["native_trade_fee_ppm"],row["native_creator_fee_ppm"],
+                row["creator_fee_on"],idx,enabled=row["creator_fee_enabled"])
+        except ValueError as exc:
+            samples.append({"target_output_base_units":target,"status":"SOURCE_MODEL_BLOCKED","reason":str(exc)})
+            continue
+        samples.append({**model,"status":"SOURCE_MODEL_ONLY" if model["input_base_units"]<=maximum_input
+                        else "OUTSIDE_RESEARCH_INPUT_BOUND"})
+    return {"status":"SOURCE_CPMM_INTEGER_OUTPUT_BOUNDARIES_ONLY",
+        "pool":source["address"],"source_slot":source["snapshot_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "input_mint":mint,"output_mint":fixture["route_mints"][leg_index+1],
+        "leg_index":leg_index,"maximum_input":maximum_input,
+        "effective_reserves_base_units":reserves,"samples":samples,
+        "candidate_amounts":sorted({r["input_base_units"] for r in samples if r["status"]=="SOURCE_MODEL_ONLY"}),
+        "protocol_exact_verified":False,**SAFE}
