@@ -26,14 +26,14 @@ def validate_path(legs, start_mint):
 
 
 def prepare_fee_capture(candidate_plan, start_mint, route_addresses, *, load_leg,
-                        optional_addresses, max_accounts=100):
+                        optional_addresses, max_accounts=100, prefer_external=False):
     """Select one account-ready path without consuming the route's account budget.
 
     Loader must independently reauthenticate each directed pool and return its
     requested source keys and preliminary evidence. No bytes from these reads
     enter the final fixture; only the later combined contextual RPC does.
     """
-    if (type(max_accounts) is not int or not 1 <= max_accounts <= 100
+    if (type(prefer_external) is not bool or type(max_accounts) is not int or not 1 <= max_accounts <= 100
             or not isinstance(route_addresses, list)
             or len(route_addresses) != len(set(route_addresses))
             or len(route_addresses) > max_accounts):
@@ -47,9 +47,15 @@ def prepare_fee_capture(candidate_plan, start_mint, route_addresses, *, load_leg
             or len(candidate_plan["paths"]) > 16):
         raise ValueError("invalid fee conversion topology plan")
     failures = []
-    for i, candidate in enumerate(candidate_plan["paths"]):
-        legs = candidate["legs"]
-        mints, pools, venues = validate_path(legs, start_mint)
+    # Keep original plan indices: the independent audit binds to this exact
+    # sample. A path through an external pool offers a distinct fallback when
+    # a native forward route already contains WSOL. Validate every sampled
+    # path before prioritization; do not hide invalid topology by reordering.
+    candidates = [(i, candidate["legs"], validate_path(candidate["legs"], start_mint))
+                  for i, candidate in enumerate(candidate_plan["paths"])]
+    if prefer_external:
+        candidates.sort(key=lambda item: all(p in route_addresses for p in item[2][1]))
+    for i, legs, (mints, pools, venues) in candidates:
         required, optional, evidence = [], [], []
         try:
             for leg in legs:

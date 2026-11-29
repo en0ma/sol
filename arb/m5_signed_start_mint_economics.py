@@ -7,14 +7,15 @@ start-mint costs require an independently authenticated conversion quote.
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 WSOL="So11111111111111111111111111111111111111112"
 
-def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
+def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix,
+                                 supplemental_only=False):
     """Model a fee-denominated exact-input conversion on the captured forward path.
 
     This common implementation serves assumed pre-sign costs and recorded
     signed-message estimates. Neither use represents a paid fee or a guaranteed
     acquisition cost; no reverse or different-slot pool is inferred.
     """
-    if (not isinstance(fixture,dict) or type(start_mint) is not str
+    if (type(supplemental_only) is not bool or not isinstance(fixture,dict) or type(start_mint) is not str
             or type(source_slot) is not int or source_slot<0
             or type(fee_lamports) is not int or not 0<fee_lamports<2**64
             or type(observed_unix) is not int or observed_unix<0):
@@ -61,7 +62,7 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             unavailable_legs.append((index,type(exc).__name__))
             return None,None,False
         return conversion_output(index,amount,quote)
-    for i,row in enumerate(rows):
+    for i,row in (() if supplemental_only else enumerate(rows)):
         if (row["venue"] not in supported or
                 mints[i]!=WSOL or mints[i+1]!=start_mint):
             continue
@@ -82,7 +83,7 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
         reason=("source-native same-slot WSOL conversion MODEL; "
                 "fee and exchange rate are not paid or execution verified")
         break
-    if conversion is None and mints[-1]==start_mint:
+    if not supplemental_only and conversion is None and mints[-1]==start_mint:
         # Only use the forward suffix of the same captured directed route.
         # Reversing a leg would lack its directional account evidence.
         for first in range(len(rows)-2,-1,-1):

@@ -63,6 +63,38 @@ class AuthenticatedSourceMintFeeConversionTests(unittest.TestCase):
         self.assertFalse(result["net_profit_verified"])
         self.assertFalse(result["cost_conversion_protocol_exact_verified"])
 
+    def test_supplemental_audit_does_not_reuse_forward_route_quote(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import source_native_fee_conversion
+        fee_fixture={"route_mints":[WSOL,"RAY"],
+                     "state_account_manifest_sha256":"fee"}
+        envelope={"status":"FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED",
+                  "combined_manifest_sha256":"combined","fixture":fee_fixture}
+        fixture={"route_mints":["RAY",WSOL,"RAY"],
+                 "state_accounts_observed_slot":42,"fee_conversion_source":envelope,**SAFE}
+        rows=[{"venue":"raydium_cpmm","address":"p0"},{"venue":"orca","address":"p1"}]
+        fee_rows=[{"venue":"orca","address":"alternate"}]
+        def decode(f):
+            return rows if f is fixture else fee_rows
+        def quote(f,*,leg_index,amount_in,observed_unix):
+            row=decode(f)[leg_index]
+            return {"venue":row["venue"],"pool":row["address"],"source_slot":42,**SAFE}
+        def output(f,*a,**k):
+            return "SOURCE_BOUND_INDICATIVE",250 if f is fixture else 300,False
+        with patch("arb.fixture_quote_execution_pipeline.extract_pool_states",side_effect=decode),patch(
+             "arb.fixture_all_venue_signed_quotes.quote_leg",side_effect=quote),patch(
+             "arb.m5_source_indicative_route_chain.source_model_output",side_effect=output),patch(
+             "arb.m5_fee_conversion_source.verify_fee_capture",return_value=fee_fixture):
+            kw=dict(start_mint="RAY",source_slot=42,fee_lamports=5000,observed_unix=100)
+            cost,conversion,_=source_native_fee_conversion(fixture,**kw)
+            self.assertEqual(cost,250)
+            self.assertEqual(conversion["pool"],"p1")
+            cost,conversion,_=source_native_fee_conversion(fixture,**kw,supplemental_only=True)
+            self.assertEqual(cost,300)
+            self.assertEqual(conversion["conversion_legs"][0]["pool"],"alternate")
+            self.assertFalse(conversion["paid_fee_verified"])
+            self.assertFalse(conversion["broadcast"])
+
     def test_cross_slot_fee_conversion_rejected(self):
         fixture={"route_mints":["RAY",WSOL,"RAY"],
                  "state_accounts_observed_slot":41,**SAFE}

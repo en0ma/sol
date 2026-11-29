@@ -52,7 +52,7 @@ def audit_fee_source(row, fixture, *, fixture_sha256, fee_lamports, pricing_cloc
         "diagnostic":None, "net_profit_verified":False, **SAFE}
     envelope = fixture.get("fee_conversion_source")
     if envelope is None:
-        status = ("NOT_REQUESTED" if count is None or WSOL in fixture["route_mints"]
+        status = ("NOT_REQUESTED" if count is None or mint == WSOL
                   else "NO_TOPOLOGY_CANDIDATE" if count == 0 else "NOT_CAPTURED")
         return {**result, "status":status}
     if (not isinstance(envelope, dict) or any(envelope.get(k) is not False for k in SAFE)
@@ -82,7 +82,8 @@ def audit_fee_source(row, fixture, *, fixture_sha256, fee_lamports, pricing_cloc
             or type(pricing_clock.get("clock",{}).get("unix_timestamp")) is not int):
         raise ValueError("supplemental fee audit clock mismatch")
     cost, conversion, reason = quote_conversion(fixture,start_mint=mint,source_slot=slot,
-        fee_lamports=fee_lamports,observed_unix=pricing_clock["clock"]["unix_timestamp"])
+        fee_lamports=fee_lamports,observed_unix=pricing_clock["clock"]["unix_timestamp"],
+        supplemental_only=True)
     if cost is None:
         if conversion is not None:
             raise ValueError("blocked supplemental conversion contains price evidence")

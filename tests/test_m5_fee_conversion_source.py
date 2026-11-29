@@ -59,6 +59,24 @@ class FeeSourceTests(unittest.TestCase):
         self.assertEqual(len(prepared["combined_addresses"]),5)
         self.assertEqual(len(prepared["preflight_failures"]),1)
 
+    def test_prefer_external_keeps_original_candidate_index(self):
+        internal=[leg("signed-pool",WSOL,"A")]
+        external=[leg("alternate",WSOL,"A")]
+        sample=plan(internal,external)
+        normal=prepare_fee_capture(sample,"A",self.base,load_leg=load_leg,
+            optional_addresses=lambda l:[])
+        alternate=prepare_fee_capture(sample,"A",self.base,load_leg=load_leg,
+            optional_addresses=lambda l:[],prefer_external=True)
+        self.assertEqual(normal["candidate_index"],0)
+        self.assertEqual(alternate["candidate_index"],1)
+        self.assertEqual(alternate["legs"],external)
+        # If the external path cannot fit, retain the original path.
+        fallback=prepare_fee_capture(sample,"A",self.base,load_leg=load_leg,
+            optional_addresses=lambda l:[],prefer_external=True,max_accounts=4)
+        self.assertEqual(fallback["candidate_index"],0)
+        self.assertEqual(fallback["preflight_failures"][0]["candidate_index"],1)
+        self.assertFalse(fallback["broadcast"])
+
     def test_tampered_union_and_slot_rejected(self):
         envelope=self.bind()
         for changes in ({"combined_manifest_sha256":"0"*64},

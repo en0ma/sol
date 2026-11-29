@@ -164,9 +164,11 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     from arb.m5_fee_conversion_paths import WSOL
     from arb.m5_fee_conversion_source import (prepare_fee_capture,bind_fee_capture,
         read_contextual_accounts)
-    # First vertical slice: supplemental fees for routes without WSOL.
+    # Capture an optional alternate fee path even when WSOL is an intermediate
+    # mint. Native forward conversion retains precedence during pricing; the
+    # separately audited path may help if the forward native quote is blocked.
     # Preserve the signed route and Clock request even if no fee path fits.
-    if clock_requested and WSOL not in mints and "fee_conversion_path_candidates" in route:
+    if clock_requested and mints[0]!=WSOL and "fee_conversion_path_candidates" in route:
         def load_fee_leg(leg):
             key=source_direction_cache_key(graph,leg)
             cached=venue_cache.get(key) if venue_cache is not None else None
@@ -188,6 +190,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 "source_slot":proof["slot"],"auxiliary":dict(aux)}
         fee_prepared=prepare_fee_capture(route["fee_conversion_path_candidates"],mints[0],
             route_addresses,load_leg=load_fee_leg,
+            prefer_external=WSOL in mints,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
     addresses,response,fee_prepared=read_contextual_accounts(

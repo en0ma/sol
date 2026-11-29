@@ -23,6 +23,7 @@ class FeeAuditTests(unittest.TestCase):
         self.clock=dict(source_slot=42,clock={'unix_timestamp':100},**SAFE)
 
     def quote(self,fixture,**kwargs):
+        self.assertIs(kwargs['supplemental_only'],True)
         e=fixture['fee_conversion_source'];f=e['fixture'];cost=250
         trace=[dict(leg_index=0,venue='orca',pool='p',input_mint=WSOL,output_mint='A',source_slot=42,
                     input_base_units=kwargs['fee_lamports'],output_base_units=cost)]
