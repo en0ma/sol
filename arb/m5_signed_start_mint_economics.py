@@ -346,6 +346,8 @@ def compact_primary_economic_evidence(entry):
         "modeled_cost":source.get("estimated_message_fee_base_units") if source else None,
         "source_model_status":source.get("status") if source else None,
         "source_model_matches_terminal":model_output==post[-1] if model_output is not None else None,
+        **({"source_execution_time_comparison":audit["source_execution_time_comparison"]}
+           if "source_execution_time_comparison" in audit else {}),
         "net_profit_verified":False,**SAFE}
 
 

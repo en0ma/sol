@@ -116,6 +116,76 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
             "quoted_legs":trace,"signed_simulation_verified":False,
             "net_profit_verified":False,**SAFE}
 
+def compare_signed_time_models(fixture,receipt,core,source_model):
+    """Reprice actual signed leg inputs at both retained timestamps.
+
+    Caller must already have independently audited the positive and negative
+    packets and recorded CPI/SPL amounts. This is a time-only sensitivity
+    comparison on original source state, not a re-execution or proof that
+    the source pool and execution bank share a slot.
+    """
+    from arb.meteora_dlmm_signed_event_audit import stable_execution_timestamp
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    slot=fixture["state_accounts_observed_slot"]
+    clock=source_model.get("pricing_clock")
+    mints=fixture["route_mints"];venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    amounts=core["planned_inputs"];post=core["positive_post_balances"]
+    if (any(any(r.get(k) is not False for k in SAFE) for r in (fixture,receipt,core,source_model))
+            or source_model.get("source_slot")!=slot
+            or receipt.get("state_accounts_observed_slot")!=slot
+            or source_model.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or receipt.get("state_account_manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or receipt.get("signed_atomic_simulation_verified") is not True
+            or receipt.get("rollback_failure_case_verified") is not True
+            or receipt.get("route_mints")!=mints or receipt.get("route_venues")!=venues
+            or receipt.get("route_pool_addresses")!=pools
+            or amounts!=receipt.get("planned_inputs") or post!=receipt.get("positive_post_balances_base_units")
+            or len(amounts)!=len(venues) or len(post)!=len(venues)+1
+            or source_model.get("input_base_units")!=amounts[0]
+            or any(type(a) is not int or not 0<a<2**64 for a in [*amounts,post[-1]])):
+        raise ValueError("signed time comparison source or amount binding differs")
+    evidence=receipt["recorded_n_leg_audit_evidence"]
+    unix=stable_execution_timestamp(evidence)
+    base={"source_slot":slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "source_pricing_clock":clock,"execution_clock_before":evidence.get("positive_execution_clock_before"),
+        "execution_clock_after":evidence.get("positive_execution_clock_after"),
+        "execution_unix":unix,"signed_terminal":post[-1],"source_terminal":source_model.get("output_base_units"),
+        "execution_time_only":True,"same_bank_attested":False,"independent_svm_replay":False,
+        "net_profit_verified":False,**SAFE}
+    if clock is None or unix is None:
+        return {**base,"status":"SIGNED_TIME_MODEL_CLOCK_UNAVAILABLE","legs":[],"all_execution_leg_outputs_match":None}
+    source_unix=clock["clock"]["unix_timestamp"]
+    rows=extract_pool_states(fixture);samples=[]
+    actual_outputs=amounts[1:]+[post[-1]]
+    for i,(row,amount,actual) in enumerate(zip(rows,amounts,actual_outputs)):
+        sample={"index":i,"pool":pools[i],"venue":venues[i],"input":amount,"signed_output":actual}
+        for label,t in (("source",source_unix),("execution",unix)):
+            try:
+                q=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=t)
+            except (RuntimeError,OSError) as exc:
+                sample[label]={"status":"NATIVE_RUNTIME_UNAVAILABLE","output":None,"error_class":type(exc).__name__}
+                continue
+            if (q.get("pool")!=pools[i] or q.get("venue")!=venues[i] or q.get("source_slot")!=slot):
+                raise ValueError("signed time model quote source differs")
+            status,output,modeled=source_model_output(fixture,row,i,amount,t,q,
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+            if status!="SOURCE_BOUND_INDICATIVE" and not modeled:
+                output=None
+            elif type(output) is not int or not 0<output<2**64:
+                raise ValueError("signed time model output invalid")
+            sample[label]={"status":status,"output":output,
+                "delta":None if output is None else output-actual,
+                "modeled":modeled}
+        samples.append(sample)
+    complete=all(s["execution"]["output"] is not None for s in samples)
+    return {**base,"status":"SIGNED_TIME_ONLY_NATIVE_LEG_COMPARISON",
+        "source_unix":source_unix,"timestamp_delta_seconds":unix-source_unix,
+        "legs":samples,"all_execution_leg_outputs_match":all(s["execution"]["delta"]==0 for s in samples)
+            if complete else None,
+        "execution_pricing_uses_original_source_accounts":True}
+
+
 class _GridFeeScenario:
     """Lazy, grid-local fee quote; never reuse it across fixtures or audits.
 

@@ -138,6 +138,37 @@ class AuthenticatedSourceMintFeeConversionTests(unittest.TestCase):
         self.assertIsNone(result["estimated_cost_start_mint_base_units"])
 
 
+class SignedTimeComparisonTests(unittest.TestCase):
+    def test_reprices_actual_signed_inputs_at_both_clocks(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import compare_signed_time_models
+        f={"route_mints":["A","B","A"],"route_venues":["meteora_dlmm","orca"],
+            "route_pool_addresses":["p","q"],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"x"*64,**SAFE}
+        core={"planned_inputs":[100,50],"positive_post_balances":[0,0,99],**SAFE}
+        receipt={**f,"planned_inputs":[100,50],"positive_post_balances_base_units":[0,0,99],
+            "signed_atomic_simulation_verified":True,"rollback_failure_case_verified":True,
+            "recorded_n_leg_audit_evidence":{"positive_execution_clock_before":{"slot":1,"unix_timestamp":200},
+                "positive_execution_clock_after":{"slot":1,"unix_timestamp":200}}}
+        model={"source_slot":42,"manifest_sha256":"x"*64,"input_base_units":100,
+            "output_base_units":98,"pricing_clock":{"clock":{"unix_timestamp":100}},**SAFE}
+        rows=[{"venue":v,"address":p} for v,p in zip(f["route_venues"],f["route_pool_addresses"])]
+        def quote(fixture,*,leg_index,amount_in,observed_unix):
+            self.assertEqual(amount_in,[100,50][leg_index])
+            output=([49,99] if observed_unix==100 else [50,99])[leg_index]
+            return {"pool":rows[leg_index]["address"],"venue":rows[leg_index]["venue"],
+                "source_slot":42,"quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":output,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.m5_source_indicative_route_chain.extract_pool_states",return_value=rows),patch(
+                "arb.m5_source_indicative_route_chain.quote_leg",side_effect=quote):
+            result=compare_signed_time_models(f,receipt,core,model)
+            self.assertTrue(result["all_execution_leg_outputs_match"])
+            self.assertEqual(result["legs"][0]["source"]["delta"],-1)
+            self.assertFalse(result["same_bank_attested"])
+            self.assertEqual(result["timestamp_delta_seconds"],100)
+            with self.assertRaises(ValueError):
+                compare_signed_time_models(f,{**receipt,"planned_inputs":[100,49]},core,model)
+
 class PrimaryEconomicEvidenceTests(unittest.TestCase):
     def test_rank_groups_preserve_units_and_unconverted_costs(self):
         from arb.m5_signed_start_mint_economics import compact_primary_economic_evidence,rank_primary_economic_evidence

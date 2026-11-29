@@ -1433,6 +1433,9 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
             predicted=model.get("output_base_units")
             audit["source_model_matches_terminal"]=(predicted==audit["positive_post_balances"][-1]
                 if type(predicted) is int else None)
+            if audit["source_model_matches_terminal"] is False:
+                from arb.m5_source_indicative_route_chain import compare_signed_time_models
+                audit["source_execution_time_comparison"]=compare_signed_time_models(fixture,receipt,audit,model)
         reserve_receipt_signatures(receipt,seen)
         accepted.append({"id":rid,"start_mint":mints[0],"pools":pools,
             "source_slot":source_row["source_slot"],"amount":amount,
