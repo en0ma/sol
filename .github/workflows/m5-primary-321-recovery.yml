@@ -131,3 +131,76 @@ jobs:
           path: |
             ${{ runner.temp }}/historical-recovery-global-audit.json
           if-no-files-found: error
+
+  audit-retained-clock-mismatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46254471120
+          github-token: ${{ github.token }}
+          name: m5-three-hop-offline-shard-2
+          path: ${{ runner.temp }}/clock-shard
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46254471120
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/clock-original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46254471120
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/clock-sdk
+      - name: Recheck retained packet and independently price original source bytes at both clocks
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/clock-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/clock-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/clock-sdk/binary.sha256"
+          python3 - <<'PY'
+          import os,hashlib,json
+          from pathlib import Path
+          from arb.m5_historical_recovery import RECENT_ORIGINAL_SHA256,source_fixture
+          from arb.blockzilla_multihop import audit_signed_core
+          from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+          root=Path(os.environ["RUNNER_TEMP"])
+          original=(root/"clock-original/three-hop-inventory.json").read_bytes()
+          assert hashlib.sha256(original).hexdigest()==RECENT_ORIGINAL_SHA256
+          rows=[r for r in json.loads(original)["routes"] if r["id"]=="3H-130"]
+          assert len(rows)==1
+          row=rows[0]
+          files=list((root/"clock-shard").rglob("receipt-3H-130.json"))
+          assert len(files)==1
+          raw=files[0].read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=="ea8bb1917888bef4d572875ea805a2d2a626dd60d6ad124a1b8c02715dc0758e"
+          receipt=json.loads(raw)
+          fixture=json.loads(source_fixture(files[0].parent,row).read_bytes())
+          slot=fixture["state_accounts_observed_slot"]
+          assert slot==475374587
+          legs=[dict(venue=v,pool=p,input=row["mints"][i],output=row["mints"][i+1])
+                for i,(v,p) in enumerate(zip(row["venues"],row["pools"]))]
+          core=audit_signed_core(receipt,fixture,{"hops":3,"legs":legs,"source_slot":slot},100000)
+          model=contextual_economic_model(fixture,amount_in=100000)
+          assert core["positive_post_balances"][-1]==99232
+          comparison=compare_signed_time_models(fixture,receipt,core,model)
+          report={"id":"3H-130","original_run":46254471120,"fixture_sha256":row["source_fixture_sha256"],
+                  "receipt_sha256":hashlib.sha256(raw).hexdigest(),"audit":core,"comparison":comparison,
+                  "fresh_source_capture":False,"independent_svm_replay":False,
+                  "net_profit_verified":False,"actionable":False,"broadcast":False,"live_execution_approved":False}
+          (root/"retained-clock-comparison.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(comparison))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-primary-321-clock-comparison
+          path: ${{ runner.temp }}/retained-clock-comparison.json
+          if-no-files-found: error
