@@ -776,6 +776,40 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             depth.return_value=({**cap,"pool":"bad"},[])
             with self.assertRaises(ValueError):source_range_route_size_plan(f,**kw)
 
+    def test_singleton_later_leg_uses_microgrid_only_with_funded_depth(self):
+        from arb.m5_source_indicative_route_chain import source_range_route_size_plan
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        f={"route_venues":["orca","meteora_dlmm","raydium_cpmm"],
+            "route_pool_addresses":["p","q","r"],"route_mints":["A","B","C","A"],
+            "state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,**safe}
+        cap={"pool":"q","source_slot":42,"manifest_sha256":"x"*64,"input_mint":"B",
+            "funded_bins":1,"matching_orders_blocked":False,"zero_fee_input_capacity":"1",
+            "gross_output_capacity":"1939",**safe}
+        def chain(fixture,*,amount_in,**kw):
+            if amount_in!=3:
+                return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED","blocked_leg_index":1,
+                        "blocked_venue":"meteora_dlmm",**safe}
+            amounts=[3,2,1939,1]
+            return {"status":"SOURCE_BOUND_MODELED_CHAIN_NOT_EXECUTION_VERIFIED",
+                "input_base_units":3,"output_base_units":1,"gross_delta_start_mint_base_units":-2,
+                "signed_simulation_verified":False,"net_profit_verified":False,
+                "quoted_legs":[dict(index=i,venue=v,pool=p,source_slot=42,
+                    input_base_units=amounts[i],output_base_units=amounts[i+1])
+                    for i,(v,p) in enumerate(zip(f["route_venues"],f["route_pool_addresses"]))],**safe}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"unix_timestamp":100}}),patch(
+                "arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",return_value=(cap,[])) as depth,patch(
+                "arb.m5_source_indicative_route_chain.research_chain",side_effect=chain):
+            kw=dict(amount_in=100000,failed_leg=1,failed_venue="meteora_dlmm")
+            result=source_range_route_size_plan(f,**kw)
+            self.assertEqual(result["candidate_amounts"],[3])
+            self.assertIn(3,result["singleton_micro_input_grid"])
+            self.assertFalse(result["protocol_exact_verified"])
+            depth.return_value=({**cap,"matching_orders_blocked":True},[])
+            result=source_range_route_size_plan(f,**kw)
+            self.assertEqual(result["candidate_amounts"],[])
+            self.assertEqual(result["singleton_micro_input_grid"],[])
+
     def test_source_dlmm_active_capacity_sizing(self):
         from arb.meteora_dlmm_source_bin_decoder import bounded_active_bin_input_candidates
         # Primary #310 source-35, active -904: five output units, no orders.

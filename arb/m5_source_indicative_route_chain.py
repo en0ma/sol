@@ -411,9 +411,22 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         # override a known empty/matching-order-blocked captured MM window.
         divisors=(2,3,5,10,30,100,300,1000,3000,10000) if (
             capacity["funded_bins"]>0 and not capacity["matching_orders_blocked"]) else ()
-    for amount in dict.fromkeys(amount_in//f for f in divisors):
+    probes=list(dict.fromkeys(amount_in//f for f in divisors))
+    # A funded singleton may require just one net input unit. Dividing a
+    # 100k control by powers of ten stops at 10, missing that discontinuity.
+    # For this narrowly authenticated case, enumerate the tiny integer
+    # interval only; each candidate must still price the complete route.
+    micro_probes=[]
+    if (capacity is not None and divisors and capacity["funded_bins"]==1
+            and "1" in (capacity.get("zero_fee_input_capacity"),capacity.get("gross_output_capacity"))):
+        micro_probes=[a for a in range(1,min(17,amount_in)) if a not in probes]
+    for amount in probes+micro_probes:
         if not 0<amount<amount_in:
             continue
+        # Do not add extra native trials if the ordinary grid already
+        # produced the maximum number of complete route candidates.
+        if amount in micro_probes and len(candidates)>=3:
+            break
         try:
             chain=research_chain(fixture,amount_in=amount,observed_unix=timestamp,
                 allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
@@ -450,7 +463,8 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         candidates.append(amount)
     return {"status":"SOURCE_DAMM_LATER_LEG_RANGE_SIZE_HINT_ONLY" if failed_venue=="meteora_damm_v2"
                      else "SOURCE_DLMM_LATER_LEG_CAPACITY_SIZE_HINT_ONLY",
-        **({"directional_capacity":capacity} if capacity is not None else {}),
+        **({"directional_capacity":capacity,"singleton_micro_input_grid":micro_probes}
+           if capacity is not None else {}),
         "pool":pools[failed_leg],"failed_leg_index":failed_leg,
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],
