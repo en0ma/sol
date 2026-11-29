@@ -176,7 +176,7 @@ def _snapshot_account(rpc,pool,venue,info):
              "pre_activation_duration","pre_activation_swap_address")}
     return result
 
-def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
+def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None,recover_failed_batches=False):
     """Yield one outcome per requested pool using bounded contextual headers.
 
     No count ceiling: every address is attempted. Header bytes are fetched
@@ -191,15 +191,18 @@ def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
             or not isinstance(addresses,list)
             or any(not isinstance(p,str) or not p for p in addresses)
             or len(set(addresses))!=len(addresses)
-            or (metrics is not None and not isinstance(metrics,dict))):
+            or (metrics is not None and not isinstance(metrics,dict))
+            or type(recover_failed_batches) is not bool):
         raise ValueError("invalid source pool header batch inventory")
     if metrics is None:
         metrics={}
     metrics.update(requested_pool_headers=len(addresses),header_rpc_calls=0,
                    failed_header_batches=0,returned_pool_headers=0,
-                   companion_checks_attempted=0,header_batch_size=batch_size)
-    for offset in range(0,len(addresses),batch_size):
-        keys=addresses[offset:offset+batch_size]
+                   companion_checks_attempted=0,header_batch_size=batch_size,
+                   split_header_batches=0,recovered_pool_headers=0,
+                   terminal_failed_pool_headers=0)
+    from arb.rpc import RPCError,_throttled
+    def read_headers(keys,depth):
         metrics["header_rpc_calls"]+=1
         try:
             response=call(rpc,"getMultipleAccounts",[keys,
@@ -214,11 +217,35 @@ def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
                 raise ValueError("malformed contextual pool header batch")
         except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
             metrics["failed_header_batches"]+=1
-            for pool in keys:
-                yield pool,None,exc
-            continue
+            # Split only an explicit size/account RPC failure. Do not amplify
+            # throttling, timeouts, malformed responses or unknown errors.
+            message=str(exc).lower()
+            splittable=(isinstance(exc,RPCError) and not _throttled(exc)
+                and any(marker in message for marker in (
+                    "response too large","response size exceeded",
+                    "account not found","failed to fetch account")))
+            if recover_failed_batches and splittable and len(keys)>1 and depth<2:
+                metrics["split_header_batches"]+=1
+                mid=len(keys)//2
+                yield from read_headers(keys[:mid],depth+1)
+                yield from read_headers(keys[mid:],depth+1)
+            else:
+                metrics["terminal_failed_pool_headers"]+=len(keys)
+                for pool in keys:
+                    yield pool,None,None,exc
+            return
         metrics["returned_pool_headers"]+=len(values)
+        if depth:
+            metrics["recovered_pool_headers"]+=len(values)
         for pool,info in zip(keys,values):
+            yield pool,info,slot,None
+
+    for offset in range(0,len(addresses),batch_size):
+        keys=addresses[offset:offset+batch_size]
+        for pool,info,slot,error in read_headers(keys,0):
+            if error is not None:
+                yield pool,None,error
+                continue
             try:
                 # Fail closed before the companion verifier for absent or
                 # wrongly owned pool bytes, just as the single-read path does.
@@ -461,7 +488,8 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
         if batch_pool_headers:
             metrics={}
             header_metrics[venue]=metrics
-            outcomes=snapshot_inventory(rpc,venue,entries[venue],metrics=metrics)
+            outcomes=snapshot_inventory(rpc,venue,entries[venue],metrics=metrics,
+                recover_failed_batches=maximum_per_venue is None)
         else:
             outcomes=((pool,None,None) for pool in entries[venue])
         for pool,authenticated,error in outcomes:

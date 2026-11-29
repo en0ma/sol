@@ -133,12 +133,48 @@ class BatchedPoolHeaderTests(unittest.TestCase):
         self.assertTrue(all(isinstance(r[2],RuntimeError) for r in rows[:2]))
         self.assertTrue(rows[2][1]["authenticated"])
 
+    def test_explicit_failed_header_batch_is_split_without_throttle_amplification(self):
+        from arb.next_ten_fork_pool_probe import snapshot_inventory,PROGRAMS
+        from arb.rpc import RPCError
+        from unittest.mock import patch
+        account={"owner":PROGRAMS["orca"],"executable":False}
+        keys=["a","b","c","d"]
+        metrics={}
+        with patch("arb.next_ten_fork_pool_probe.call",side_effect=[
+            RPCError("response too large"),{"context":{"slot":42},"value":[account,account]},
+            {"context":{"slot":43},"value":[None,account]}]) as read,patch(
+            "arb.next_ten_fork_pool_probe._snapshot_account",return_value={"authenticated":True}) as native:
+            rows=list(snapshot_inventory("http://localhost:8899","orca",keys,metrics=metrics,
+                recover_failed_batches=True))
+        self.assertEqual([r[0] for r in rows],keys)
+        self.assertEqual(read.call_count,3)
+        self.assertEqual(native.call_count,3)
+        self.assertEqual(rows[0][1]["source_pool_header_context_slot"],42)
+        self.assertEqual(rows[3][1]["source_pool_header_context_slot"],43)
+        self.assertIsInstance(rows[2][2],ValueError)
+        self.assertEqual(metrics["split_header_batches"],1)
+        self.assertEqual(metrics["recovered_pool_headers"],4)
+        for exc in (RPCError("429 rate limit"),RuntimeError("response too large"),RPCError("unknown error")):
+            with patch("arb.next_ten_fork_pool_probe.call",side_effect=exc) as read:
+                rows=list(snapshot_inventory("http://localhost:8899","orca",keys,metrics=metrics,
+                    recover_failed_batches=True))
+                self.assertEqual(read.call_count,1)
+                self.assertTrue(all(r[1] is None and r[2] is exc for r in rows))
+                self.assertEqual(metrics["terminal_failed_pool_headers"],4)
+        with patch("arb.next_ten_fork_pool_probe.call",side_effect=RPCError("account not found")) as read:
+            rows=list(snapshot_inventory("http://localhost:8899","orca",["p"+str(i) for i in range(20)],
+                metrics=metrics,recover_failed_batches=True))
+            self.assertEqual(read.call_count,7)
+            self.assertEqual(len(rows),20)
+            self.assertEqual(metrics["terminal_failed_pool_headers"],20)
+
     def test_probe_batched_all_outcomes_reconciled(self):
         from arb.next_ten_fork_pool_probe import probe,SAFETY
         from unittest.mock import patch
         registry={"pools":[{"venue":"orca","address":"a","mints":["A","B"]},
                            {"venue":"raydium_cpmm","address":"b","mints":["A","B"]}]}
-        def outcomes(rpc,venue,addresses,*,metrics):
+        def outcomes(rpc,venue,addresses,*,metrics,recover_failed_batches):
+            self.assertTrue(recover_failed_batches)
             metrics.update(header_rpc_calls=1)
             for p in addresses:
                 if venue=="orca":
