@@ -386,7 +386,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720):
             break
         row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
         name=row["fixture"]
-        route["fee_conversion_path_candidates"] = index.candidates(route["start_mint"], route["legs"])
+        route["fee_conversion_path_candidates"] = index.candidates(route["start_mint"], route["legs"],diverse=True)
         try:
             refresh = {}
             captured = capture_with_context_refresh(capture,rpc,graph,i,root/name,

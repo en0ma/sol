@@ -36,6 +36,33 @@ class FeeConversionPathTests(unittest.TestCase):
         self.assertEqual(len(result["paths"]), 3)
         self.assertTrue(result["candidate_sample_truncated"])
 
+    def test_diverse_sample_retains_two_leg_alternative_among_parallel_direct_pools(self):
+        pools=[pool("d"+str(i),WSOL,"A") for i in range(8)]
+        pools += [pool("hub",WSOL,"H","raydium_cpmm"),pool("out","H","A","meteora_damm_v2")]
+        index=FeeConversionIndex(pools)
+        legs=[leg("d0",WSOL,"A")]
+        old=index.candidates("A",legs)
+        new=index.candidates("A",legs,diverse=True)
+        self.assertEqual(old["candidate_count"],new["candidate_count"])
+        self.assertEqual(new["candidate_count"],9)
+        self.assertTrue(all(len(p["legs"])==1 for p in old["paths"]))
+        self.assertEqual(len(new["paths"]),3)
+        self.assertEqual(new["paths"][0]["legs"],legs)
+        self.assertTrue(any(len(p["legs"])==2 for p in new["paths"]))
+        self.assertTrue(any(p["legs"]==[leg("d1",WSOL,"A")] for p in new["paths"]))
+        self.assertEqual(new["sample_policy"],"DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1")
+        self.assertEqual(new,FeeConversionIndex(pools[::-1]).candidates("A",legs,diverse=True))
+        self.assertFalse(new["conversion_quoted"])
+
+    def test_diverse_sample_small_limits_and_empty_candidates(self):
+        index=FeeConversionIndex([pool("d",WSOL,"A"),pool("h",WSOL,"H"),pool("a","H","A")])
+        for limit in (1,2,3,16):
+            result=index.candidates("A",[],limit=limit,diverse=True)
+            self.assertEqual(len(result["paths"]),min(limit,2))
+            self.assertEqual(result["candidate_count"],2)
+        self.assertEqual(index.candidates(WSOL,[],diverse=True)["paths"],[])
+        with self.assertRaises(ValueError):index.candidates("A",[],diverse=1)
+
     def test_identity_conflicts_and_unverified_records_rejected(self):
         for pools in ([pool("p", "A", WSOL), pool("p", "B", WSOL)],
                       [{**pool("p", "A", WSOL), "verified": False}]):

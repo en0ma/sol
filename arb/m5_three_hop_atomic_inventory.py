@@ -156,7 +156,7 @@ def diversified_three_hop_graph(readiness, maximum=100, *,
         fee_index=FeeConversionIndex(pools)
         for row in result:
             row["fee_conversion_path_candidates"]=fee_index.candidates(
-                row["start_mint"],row["legs"])
+                row["start_mint"],row["legs"],diverse=True)
         graph["fee_conversion_topology_pool_count"]=fee_index.pool_count
         graph["fee_conversion_topology_routes_with_candidates"]=sum(
             r["fee_conversion_path_candidates"]["candidate_count"]>0 for r in result)

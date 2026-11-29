@@ -38,11 +38,11 @@ class FeeConversionIndex:
         self._wsol_hubs = tuple(sorted(b for a, b in self._pairs if a == WSOL))
         self.pool_count = len(identities)
 
-    def candidates(self, start_mint, route_legs, *, limit=3):
+    def candidates(self, start_mint, route_legs, *, limit=3, diverse=False):
         """Rank a bounded sample, retaining full direct/two-hop candidate counts."""
         if (not isinstance(start_mint, str) or not start_mint
                 or type(limit) is not int or not 1 <= limit <= 16
-                or not isinstance(route_legs, list)):
+                or not isinstance(route_legs, list) or type(diverse) is not bool):
             raise ValueError("invalid fee conversion candidate request")
         reused = set()
         for leg in route_legs:
@@ -71,8 +71,34 @@ class FeeConversionIndex:
                         counts["two_leg"] += 1
                         yield (a, b)
 
-        best = nsmallest(limit, paths(), key=lambda p: (len(p),
-                          sum(edge not in reused for edge in p), p))
+        def rank(path):
+            return (len(path),sum(edge not in reused for edge in path),path)
+        # On the unrestricted research path, reserve a representative of
+        # different path shapes before filling the remaining sample. Three
+        # lexicographically early parallel direct pools can otherwise hide
+        # every two-hop alternative and even every external venue.
+        route_pools={edge[1] for edge in reused}
+        external=None
+        two_leg=None
+        def scan():
+            nonlocal external,two_leg
+            for path in paths():
+                if diverse:
+                    if any(edge[1] not in route_pools for edge in path):
+                        if external is None or rank(path)<rank(external):
+                            external=path
+                    if len(path)==2 and (two_leg is None or rank(path)<rank(two_leg)):
+                        two_leg=path
+                yield path
+        best=nsmallest(limit,scan(),key=rank)
+        if diverse and best:
+            selected=[best[0]]
+            for candidate in (external,two_leg,*best):
+                if len(selected)==limit:
+                    break
+                if candidate is not None and candidate not in selected:
+                    selected.append(candidate)
+            best=sorted(selected,key=rank)
         count = counts["direct"] + counts["two_leg"]
         return {"status": "FEE_CONVERSION_TOPOLOGY_ONLY", "start_mint": start_mint,
                 "source_inventory_pool_count": self.pool_count,
@@ -80,6 +106,7 @@ class FeeConversionIndex:
                 "two_leg_candidate_count": counts["two_leg"],
                 "candidate_count": count, "candidate_sample_limit": limit,
                 "candidate_sample_truncated": count > len(best),
+                **({"sample_policy":"DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1"} if diverse else {}),
                 "paths": [{"legs": [dict(zip(("venue", "pool", "input", "output"), edge))
                                      for edge in path],
                            "reused_route_directions": sum(edge in reused for edge in path)}
