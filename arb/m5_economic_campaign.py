@@ -970,6 +970,91 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     return result
 
 
+HISTORICAL_EXPANDED_REPORT_SHA256="50f2d8760d45bf7dfa8dc0f81d75fcd2d669f1f05eb989628a8e53c622a36058"
+
+
+def compare_economic_replay(previous_raw,current_raw,current_audit):
+    """Bind a comparison to the exact earlier report and newly audited bytes.
+
+    Changes to a native model can legitimately alter common size results.
+    Report such changes rather than silently discarding or declaring them
+    profitable. No different-source or different-mint comparison.
+    """
+    if hashlib.sha256(previous_raw).hexdigest()!=HISTORICAL_EXPANDED_REPORT_SHA256:
+        raise ValueError("historical expanded pricing report digest differs")
+    if (current_audit.get("status")!="ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED"
+            or current_audit.get("offline_report_sha256")!=hashlib.sha256(current_raw).hexdigest()
+            or any(current_audit.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))):
+        raise ValueError("current independent pricing audit does not bind report")
+    before=json.loads(previous_raw);after=json.loads(current_raw)
+    for k in ("historical_source_identity","source_inventory_sha256","candidate_inventory_sha256",
+              "source_captured"):
+        if before.get(k)!=after.get(k):
+            raise ValueError("historical economic comparison source differs")
+    if (after.get("historical_source_identity")!=current_audit.get("historical_source_identity")
+            or after.get("source_captured")!=current_audit.get("captured_fixtures_rechecked")
+            or after.get("candidate_inventory_sha256")!=current_audit.get("candidate_inventory_sha256")
+            or current_audit.get("source_inventory_sha256")!=after.get("source_inventory_sha256")):
+        raise ValueError("historical economic comparison independent audit coverage differs")
+    old=before["pricing_rows"];new=after["pricing_rows"]
+    if len(old)!=after["source_captured"] or len(new)!=len(old):
+        raise ValueError("historical comparison pricing coverage differs")
+    if [r["id"] for r in old]!=[r["id"] for r in new]:
+        raise ValueError("historical economic comparison route order differs")
+    changed=[];added=[];unchanged=0;rows=[]
+    def sample_key(s):
+        return tuple(s[k] for k in ("status","output","gross","estimated_message_fee","estimated_net","reason"))
+    def summarize(samples):
+        return {"samples":len(samples),
+            "complete":sum(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in samples),
+            "costed":sum(type(s["estimated_net"]) is int for s in samples),
+            "gross_positive":sum(type(s["gross"]) is int and s["gross"]>0 for s in samples),
+            "net_positive":sum(type(s["estimated_net"]) is int and s["estimated_net"]>0 for s in samples),
+            "gross_positive_unknown_fee":sum(type(s["gross"]) is int and s["gross"]>0
+                and s["estimated_message_fee"] is None for s in samples)}
+    for a,b in zip(old,new):
+        for k in ("id","fixture_sha256","manifest_sha256","source_slot","start_mint","legs","hops","size_grid"):
+            if a.get(k)!=b.get(k):
+                raise ValueError("historical comparison fixture or base grid differs")
+        if not a.get("size_plan") or not b.get("size_plan"):
+            raise ValueError("historical comparison requires retained pricing plans")
+        if a["size_plan"]["pricing_clock"]!=b["size_plan"]["pricing_clock"]:
+            raise ValueError("historical comparison source pricing clock differs")
+        earlier={s["amount"]:s for s in a["size_plan"]["samples"]}
+        later={s["amount"]:s for s in b["size_plan"]["samples"]}
+        if (len(earlier)!=len(a["size_plan"]["samples"]) or len(later)!=len(b["size_plan"]["samples"])
+                or not set(earlier)<=set(later)):
+            raise ValueError("historical comparison lost original sample coverage")
+        differences=[]
+        for amount,s in earlier.items():
+            t=later[amount]
+            if sample_key(s)==sample_key(t):
+                unchanged+=1
+            else:
+                differences.append({"amount":amount,"before":s,"after":t})
+        extra=[later[n] for n in sorted(set(later)-set(earlier))]
+        changed.extend({"id":a["id"],**s} for s in differences)
+        added.extend({"id":a["id"],**s} for s in extra)
+        rows.append({"id":a["id"],"start_mint":a["start_mint"],"source_slot":a["source_slot"],
+            "fixture_sha256":a["fixture_sha256"],"before":summarize(list(earlier.values())),
+            "after":summarize(list(later.values())),"additional":summarize(extra),
+            "changed_common_samples":len(differences)})
+    ranked=rank_positive(new)
+    if (ranked!=after.get("ranked_positive") or len(ranked)!=current_audit.get("positive_modeled_candidates")
+            or after.get("independently_accepted")!=current_audit.get("independently_accepted")
+            or after.get("packet_signatures")!=current_audit.get("packet_signatures")):
+        raise ValueError("historical comparison signed selection differs from independent audit")
+    return {"status":"SAME_SOURCE_ECONOMIC_SAMPLE_COMPARISON_ONLY",
+        "previous_report_sha256":HISTORICAL_EXPANDED_REPORT_SHA256,
+        "current_report_sha256":current_audit["offline_report_sha256"],
+        "source_inventory_sha256":after["source_inventory_sha256"],
+        "unchanged_common_samples":unchanged,"changed_common_samples":len(changed),
+        "additional_samples":summarize(added),"changed_samples":changed,
+        "added_samples":added,"rows":rows,"ranked_positive":ranked,
+        "independently_accepted":current_audit["independently_accepted"],
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def audit_signature_partition(primary_reports,economic_audit):
     """Keep independently audited primary and economic packet sets disjoint.
 

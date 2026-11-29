@@ -4,6 +4,9 @@ on:
     branches: ["staging/m5-*"]
     paths:
       - ".github/workflows/m5-historical-economic-research.yml"
+      - "arb/m5_economic_campaign.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
   workflow_dispatch:
 permissions:
   contents: read
@@ -123,23 +126,36 @@ jobs:
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46263180770
+          github-token: ${{ github.token }}
+          name: m5-historical-economic-results
+          path: ${{ runner.temp }}/previous-economic-results
       - name: Independently reopen original source and signed result artifacts
         run: |
           test -z "$SURFPOOL_DATASOURCE_RPC_URL"
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.m5_economic_campaign import audit_economic_campaign
+          from arb.m5_economic_campaign import audit_economic_campaign,compare_economic_replay
           root=Path(os.environ["RUNNER_TEMP"])
           original=json.loads((root/"economic-primary-original"/"three-hop-inventory.json").read_text())
           report=audit_economic_campaign(root/"economic-campaign",primary_rows=original["routes"],
               results_directory=root/"economic-results",audit_seconds=1800,historical_baseline=True)
           print(json.dumps({k:v for k,v in report.items() if k not in ("accepted","packet_signatures")}))
+          comparison=compare_economic_replay(
+              (root/"previous-economic-results/economic-offline-report.json").read_bytes(),
+              (root/"economic-results/economic-offline-report.json").read_bytes(),report)
+          (root/"economic-results/economic-replay-comparison.json").write_text(json.dumps(comparison,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in comparison.items() if k not in ("rows","added_samples","changed_samples","ranked_positive")}))
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: m5-historical-economic-audit
-          path: ${{ runner.temp }}/economic-results/economic-independent-audit.json
+          path: |
+            ${{ runner.temp }}/economic-results/economic-independent-audit.json
+            ${{ runner.temp }}/economic-results/economic-replay-comparison.json
           if-no-files-found: error
 
   verify-cross-campaign-packet-partition:

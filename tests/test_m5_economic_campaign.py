@@ -300,6 +300,36 @@ class EconomicCampaignTests(unittest.TestCase):
         with patch("arb.m5_three_hop_atomic_inventory.recorded_positive_failure",return_value=None):
             self.assertIsNone(audit_economic_rejected_packet(receipt,fixture,original,100))
 
+    def test_economic_comparison_binds_audit_and_retains_all_samples(self):
+        import hashlib,json
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import compare_economic_replay
+        r=row("a","A",-1)
+        r.update(fixture_sha256="f"*64,legs=[],hops=2)
+        before={"historical_source_identity":{"run":1},"source_inventory_sha256":"s",
+            "candidate_inventory_sha256":"c","source_captured":1,"pricing_rows":[r],
+            "ranked_positive":[],"independently_accepted":0,"packet_signatures":[]}
+        after=deepcopy(before)
+        raw=json.dumps(before).encode()
+        def audit(payload):
+            return {"status":"ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+                "offline_report_sha256":hashlib.sha256(payload).hexdigest(),
+                "historical_source_identity":{"run":1},"captured_fixtures_rechecked":1,
+                "candidate_inventory_sha256":"c","source_inventory_sha256":"s",
+                "positive_modeled_candidates":0,"independently_accepted":0,"packet_signatures":[],
+                "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+        with patch("arb.m5_economic_campaign.HISTORICAL_EXPANDED_REPORT_SHA256",hashlib.sha256(raw).hexdigest()):
+            payload=json.dumps(after).encode()
+            result=compare_economic_replay(raw,payload,audit(payload))
+            self.assertEqual(result["unchanged_common_samples"],8)
+            self.assertEqual(result["additional_samples"]["samples"],0)
+            self.assertFalse(result["fresh_source_capture"])
+            with self.assertRaises(ValueError):compare_economic_replay(raw,payload,{**audit(payload),"offline_report_sha256":"bad"})
+            after["pricing_rows"][0]["size_plan"]["samples"].pop()
+            payload=json.dumps(after).encode()
+            with self.assertRaisesRegex(ValueError,"lost original sample"):
+                compare_economic_replay(raw,payload,audit(payload))
+
     def test_cross_campaign_signature_partition_rejects_replay(self):
         from arb.m5_economic_campaign import audit_signature_partition
         primary=[dict(shard=i,verified=1,independently_audited=1,
