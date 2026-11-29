@@ -708,6 +708,20 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
         self.assertIsNone(single_output_boundary_input([b],rates,**{**kw,"amount_in":2}))
         self.assertIsNone(single_output_boundary_input([{**b,"amount_y":10000}],rates,**kw))
 
+    def test_dlmm_single_net_input_output_fee_mode(self):
+        from arb.meteora_dlmm_source_bin_decoder import single_output_boundary_input
+        b={"bin_id":8314,"price_q64":74961779143331913205393,
+           "amount_x":681,"amount_y":1939,"open_order_amount":0,
+           "processed_order_remaining_amount":0,"limit_order_ask_side":1}
+        rates=[{"bin_id":8314,"effective_fee_rate":2500000}]
+        kw=dict(amount_in=100000,x_to_y=True,fee_on_input=False,limit_order_support=True)
+        result=single_output_boundary_input([b],rates,**kw)
+        self.assertEqual((result["amount"],result["fee_input"],result["gross_output"],
+                          result["fee_output"],result["output"]),(1,0,1939,5,1934))
+        self.assertFalse(result["fee_on_input"])
+        self.assertFalse(result["protocol_exact_verified"])
+        self.assertIsNone(single_output_boundary_input([{**b,"amount_y":1}],rates,**kw))
+
     def test_source_dlmm_active_capacity_sizing(self):
         from arb.meteora_dlmm_source_bin_decoder import bounded_active_bin_input_candidates
         # Primary #310 source-35, active -904: five output units, no orders.

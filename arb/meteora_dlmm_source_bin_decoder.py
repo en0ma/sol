@@ -450,7 +450,7 @@ def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limi
             or type(fee_on_input) is not bool):
         raise ValueError("invalid DLMM singleton boundary input")
     coverage=directional_mm_capacity(bins,x_to_y=x_to_y,limit_order_support=limit_order_support)
-    if (not fee_on_input or coverage["matching_orders_blocked"]
+    if (coverage["matching_orders_blocked"]
             or coverage["funded_bins"]!=1
             or min(coverage["gross_output_capacity"],coverage["zero_fee_input_capacity"])!=1):
         return None
@@ -467,25 +467,32 @@ def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limi
     net=(capacity*Q+price-1)//price if x_to_y else (capacity*price+Q-1)//Q
     if net!=coverage["zero_fee_input_capacity"]:
         raise ValueError("DLMM boundary capacity differs from directional inventory")
-    fee=(net*rate+DEN-rate-1)//(DEN-rate)
+    fee=(net*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else 0
+    output_fee=0 if fee_on_input else (capacity*rate+DEN-1)//DEN
+    expected_output=capacity-output_fee
+    if expected_output<=0:
+        return None
     exact=net+fee
     if not 0<exact<amount_in:
         return None
     enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]} for b,r in zip(bins,rates)]
     try:
         quote=quote_bins(amount_in=exact,swap_x_for_y=x_to_y,bins=enriched,
-            total_fee_rate=0,max_bins=len(enriched),fee_on_input=True,
+            total_fee_rate=0,max_bins=len(enriched),fee_on_input=fee_on_input,
             limit_order_support=limit_order_support)
     except ValueError:
         return None
     consumed=quote["bins_traversed"]
-    if (quote["exact_input_filled"] is not True or quote["amount_out"]!=capacity
+    if (quote["exact_input_filled"] is not True or quote["amount_out"]!=expected_output
+            or quote["fee_on_input"] is not fee_on_input
+            or quote["fee_output_base_units"]!=output_fee
             or quote["fee_input_base_units"]!=fee or len(consumed)!=1
             or consumed[0]["bin_id"]!=b["bin_id"]
             or consumed[0]["gross_input_base_units"]!=exact
             or consumed[0]["gross_output_base_units"]!=capacity):
         raise ValueError("DLMM singleton boundary model reconciliation failed")
-    return {"amount":exact,"net_input":net,"fee_input":fee,"output":capacity,
+    return {"amount":exact,"net_input":net,"fee_input":fee,"output":expected_output,
+            "gross_output":capacity,"fee_output":output_fee,"fee_on_input":fee_on_input,
             "bin_id":b["bin_id"],"effective_fee_rate":rate,
             "entire_retained_output_consumed":True,"protocol_exact_verified":False,**SAFE}
 
@@ -495,7 +502,6 @@ def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
     from arb.meteora_dlmm import decode
     from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
     if (min(int(evidence["gross_output_capacity"]),int(evidence["zero_fee_input_capacity"]))!=1
-            or not evidence["fee_on_input"]
             or evidence["matching_orders_blocked"]):
         return None
     clock=contextual_pricing_clock(fixture)
@@ -508,10 +514,10 @@ def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
         observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
         visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=direction,
         allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"])
-    if schedule["fee_on_input"] is not True:
+    if schedule["fee_on_input"] is not evidence["fee_on_input"]:
         raise ValueError("DLMM singleton source fee denomination differs")
     model=single_output_boundary_input(bins,schedule["rates"],amount_in=amount_in,
-        x_to_y=direction,fee_on_input=True,limit_order_support=evidence["limit_order_support"])
+        x_to_y=direction,fee_on_input=schedule["fee_on_input"],limit_order_support=evidence["limit_order_support"])
     return None if model is None else {**model,"pricing_clock":clock}
 
 
