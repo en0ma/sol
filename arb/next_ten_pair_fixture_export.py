@@ -40,6 +40,69 @@ def program_data_accounts(rpc, programs):
         found[pd_address]=pd
     return found
 
+def optional_source_accounts(rpc,addresses):
+    """One ordered contextual read for optional accounts; preserve explicit nulls.
+
+    The read is preflight only. The final route snapshot must still
+    independently capture every chosen account and validate its source.
+    """
+    local_rpc_only(rpc)
+    if (not isinstance(addresses,(list,tuple)) or not 1<=len(addresses)<=100
+            or any(not isinstance(a,str) or not a for a in addresses)
+            or len(set(addresses))!=len(addresses)):
+        raise ValueError("invalid optional source account inventory")
+    response=call(rpc,"getMultipleAccounts",[list(addresses),
+        {"encoding":"base64","commitment":"confirmed"}])
+    if not isinstance(response,dict):
+        raise ValueError("malformed optional source account response")
+    slot=response.get("context",{}).get("slot")
+    values=response.get("value")
+    if (type(slot) is not int or slot<0 or not isinstance(values,list)
+            or len(values)!=len(addresses)
+            or any(v is not None and not isinstance(v,dict) for v in values)):
+        raise ValueError("malformed contextual optional source account response")
+    return dict(zip(addresses,values)),slot
+
+
+def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint):
+    """Batch optional fee/volume and buyback ATA preflight in canonical order."""
+    from arb.token_vaults import TOKEN_PROGRAM,decode_token_account
+    from arb.pumpswap_account_resolver import ATA
+    keys=("protocol_fee_recipient_token_account","coin_creator_vault_ata","global_volume_accumulator")
+    if (not isinstance(derived,dict) or any(not isinstance(derived.get(k),str) or not derived[k] for k in keys)
+            or not isinstance(wallets,(list,tuple)) or not wallets
+            or any(not isinstance(w,str) or not w for w in wallets)
+            or len(set(wallets))!=len(wallets)):
+        raise ValueError("invalid PumpSwap optional account derivation")
+    candidates=[(wallet,str(Pubkey.find_program_address(
+        [bytes(Pubkey.from_string(wallet)),bytes(Pubkey.from_string(TOKEN_PROGRAM)),
+         bytes(Pubkey.from_string(quote_mint))],Pubkey.from_string(ATA))[0]))
+        for wallet in wallets]
+    addresses=list(dict.fromkeys([derived[k] for k in keys]+[a for _,a in candidates]))
+    found,slot=optional_source_accounts(rpc,addresses)
+    optional={k:derived[k] for k in keys if found[derived[k]] is not None}
+    chosen=None
+    for wallet,address in candidates:
+        info=found[address]
+        if info is None or info.get("owner")!=TOKEN_PROGRAM:
+            continue
+        if info.get("executable") is not False:
+            raise ValueError("executable PumpSwap buyback token account")
+        data=info.get("data")
+        if not isinstance(data,list) or len(data)!=2 or data[1]!="base64":
+            raise ValueError("invalid PumpSwap buyback source encoding")
+        token=decode_token_account(base64.b64decode(data[0],validate=True))
+        if token["mint"]==quote_mint and token["authority"]==wallet:
+            chosen=address
+            break
+    if chosen is None:
+        raise ValueError("authenticated PumpSwap V2 buyback recipient ATA missing")
+    return optional,chosen,{"context_slot":slot,"queried_accounts":len(addresses),
+        "present_accounts":sum(a is not None for a in found.values()),
+        "buyback_candidates_checked":len(candidates),
+        "final_contextual_snapshot_required":True,"same_slot_attested":False}
+
+
 def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False):
     from arb.next_ten_fork_pool_probe import snapshot, MINT_KEYS
     from arb.orca_whirlpool import fetch_pool as fetch_orca
@@ -236,41 +299,17 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                    authenticated_address()[0]]
         # Many fee/creator/volume accounts are optional during execution.
         # Capture existent source accounts, never fabricate source data.
-        optional_keys=("protocol_fee_recipient_token_account",
-                       "coin_creator_vault_ata","global_volume_accumulator")
-        optional={}
-        for key in optional_keys:
-            address=derived[key]
-            info=call(rpc,"getAccountInfo",[address,{"encoding":"base64"}])["value"]
-            if info is not None:
-                extras.append(address)
-                optional[key]=address
-        # V2 trades require an authenticated buyback recipient quote ATA
-        # sourced from the current GlobalConfig buyback wallet table.
         from arb.pumpswap_global_config import authenticated_buyback_wallets
-        from arb.token_vaults import TOKEN_PROGRAM,decode_token_account
-        from arb.pumpswap_account_resolver import ATA
-        from solders.pubkey import Pubkey
         config_raw=base64.b64decode(_fetch(rpc,[CONFIG])[CONFIG]["data"][0],validate=True)
         wallets=authenticated_buyback_wallets(config_raw)
-        buyback_ata=None
-        for wallet in wallets:
-            candidate=str(Pubkey.find_program_address(
-                [bytes(Pubkey.from_string(wallet)),bytes(Pubkey.from_string(TOKEN_PROGRAM)),
-                 bytes(Pubkey.from_string(state["quote_mint"]))],Pubkey.from_string(ATA))[0])
-            info=call(rpc,"getAccountInfo",[candidate,{"encoding":"base64"}])["value"]
-            if not info or info.get("owner")!=TOKEN_PROGRAM:
-                continue
-            token=decode_token_account(base64.b64decode(info["data"][0],validate=True))
-            if token["mint"]==state["quote_mint"] and token["authority"]==wallet:
-                buyback_ata=candidate
-                extras.append(candidate)
-                break
-        if not buyback_ata:
-            raise ValueError("authenticated PumpSwap V2 buyback recipient ATA missing")
+        optional,buyback_ata,preflight=pumpswap_optional_source_accounts(
+            rpc,derived,wallets,state["quote_mint"])
+        extras.extend(optional.values())
+        extras.append(buyback_ata)
         evidence={"verified_pool":verified,
                   "buyback_fee_recipient":buyback_ata,
                   "protocol_fee_recipient":recipient,
+                  "optional_source_preflight":preflight,
                   "derived_source_accounts":optional}
     else:
         raise ValueError("unsupported fixture venue")

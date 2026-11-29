@@ -41,5 +41,48 @@ class ReadOnlyPairedFixtureTests(unittest.TestCase):
             self.assertEqual(fetch.call_count,3)
             program_data_accounts("http://localhost:8899",{a,b})
             self.assertEqual(fetch.call_count,6)
+    def test_optional_source_batch_preserves_nulls_and_context(self):
+        from arb.next_ten_pair_fixture_export import optional_source_accounts
+        with patch("arb.next_ten_pair_fixture_export.call",return_value={
+                "context":{"slot":42},"value":[None,{"test":True}]}) as rpc:
+            result,slot=optional_source_accounts("http://localhost:8899",["a","b"])
+            self.assertEqual(result,{"a":None,"b":{"test":True}})
+            self.assertEqual(slot,42)
+            rpc.assert_called_once_with("http://localhost:8899","getMultipleAccounts",
+                [["a","b"],{"encoding":"base64","commitment":"confirmed"}])
+        for value in ([],[None],[None,False]):
+            with patch("arb.next_ten_pair_fixture_export.call",return_value={
+                    "context":{"slot":42},"value":value}):
+                with self.assertRaises(ValueError):optional_source_accounts("http://localhost:8899",["a","b"])
+        with self.assertRaises(ValueError):optional_source_accounts("http://localhost:8899",["a","a"])
+
+    def test_pump_optional_preflight_preserves_buyback_wallet_order(self):
+        import base64
+        from solders.pubkey import Pubkey
+        from arb.token_vaults import TOKEN_PROGRAM
+        from arb.next_ten_pair_fixture_export import pumpswap_optional_source_accounts
+        from arb.pumpswap_account_resolver import ATA
+        mint,w1,w2=[str(Pubkey.new_unique()) for _ in range(3)]
+        keys=("protocol_fee_recipient_token_account","coin_creator_vault_ata","global_volume_accumulator")
+        derived={k:str(Pubkey.new_unique()) for k in keys}
+        def address(w):
+            return str(Pubkey.find_program_address([bytes(Pubkey.from_string(w)),
+                bytes(Pubkey.from_string(TOKEN_PROGRAM)),bytes(Pubkey.from_string(mint))],Pubkey.from_string(ATA))[0])
+        def token(w):
+            raw=bytearray(165);raw[:32]=bytes(Pubkey.from_string(mint))
+            raw[32:64]=bytes(Pubkey.from_string(w));raw[108]=1
+            return {"owner":TOKEN_PROGRAM,"executable":False,"data":[base64.b64encode(raw).decode(),"base64"]}
+        # First wallet's ATA contains a different authority: select next.
+        values={derived[keys[0]]:None,derived[keys[1]]:{"test":True},derived[keys[2]]:None,
+                address(w1):token(w2),address(w2):token(w2)}
+        def read(rpc,method,params):
+            return {"context":{"slot":42},"value":[values[a] for a in params[0]]}
+        with patch("arb.next_ten_pair_fixture_export.call",side_effect=read) as rpc:
+            optional,buyback,evidence=pumpswap_optional_source_accounts("http://localhost:8899",derived,[w1,w2],mint)
+            self.assertEqual(optional,{keys[1]:derived[keys[1]]})
+            self.assertEqual(buyback,address(w2))
+            self.assertTrue(evidence["final_contextual_snapshot_required"])
+            self.assertFalse(evidence["same_slot_attested"])
+            rpc.assert_called_once()
 if __name__=="__main__":
     unittest.main()
