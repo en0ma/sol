@@ -436,11 +436,11 @@ def source_directional_mm_coverage(fixture, leg_index):
 
 
 def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limit_order_support):
-    """Model exactly draining one captured MM output unit, without overshoot.
+    """Model exact draining of a singleton MM bin at an integer boundary.
 
-    Zero/max fee endpoint intersection cannot cover this integer boundary:
-    a positive output necessarily drains the whole retained output. Use
-    only the source-clock dynamic fee model and the ordinary bin engine.
+    A one-unit output or one-unit net-input capacity can have no interior
+    positive-output size. Use only the source-clock dynamic fee model and
+    the ordinary bin engine, without overshoot.
     This is a fragile modeled boundary, not protocol parity or executable
     capacity; do not infer any remaining liquidity beyond the observed bin.
     """
@@ -451,7 +451,8 @@ def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limi
         raise ValueError("invalid DLMM singleton boundary input")
     coverage=directional_mm_capacity(bins,x_to_y=x_to_y,limit_order_support=limit_order_support)
     if (not fee_on_input or coverage["matching_orders_blocked"]
-            or coverage["funded_bins"]!=1 or coverage["gross_output_capacity"]!=1):
+            or coverage["funded_bins"]!=1
+            or min(coverage["gross_output_capacity"],coverage["zero_fee_input_capacity"])!=1):
         return None
     if (not isinstance(rates,list) or len(rates)!=len(bins)
             or any(not isinstance(r,dict) or r.get("bin_id")!=b["bin_id"]
@@ -462,7 +463,10 @@ def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limi
     output_key="amount_y" if x_to_y else "amount_x"
     index=next(i for i,b in enumerate(bins) if b[output_key])
     b=bins[index];rate=rates[index]["effective_fee_rate"];price=b["price_q64"]
-    net=(Q+price-1)//price if x_to_y else (price+Q-1)//Q
+    capacity=b[output_key]
+    net=(capacity*Q+price-1)//price if x_to_y else (capacity*price+Q-1)//Q
+    if net!=coverage["zero_fee_input_capacity"]:
+        raise ValueError("DLMM boundary capacity differs from directional inventory")
     fee=(net*rate+DEN-rate-1)//(DEN-rate)
     exact=net+fee
     if not 0<exact<amount_in:
@@ -475,13 +479,13 @@ def single_output_boundary_input(bins,rates,*,amount_in,x_to_y,fee_on_input,limi
     except ValueError:
         return None
     consumed=quote["bins_traversed"]
-    if (quote["exact_input_filled"] is not True or quote["amount_out"]!=1
+    if (quote["exact_input_filled"] is not True or quote["amount_out"]!=capacity
             or quote["fee_input_base_units"]!=fee or len(consumed)!=1
             or consumed[0]["bin_id"]!=b["bin_id"]
             or consumed[0]["gross_input_base_units"]!=exact
-            or consumed[0]["gross_output_base_units"]!=1):
+            or consumed[0]["gross_output_base_units"]!=capacity):
         raise ValueError("DLMM singleton boundary model reconciliation failed")
-    return {"amount":exact,"net_input":net,"fee_input":fee,"output":1,
+    return {"amount":exact,"net_input":net,"fee_input":fee,"output":capacity,
             "bin_id":b["bin_id"],"effective_fee_rate":rate,
             "entire_retained_output_consumed":True,"protocol_exact_verified":False,**SAFE}
 
@@ -490,7 +494,8 @@ def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     from arb.meteora_dlmm import decode
     from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
-    if (evidence["gross_output_capacity"]!="1" or not evidence["fee_on_input"]
+    if (min(int(evidence["gross_output_capacity"]),int(evidence["zero_fee_input_capacity"]))!=1
+            or not evidence["fee_on_input"]
             or evidence["matching_orders_blocked"]):
         return None
     clock=contextual_pricing_clock(fixture)
