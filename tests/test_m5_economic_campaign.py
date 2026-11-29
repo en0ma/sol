@@ -169,6 +169,30 @@ class EconomicCampaignTests(unittest.TestCase):
             extract_pool_states(f)
             self.assertEqual(decode.call_count,3)
 
+    def test_signed_economic_reconciliation_binds_selected_positive_model(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import reconcile_economic_signed_model
+        plan=row("a","A",10)["size_plan"]
+        sample=next(s for s in plan["samples"] if s["amount"]==BASE)
+        fixture={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,**SAFE}
+        core={"planned_inputs":[BASE,30],"positive_post_balances":[0,0,BASE-1],**SAFE}
+        candidate={"start_mint":"A","amount":BASE,"modeled_net":10,**SAFE}
+        model={"status":sample["status"],"output_base_units":sample["output"],"gross_delta":sample["gross"],
+            "estimated_message_fee_base_units":sample["estimated_message_fee"],
+            "estimated_net_delta":sample["estimated_net"],"pricing_clock":plan["pricing_clock"],
+            "manifest_sha256":plan["manifest_sha256"],"source_slot":42,"start_mint":"A"}
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",return_value=model) as quote,patch(
+                "arb.m5_source_indicative_route_chain.compare_signed_time_models",return_value={"status":"time model"}):
+            result=reconcile_economic_signed_model(fixture,SAFE,core,candidate,plan)
+            self.assertEqual(result["signed_gross"],-1)
+            self.assertEqual(result["signed_gross_less_original_fee_scenario"],-3)
+            self.assertFalse(result["net_profit_verified"])
+            with self.assertRaises(ValueError):
+                reconcile_economic_signed_model(fixture,SAFE,core,{**candidate,"modeled_net":11},plan)
+            quote.return_value={**model,"output_base_units":999}
+            with self.assertRaises(ValueError):
+                reconcile_economic_signed_model(fixture,SAFE,core,candidate,plan)
+
     def test_native_boundary_refinement_without_positive_gross(self):
         from arb.m5_economic_campaign import refinement_amounts
         complete=lambda amount:{"amount":amount,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","gross":-1}

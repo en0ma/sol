@@ -933,6 +933,55 @@ def audit_economic_prefix(packet,fixture,original,amount):
     return audit_prefix_failure(packet,fixture,amount)
 
 
+def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
+    """Recheck the exact pre-sign positive sample against signed amounts.
+
+    Independently reprice the source model (not the ranked report alone).
+    Report gross and estimated message-fee deltas in one start mint. A
+    successful simulation can still lose money and is never proof of a
+    paid network fee, live execution or a profitable strategy.
+    """
+    from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+    amount=candidate["amount"]
+    samples=[s for s in plan["samples"] if s["amount"]==amount]
+    if len(samples)!=1:
+        raise ValueError("economic signed model selected sample missing or duplicated")
+    sample=samples[0]
+    if (candidate["start_mint"]!=plan["start_mint"]
+            or candidate["modeled_net"]!=sample.get("estimated_net")
+            or type(candidate["modeled_net"]) is not int or candidate["modeled_net"]<=0
+            or sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or plan["source_slot"]!=fixture["state_accounts_observed_slot"]
+            or plan["manifest_sha256"]!=fixture["state_account_manifest_sha256"]
+            or core["planned_inputs"][0]!=amount
+            or any(any(r.get(k) is not False for k in SAFE) for r in (fixture,receipt,core,candidate,plan,sample))):
+        raise ValueError("economic signed sample binding differs")
+    model=contextual_economic_model(fixture,amount_in=amount)
+    for field,key in (("output_base_units","output"),("gross_delta","gross"),
+                      ("estimated_message_fee_base_units","estimated_message_fee"),("estimated_net_delta","estimated_net")):
+        if model.get(field)!=sample.get(key):
+            raise ValueError("economic selected sample differs on fresh native repricing")
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("pricing_clock")!=plan["pricing_clock"]
+            or model.get("manifest_sha256")!=plan["manifest_sha256"]
+            or model.get("source_slot")!=plan["source_slot"]
+            or model.get("start_mint")!=plan["start_mint"]):
+        raise ValueError("economic selected model source differs")
+    observed=core["positive_post_balances"][-1]
+    if type(observed) is not int or not 0<observed<2**64:
+        raise ValueError("economic signed terminal amount invalid")
+    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    return {"status":"SIGNED_ECONOMIC_MODEL_RECONCILED_RESEARCH_ONLY",
+        "source_slot":plan["source_slot"],"manifest_sha256":plan["manifest_sha256"],
+        "start_mint":plan["start_mint"],"input":amount,"modeled_terminal":sample["output"],
+        "signed_terminal":observed,"signed_gross":observed-amount,
+        "modeled_gross":sample["gross"],"terminal_delta":observed-sample["output"],
+        "modeled_message_fee":sample["estimated_message_fee"],
+        "signed_gross_less_original_fee_scenario":observed-amount-sample["estimated_message_fee"],
+        "source_execution_time_comparison":comparison,
+        "paid_fee_verified":False,"net_profit_verified":False,"independent_svm_replay":False,**SAFE}
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False):
     import os
@@ -1035,7 +1084,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 clock = contextual_pricing_clock(f)
                 economics = signed_net_economics(receipt,start_mint=r["start_mint"],source_slot=r["source_slot"],
                     fixture=f,observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
-                attempt.update(status="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",audit=audit,economics=economics)
+                reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,recorded)
+                attempt.update(status="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",audit=audit,economics=economics,
+                    source_signed_model_reconciliation=reconciliation)
             else:
                 attempt["status"] = "SIGNED_RECEIPT_NOT_ACCEPTED"
                 failure=audit_economic_rejected_packet(receipt,f,r,amount)
@@ -1219,9 +1270,13 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
         if economics!=attempt.get("economics") or economics.get("net_profit_verified") is not False:
             raise ValueError("economic independently recomputed signed economics differ")
+        reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,by_id[rid]["size_plan"])
+        if reconciliation!=attempt.get("source_signed_model_reconciliation"):
+            raise ValueError("economic signed source model reconciliation differs")
         accepted.append({"id":rid,"source_slot":original["source_slot"],
                          "start_mint":original["start_mint"],"amount":candidate["amount"],
-                         "receipt_sha256":attempt["receipt_sha256"],"economics":economics,**SAFE})
+                         "receipt_sha256":attempt["receipt_sha256"],"economics":economics,
+                         "source_signed_model_reconciliation":reconciliation,**SAFE})
     if {p.name for p in results.glob("receipt-EC-*.json")}!=receipt_names:
         raise ValueError("economic retained signed receipt inventory differs")
     positive=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
