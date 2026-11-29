@@ -231,6 +231,57 @@ def economic_size_plan(fixture,grid):
     return plan,meta
 
 
+def economic_fee_acquisition_research(fixture,plan):
+    """Separate unknown-fee positive-gross research from the signing rank.
+
+    Price acquisition of two assumed messages (route plus a separate fee
+    acquisition transaction), using the original first directed leg only.
+    This is not a proof of the cost of either transaction or of executing
+    both against unchanged reserves. Do not substitute it into size_plan.
+    """
+    from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+    from arb.m5_signed_start_mint_economics import source_fee_acquisition_scenario
+    mints=fixture["route_mints"]
+    if mints[0]==WSOL or mints[1]!=WSOL:
+        return None
+    eligible=[s for s in plan["samples"] if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+              and type(s["gross"]) is int and s["gross"]>0
+              and s["estimated_message_fee"] is None and s["estimated_net"] is None]
+    if not eligible or plan.get("pricing_clock") is None:
+        return None
+    if (plan.get("start_mint")!=mints[0] or plan.get("source_slot")!=fixture["state_accounts_observed_slot"]
+            or plan.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]):
+        raise ValueError("fee acquisition research source binding differs")
+    target=2*MESSAGE_FEE_SCENARIO
+    clock=plan["pricing_clock"]
+    evidence=source_fee_acquisition_scenario(fixture,start_mint=mints[0],
+        source_slot=plan["source_slot"],fee_lamports=target,observed_unix=clock["clock"]["unix_timestamp"])
+    if evidence is None:
+        return {"status":"FEE_ACQUISITION_NATIVE_MODEL_UNAVAILABLE",
+            "assumed_total_fee_lamports":target,"eligible_amounts":[s["amount"] for s in eligible],
+            "eligible_for_signing":False,"net_profit_verified":False,**SAFE}
+    cost=evidence["modeled_start_mint_fee_units"]
+    if (type(cost) is not int or not 0<cost<2**64
+            or evidence.get("source_fee_lamports")!=target
+            or type(evidence.get("modeled_acquired_lamports")) is not int
+            or evidence["modeled_acquired_lamports"]<target
+            or evidence.get("pricing_clock")!=clock
+            or evidence.get("source_slot")!=plan["source_slot"]
+            or evidence.get("manifest_sha256")!=plan["manifest_sha256"]
+            or evidence.get("start_mint")!=mints[0]
+            or any(evidence.get(k) is not False for k in (*SAFE,"paid_fee_verified","protocol_exact_verified"))):
+        raise ValueError("fee acquisition research native evidence differs")
+    samples=[{"amount":s["amount"],"gross":s["gross"],"scenario_cost":cost,
+        "scenario_net":s["gross"]-cost,"ordinary_estimated_net":None,
+        "eligible_for_signing":False,"net_profit_verified":False,**SAFE} for s in eligible]
+    return {"status":"SEPARATE_FEE_ACQUISITION_RESEARCH_ONLY",
+        "assumed_total_fee_lamports":target,"assumed_message_count":2,
+        "acquisition":evidence,"samples":samples,
+        "positive_scenario_samples":sum(s["scenario_net"]>0 for s in samples),
+        "sequential_pool_state_effects_modeled":False,
+        "eligible_for_signing":False,"net_profit_verified":False,**SAFE}
+
+
 def validate_refined_grid(row,base_grid):
     plan=row["size_plan"]
     meta=row.get("size_refinement")
@@ -724,6 +775,10 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 row["size_refinement"]=refinement
         except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
             row["pricing_error_class"] = type(exc).__name__
+        if row["size_plan"] is not None:
+            scenario=economic_fee_acquisition_research(f,row["size_plan"])
+            if scenario is not None:
+                row["fee_acquisition_research"]=scenario
         rows.append(row)
     ranked = rank_positive(rows)
     report = {"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY", "source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
@@ -855,6 +910,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     # Validate every captured fixture, including those outside the pricing
     # deadline. Recompute all retained successful plans from their source bytes.
     checked=0;plans=0;blocked=0
+    acquisition_research=[]
     fee_topology_counts=defaultdict(int)
     by_id={r["id"]:r for r in rows}
     for original in captured:
@@ -881,6 +937,12 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         plan,refinement=economic_size_plan(f,grid)
         if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic independently recomputed native size plan differs")
+        scenario=economic_fee_acquisition_research(f,plan)
+        if scenario!=priced.get("fee_acquisition_research"):
+            raise ValueError("economic fee acquisition scenario differs on independent recomputation")
+        if scenario is not None:
+            acquisition_research.append({"id":original["id"],"fixture_sha256":original["fixture_sha256"],
+                "source_slot":original["source_slot"],"start_mint":original["start_mint"],**scenario})
         plans+=1
     seen=set();rejected_signatures=set();rejected_packet_evidence=[]
     accepted=[];receipt_names=set();rejected=0;preparation_blocked=0
@@ -957,6 +1019,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "captured_fixtures_rechecked":checked,"size_plans_recomputed":plans,
         "fee_topology_status_counts":dict(sorted(fee_topology_counts.items())),
         "pricing_errors_not_recomputed":blocked,
+        "fee_acquisition_research_rechecked":acquisition_research,
+        "fee_acquisition_research_route_count":len(acquisition_research),
         "positive_modeled_candidates":len(ranked),"signed_attempts":len(attempts),
         "signed_preparation_blocked":preparation_blocked,"rejected_receipts_not_promoted":rejected,
         "independently_accepted":len(accepted),"positive_estimated_net_accepted":positive,

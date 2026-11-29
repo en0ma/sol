@@ -96,6 +96,32 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):validate_refined_grid(r,list(GRID))
         self.assertEqual(refinement_amounts(orig["samples"],upper=0),[])
 
+    def test_separate_fee_acquisition_does_not_change_signing_rank(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import economic_fee_acquisition_research
+        from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+        r=row("a","A",100);plan=r["size_plan"]
+        plan["positive_estimated_net_samples"]=0
+        plan["initial_signed_input"]=BASE
+        plan["pricing_clock"]={"clock":{"unix_timestamp":100}}
+        for s in plan["samples"]:
+            s.update(estimated_message_fee=None,estimated_net=None)
+        fixture={"route_mints":["A",WSOL,"A"],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"x"*64,**SAFE}
+        evidence={"modeled_start_mint_fee_units":1,"source_fee_lamports":2*MESSAGE_FEE_SCENARIO,
+            "modeled_acquired_lamports":2*MESSAGE_FEE_SCENARIO+1,"pricing_clock":plan["pricing_clock"],
+            "source_slot":42,"manifest_sha256":"x"*64,"start_mint":"A",
+            "paid_fee_verified":False,"protocol_exact_verified":False,**SAFE}
+        with patch("arb.m5_signed_start_mint_economics.source_fee_acquisition_scenario",return_value=evidence):
+            scenario=economic_fee_acquisition_research(fixture,plan)
+            self.assertGreater(scenario["positive_scenario_samples"],0)
+            self.assertFalse(scenario["eligible_for_signing"])
+            r["fee_acquisition_research"]=scenario
+            self.assertEqual(rank_positive([r]),[])
+        with patch("arb.m5_signed_start_mint_economics.source_fee_acquisition_scenario",return_value=None):
+            self.assertEqual(economic_fee_acquisition_research(fixture,plan)["status"],
+                "FEE_ACQUISITION_NATIVE_MODEL_UNAVAILABLE")
+
     def test_unknown_cost_never_positive(self):
         r=row("a","A",100)
         p=r["size_plan"]
