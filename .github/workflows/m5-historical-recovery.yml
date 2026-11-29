@@ -1,0 +1,90 @@
+name: M5 Historical Rejected Control Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-historical-recovery.yml"
+      - "arb/m5_historical_recovery.py"
+      - "arb/meteora_damm_v2_native_quote.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/m5_three_hop_atomic_inventory.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  historical-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download original completed run source
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/historical-source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/historical-original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          pattern: m5-three-hop-metrics-*
+          path: ${{ runner.temp }}/historical-metrics
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46237795298
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/historical-sdk
+      - name: Install pinned historical native reference and offline simulator
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/historical-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/historical-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/historical-sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/historical-offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:raise SystemExit("historical offline fork unavailable")
+          PY
+      - name: Reproduce prior failures with current native sizing and independent acceptance
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 -m arb.m5_historical_recovery \
+            --source "$RUNNER_TEMP/historical-source/triangles" \
+            --original "$RUNNER_TEMP/historical-original/three-hop-inventory.json" \
+            --metrics "$RUNNER_TEMP/historical-metrics" \
+            --output "$RUNNER_TEMP/historical-replay" --shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-historical-recovery-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/historical-replay/
+            ${{ runner.temp }}/historical-offline.log
+          if-no-files-found: error

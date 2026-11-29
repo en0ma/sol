@@ -921,7 +921,10 @@ def audit_rejected_retry_receipts(root,report):
         if not any(a.get("status")=="RECEIPT_REJECTED_RETRY" for a in attempts):
             continue
         rid,name=source_identity(row)
-        fixture=json.loads((root/name).read_bytes())
+        fixture_raw=(root/name).read_bytes()
+        if hashlib.sha256(fixture_raw).hexdigest()!=row.get("source_fixture_sha256"):
+            raise ValueError("rejected retry source differs from original capture")
+        fixture=json.loads(fixture_raw)
         for i,attempt in enumerate(attempts):
             if attempt.get("status")!="RECEIPT_REJECTED_RETRY":
                 continue
@@ -1131,10 +1134,16 @@ def audit_primary_size_plans(root,report):
 
 
 def audit_primary_shard(directory):
-    """Re-decode retained primary packets using the shared independent audit.
+    """Strict fourteen-route primary acceptance entry point."""
+    return _audit_primary_inventory(directory,expected_count=14)
 
-    No signing, local RPC or quote SDK. Bind the exact original source
-    fixture, positive and negative packets, CPI and SPL/rollback evidence.
+
+def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
+    """Reuse the independent audit for a separately bound historical sample.
+
+    Primary callers always require exactly fourteen rows. Historical callers
+    must supply the exact ordered IDs derived from the original run artifacts.
+    No new signing or RPC is performed here; native models use the pinned SDK.
     """
     import hashlib
     from arb.m5_primary_source_identity import source_identity
@@ -1146,7 +1155,9 @@ def audit_primary_shard(directory):
             or not isinstance(report.get("routes"),list)):
         raise ValueError("invalid primary offline shard inventory")
     routes=report["routes"]
-    if len(routes)!=14 or len({r["id"] for r in routes})!=len(routes):
+    if (type(expected_count) is not int or not 1<=expected_count<=14
+            or len(routes)!=expected_count or len({r["id"] for r in routes})!=len(routes)
+            or (expected_ids is not None and [r["id"] for r in routes]!=expected_ids)):
         raise ValueError("invalid primary shard route coverage")
     size_rows=audit_primary_size_plans(root,report)
     fee_rows=[r.pop("fee_source_audit") for r in size_rows]
