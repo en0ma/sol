@@ -30,6 +30,8 @@ CACHE_CONTEXT_DRIFT=frozenset((
     "DLMM active bin shifted across source snapshot",
     "DLMM initialized bitmap path changed across source snapshot",
     "DLMM contextual bin array path diverged from preflight",
+    "CLMM contextual directional traversal changed",
+    "CLMM contextual extension traversal changed",
 ))
 
 
@@ -291,10 +293,10 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     if allow_sparse_orca:
         from arb.whirlpool_ticks import verify_sparse_tick_fixture
         verify_sparse_tick_fixture(result)
-    from arb.raydium_clmm_ticks import verify_extended_direction
+    from arb.raydium_clmm_ticks import verify_captured_direction
     for i,proof in enumerate(evidence):
         if proof["venue"]=="raydium_clmm":
-            verify_extended_direction(proof["pool"],mints[i],proof["auxiliary"],result)
+            verify_captured_direction(proof["pool"],mints[i],proof["auxiliary"],result)
     if fee_prepared is not None:
         if fee_prepared["status"]=="FEE_ONLY_PATH_PREPARED":
             def validate_fee_fixture(fee):
@@ -320,7 +322,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                             raise ValueError("fee-only DLMM source direction changed")
                         verify_directional_bin_snapshot(pool,direction,fee["accounts"])
                     elif row["venue"]=="raydium_clmm":
-                        verify_extended_direction(pool,fee["route_mints"][i],aux,fee)
+                        verify_captured_direction(pool,fee["route_mints"][i],aux,fee)
             try:
                 result["fee_conversion_source"]=bind_fee_capture(result,fee_prepared,
                     contextual_accounts,validate_fixture=validate_fee_fixture)

@@ -42,3 +42,43 @@ class ClmmTickTests(unittest.TestCase):
         self.assertEqual(extended_tick_starts(bytes(1544),ext,-30780,1,True,arrays=2),[-30780,-92160])
         with self.assertRaisesRegex(ValueError,"extension required"):
             bitmap_bit(default,-513)
+
+    def test_directional_context_verifier_rejects_shift_and_reverse(self):
+        import base64
+        from unittest.mock import patch
+        from solders.pubkey import Pubkey
+        from arb.raydium_clmm_ticks import (PROGRAM,DISC,tick_array_pda,
+            verify_captured_direction)
+        from arb.source_snapshot_manifest import digest
+        pool=str(Pubkey.new_unique())
+        def account(raw):
+            return {"owner":PROGRAM,"executable":False,
+                    "data":[base64.b64encode(raw).decode(),"base64"]}
+        raw=bytearray(1544)
+        for start in (-600,-1200):
+            bit=start//600+512
+            raw[POOL_BITMAP_OFFSET+bit//8]|=1<<(bit%8)
+        addresses=[tick_array_pda(pool,s) for s in (-600,-1200)]
+        accounts={pool:account(raw)}
+        for address,start in zip(addresses,(-600,-1200)):
+            data=bytearray(SIZE);data[:8]=DISC;data[8:40]=bytes(Pubkey.from_string(pool))
+            data[40:44]=start.to_bytes(4,"little",signed=True)
+            accounts[address]=account(data)
+        keys=list(accounts)
+        fixture={"accounts":accounts,"state_account_addresses":keys,"state_account_count":len(keys),
+                 "state_accounts_observed_slot":42,"state_account_manifest_sha256":digest(accounts,keys,42)}
+        state={"tick_current":125,"tick_spacing":10,"token_mint_0":"A","token_mint_1":"B"}
+        aux={"directional_source_policy":"CLMM_EXACT_INPUT_DIRECTION_V1",
+             "tick_arrays_by_direction":{"0_to_1":addresses}}
+        with patch("arb.raydium_clmm_ticks.decode",return_value=state):
+            self.assertEqual(verify_captured_direction(pool,"A",aux,fixture),(None,addresses))
+            with self.assertRaises(ValueError):
+                verify_captured_direction(pool,"B",aux,fixture)
+            with self.assertRaisesRegex(ValueError,"traversal changed"):
+                verify_captured_direction(pool,"A",{**aux,"tick_arrays_by_direction":
+                    {"0_to_1":addresses[::-1]}},fixture)
+            raw[POOL_BITMAP_OFFSET+512//8]|=1
+            accounts[pool]=account(raw)
+            fixture["state_account_manifest_sha256"]=digest(accounts,keys,42)
+            with self.assertRaisesRegex(ValueError,"traversal changed"):
+                verify_captured_direction(pool,"A",aux,fixture)

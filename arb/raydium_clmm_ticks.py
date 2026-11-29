@@ -178,6 +178,62 @@ def verify_extended_direction(pool,mint_in,aux,fixture):
     return address
 
 
+def verify_captured_direction(pool,mint_in,aux,fixture):
+    """Recheck the selected directional prefix against final contextual state.
+
+    New directional fixtures carry an explicit policy; historical paired and
+    multihop fixtures retain their original extension verification contract.
+    An initialized array that is missing or moves ahead of the captured prefix
+    is a source rejection, never an invented empty range.
+    """
+    extension=verify_extended_direction(pool,mint_in,aux,fixture)
+    policy=aux.get("directional_source_policy")
+    if policy is None:
+        return extension,None
+    if policy!="CLMM_EXACT_INPUT_DIRECTION_V1":
+        raise ValueError("unknown CLMM directional source policy")
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    accounts=fixture["accounts"]; inventory=set(fixture["state_account_addresses"])
+    account=accounts.get(pool)
+    if (pool not in inventory or not isinstance(account,dict)
+            or account.get("owner")!=PROGRAM or account.get("executable") is not False):
+        raise ValueError("CLMM contextual pool owner mismatch")
+    data=account.get("data")
+    if not isinstance(data,list) or len(data)!=2 or data[1]!="base64":
+        raise ValueError("CLMM contextual pool encoding mismatch")
+    raw=base64.b64decode(data[0],validate=True); state=decode(raw)
+    if mint_in not in (state["token_mint_0"],state["token_mint_1"]):
+        raise ValueError("CLMM contextual input mint mismatch")
+    direction=mint_in==state["token_mint_0"]
+    key="0_to_1" if direction else "1_to_0"
+    by_direction=aux.get("tick_arrays_by_direction")
+    if not isinstance(by_direction,dict) or set(by_direction)!={key}:
+        raise ValueError("CLMM contextual exact direction missing")
+    ordered=by_direction[key]
+    if (not isinstance(ordered,list) or not 1<=len(ordered)<=5
+            or any(not isinstance(p,str) for p in ordered)
+            or len(set(ordered))!=len(ordered) or not set(ordered)<=inventory):
+        raise ValueError("CLMM contextual directional arrays absent")
+    if extension is not None:
+        # The existing extension verifier requires exact ordered coverage.
+        return extension,list(ordered)
+    try:
+        starts=initialized_tick_starts(raw,state["tick_current"],state["tick_spacing"],
+                                       direction,arrays=len(ordered))
+    except ValueError as exc:
+        if str(exc) in ("CLMM tick bitmap extension required",
+                         "no initialized CLMM tick array in default bitmap direction"):
+            raise ValueError("CLMM contextual directional traversal changed") from exc
+        raise
+    expected=[tick_array_pda(pool,s) for s in starts]
+    if expected!=ordered:
+        raise ValueError("CLMM contextual directional traversal changed")
+    for address,start in zip(ordered,starts):
+        validate_source_array(pool,address,start,accounts[address])
+    return None,list(ordered)
+
+
 def inspect(rpc,pool,zero_for_one=True,arrays=3):
     if type(zero_for_one)is not bool or type(arrays)is not int or not 1<=arrays<=5:
         raise ValueError("invalid preflight options")

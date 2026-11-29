@@ -160,7 +160,16 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
             downward=leg["input_mint"]==state["token_mint_0"]
             candidates=[]
             array_starts=[]
-            for address in fixture["state_account_addresses"]:
+            directional_addresses=None
+            extension_raw=None
+            for proof in fixture.get("leg_evidence_by_index",[]):
+                if proof.get("pool")==pool and proof.get("venue")==v:
+                    from arb.raydium_clmm_ticks import verify_captured_direction,extension_bytes
+                    extension,directional_addresses=verify_captured_direction(
+                        pool,leg["input_mint"],proof.get("auxiliary",{}),fixture)
+                    if extension is not None:
+                        extension_raw=extension_bytes(pool,extension,fixture["accounts"][extension])
+            for address in (fixture["state_account_addresses"] if directional_addresses is None else directional_addresses):
                 account=fixture["accounts"].get(address,{})
                 if account.get("owner")!="CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" or account.get("executable") is not False:
                     continue
@@ -193,13 +202,6 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
             # bitmap rather than assuming an absent array is empty.
             pool_raw=base64.b64decode(fixture["accounts"][pool]["data"][0],validate=True)
             bitmap=pool_raw[POOL_BITMAP_OFFSET:POOL_BITMAP_OFFSET+POOL_BITMAP_BYTES]
-            extension_raw=None
-            for proof in fixture.get("leg_evidence_by_index",[]):
-                if proof.get("pool")==pool and proof.get("venue")==v:
-                    from arb.raydium_clmm_ticks import verify_extended_direction,extension_bytes
-                    extension=verify_extended_direction(pool,leg["input_mint"],proof.get("auxiliary",{}),fixture)
-                    if extension is not None:
-                        extension_raw=extension_bytes(pool,extension,fixture["accounts"][extension])
             native=quote_across_initialized_ticks(
                 {**state,"authenticated_tick_array_starts":array_starts},
                 leg["input_mint"],amount_in,fee,candidates,

@@ -168,7 +168,10 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                    state["amm_config"],state["observation_key"]]
         directions={}
         extended=None
-        for zero_for_one in (True,False):
+        if mints[0] not in (state["token_mint_0"],state["token_mint_1"]):
+            raise ValueError("CLMM source direction mint mismatch")
+        selected_directions=(mints[0]==state["token_mint_0"],) if directional_only else (True,False)
+        for zero_for_one in selected_directions:
             try:
                 result=inspect(rpc,pool,zero_for_one=zero_for_one)
             except ValueError as exc:
@@ -199,6 +202,8 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
         if not directions:
             raise ValueError("no authenticated CLMM tick array direction")
         evidence={"tick_arrays_by_direction":directions}
+        if directional_only:
+            evidence["directional_source_policy"]="CLMM_EXACT_INPUT_DIRECTION_V1"
         if extended is not None:
             evidence["extended_tick_source"]=extended
     elif venue=="raydium_amm_v4":
