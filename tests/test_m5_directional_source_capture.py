@@ -83,6 +83,23 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
                 read_accounts=lambda keys:read(keys))[1],second)
             read.assert_called_once()
 
+    def test_single_fresh_header_drives_companion_authentication_and_direction(self):
+        from arb.next_ten_pair_fixture_export import authenticate_preliminary_header
+        from arb.next_ten_fork_pool_probe import DECODERS,SAFETY
+        header={"data":[base64.b64encode(b"native").decode(),"base64"]}
+        state={"token_mint_a":"A","token_mint_b":"B"}
+        proof={"venue":"orca","pool":"p","mints":["A","B"],"authenticated":True,"slot":42,**SAFETY}
+        with patch("arb.next_ten_pair_fixture_export._fetch",return_value={"p":header}) as read,patch(
+                "arb.next_ten_fork_pool_probe._snapshot_account",return_value=proof) as authenticate,patch.dict(
+                DECODERS,{"orca":lambda raw:state}):
+            self.assertEqual(authenticate_preliminary_header("http://127.0.0.1:8899","orca","p",["A","B"]),
+                (proof,b"native",state))
+            read.assert_called_once_with("http://127.0.0.1:8899",["p"])
+            authenticate.assert_called_once_with("http://127.0.0.1:8899","p","orca",header)
+            authenticate.return_value={**proof,"pool":"q"}
+            with self.assertRaises(ValueError):
+                authenticate_preliminary_header("http://127.0.0.1:8899","orca","p",["A","B"])
+
     def test_preflight_reuses_only_exact_fresh_exporter_proof(self):
         from arb.m5_four_to_six_source_capture import source_leg_preflight,SAFE
         leg={"venue":"orca","pool":"p","input":"A","output":"B"}

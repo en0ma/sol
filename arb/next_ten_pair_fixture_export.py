@@ -103,7 +103,33 @@ def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint):
         "final_contextual_snapshot_required":True,"same_slot_attested":False}
 
 
-def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False):
+def authenticate_preliminary_header(rpc,venue,pool,mints):
+    """Read one fresh native header and authenticate its companions.
+
+    The bytes used to derive the directional accounts are exactly those
+    given to the existing venue authenticator. The later combined source
+    snapshot is still independently decoded; no cross-slot header reuse.
+    """
+    from arb.next_ten_fork_pool_probe import _snapshot_account,DECODERS,MINT_KEYS,SAFETY
+    local_rpc_only(rpc)
+    if (venue not in DECODERS or not isinstance(mints,(list,tuple))
+            or len(mints)!=2 or len(set(mints))!=2):
+        raise ValueError("invalid preliminary source direction")
+    header=_fetch(rpc,[pool])[pool]
+    proof=_snapshot_account(rpc,pool,venue,header)
+    if (proof.get("authenticated") is not True or proof.get("pool")!=pool
+            or proof.get("venue")!=venue or set(proof.get("mints",[]))!=set(mints)
+            or any(proof.get(k) is not False for k in SAFETY)):
+        raise ValueError("preliminary native header authentication differs")
+    raw=base64.b64decode(header["data"][0],validate=True)
+    state=DECODERS[venue](raw)
+    if {state[k] for k in MINT_KEYS[venue]}!=set(mints):
+        raise ValueError("preliminary decoded header mint identity differs")
+    return proof,raw,state
+
+
+def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False,
+                   reuse_authenticated_header=False):
     from arb.next_ten_fork_pool_probe import snapshot, MINT_KEYS
     from arb.orca_whirlpool import fetch_pool as fetch_orca
     from arb.whirlpool_swap import select_tick_arrays
@@ -114,15 +140,23 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     from arb.meteora_dlmm_bin_preflight import (
         check_active_bin_array,inspect_directional_bin_arrays)
     from arb.pumpswap_pool import decode as decode_pump
-    authenticated=snapshot(rpc,pool,venue)
-    if set(authenticated["mints"])!=set(mints):
-        raise ValueError("pool mint identity changed after route selection")
-    data=_fetch(rpc,[pool])[pool]["data"][0]
-    raw=base64.b64decode(data,validate=True)
+    if type(reuse_authenticated_header) is not bool:
+        raise ValueError("invalid preliminary header reuse option")
+    header_state=None
+    if reuse_authenticated_header:
+        if not directional_only:
+            raise ValueError("header reuse requires explicit input direction")
+        authenticated,raw,header_state=authenticate_preliminary_header(rpc,venue,pool,mints)
+    else:
+        authenticated=snapshot(rpc,pool,venue)
+        if set(authenticated["mints"])!=set(mints):
+            raise ValueError("pool mint identity changed after route selection")
+        data=_fetch(rpc,[pool])[pool]["data"][0]
+        raw=base64.b64decode(data,validate=True)
     extras=[pool,*mints]
     evidence={}
     if venue=="orca":
-        state=fetch_orca(rpc,pool)
+        state=header_state if header_state is not None else fetch_orca(rpc,pool)
         oracle=verify_oracle(rpc,pool,adaptive_fee=state["tick_spacing"]!=state["fee_tier_index_seed"])
         if type(directional_only)is not bool:
             raise ValueError("invalid directional source fixture policy")
@@ -148,14 +182,14 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
             extras.append(oracle)
         evidence={"oracle":oracle,"tick_arrays":sorted(arrays)}
     elif venue=="meteora_damm_v2":
-        state=decode_damm(raw)
+        state=header_state if header_state is not None else decode_damm(raw)
         extras += [state["token_a_vault"],state["token_b_vault"]]
     elif venue=="raydium_cpmm":
-        state=decode_cpmm(raw)
+        state=header_state if header_state is not None else decode_cpmm(raw)
         extras += [state["token_0_vault"],state["token_1_vault"],
                    state["amm_config"],state["observation"]]
     elif venue=="meteora_dlmm":
-        state=decode_dlmm(raw)
+        state=header_state if header_state is not None else decode_dlmm(raw)
         if directional_only:
             # Derive direction and active index from the SAME authenticated
             # pair bytes as the chosen route. Preflight's separate pair/PDA
@@ -226,7 +260,7 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                   "active_bin_array_index":preflight["active_bin_array_index"]}
     elif venue=="raydium_clmm":
         from arb.raydium_clmm_ticks import inspect,inspect_extended
-        state=__import__("arb.raydium_clmm",fromlist=["decode"]).decode(raw)
+        state=header_state if header_state is not None else __import__("arb.raydium_clmm",fromlist=["decode"]).decode(raw)
         extras += [state["token_vault_0"],state["token_vault_1"],
                    state["amm_config"],state["observation_key"]]
         directions={}
@@ -272,7 +306,7 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     elif venue=="raydium_amm_v4":
         from arb.raydium_amm_v4_preflight import verify_pool_market
         from arb.raydium_amm_v4 import decode
-        state=decode(raw)
+        state=header_state if header_state is not None else decode(raw)
         preflight=verify_pool_market(rpc,pool,state)
         extras += [state["base_vault"],state["quote_vault"],
                    state["open_orders"],state["market_id"],
@@ -284,7 +318,7 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     elif venue=="pumpswap":
         from arb.pumpswap_global_config import ADDRESS as CONFIG
         from arb.pumpswap_fee_account import authenticated_address
-        state=decode_pump(raw)
+        state=header_state if header_state is not None else decode_pump(raw)
         # Fetch authenticated pool + fee configuration and derive stable
         # protocol/creator destinations with the existing PumpSwap resolver.
         from arb.pumpswap_pool import verify as verify_pump

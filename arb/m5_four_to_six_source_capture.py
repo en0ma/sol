@@ -97,6 +97,8 @@ def source_leg_preflight(rpc,graph,leg):
     venue,pool=leg["venue"],leg["pool"]
     mints=[leg["input"],leg["output"]]
     options={"directional_only":True}
+    if graph.get("reuse_authenticated_preliminary_headers") is True:
+        options["reuse_authenticated_header"]=True
     if len(source_direction_cache_key(graph,leg))==5:
         options["bitmap_dlmm"]=True
     extras,aux=venue_accounts(rpc,venue,pool,mints,**options)
