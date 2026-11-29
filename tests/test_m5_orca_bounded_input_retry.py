@@ -620,6 +620,32 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"continuity"):
                 source_dust_route_size_plan(fixture,amount_in=100000,failed_leg=1,excluded=[100000])
 
+    def test_later_leg_dust_probes_intermediate_sizes_only_after_original_grid_fails(self):
+        from arb.m5_source_indicative_route_chain import source_dust_route_size_plan
+        from arb.m5_three_hop_atomic_inventory import SAFE
+        venues=["orca","meteora_dlmm","raydium_cpmm"];pools=["p","q","r"]
+        fixture={"route_venues":venues,"route_pool_addresses":pools,"route_mints":["A","B","C","A"],
+            "state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,**SAFE}
+        clock={"clock":{"unix_timestamp":100}}
+        sizing={"input_vault_base_units":1000000000000,"amounts":[100000,10000000]}
+        def model(f,*,amount_in):
+            common={"input_base_units":amount_in,"pricing_clock":clock,"source_slot":42,
+                "manifest_sha256":f["state_account_manifest_sha256"],"net_profit_verified":False,**SAFE}
+            if amount_in!=200000:
+                return {**common,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE","output_base_units":None,
+                    "blocked_leg":1,"blocked_venue":"meteora_dlmm"}
+            return {**common,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","output_base_units":amount_in+3,
+                "gross_delta":3,"native_chain":{"quoted_legs":[dict(index=i,venue=v,pool=p,source_slot=42,
+                input_base_units=amount_in+i,output_base_units=amount_in+i+1) for i,(v,p) in enumerate(zip(venues,pools))]}}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+            "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+            "arb.m5_economic_campaign.source_size_grid",return_value=sizing),patch(
+            "arb.m5_source_indicative_route_chain.contextual_economic_model",side_effect=model):
+            plan=source_dust_route_size_plan(fixture,amount_in=100000,failed_leg=1,excluded=[100000])
+            self.assertEqual(plan["candidate_amounts"],[200000])
+            self.assertEqual(plan["samples"][-1]["amount"],200000)
+            self.assertFalse(plan["net_profit_verified"])
+
     def test_prefix_retry_schedule_recomputed_even_without_native_size_plan(self):
         from arb.m5_three_hop_atomic_inventory import record_retry_schedule,audit_retry_schedule
         row={"venues":["orca","raydium_cpmm","meteora_damm_v2"]}

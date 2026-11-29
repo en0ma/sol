@@ -327,11 +327,20 @@ def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
             pass
         if boundary is not None:
             amounts.update(boundary["candidate_amounts"])
-    amounts=sorted(amounts-set(excluded))
+    amounts=sorted(a for a in amounts-set(excluded) if amount_in<a<=upper)
     samples=[];eligible=[]
-    for amount in amounts:
-        if not amount_in<amount<=upper:
-            continue
+    # A dust failure in a later leg can coexist with a narrow capacity
+    # ceiling elsewhere. The nominal grid may jump straight over that
+    # interval. Preserve the original trial order and only add the bounded
+    # denser grid after every ordinary probe failed to complete.
+    intermediate=[]
+    if failed_leg>0 and venues[failed_leg] in ("meteora_dlmm","pumpswap"):
+        intermediate=sorted({amount_in*f for f in (2,3,5,10,20,30,50,75)}
+            -set(amounts)-set(excluded))
+        intermediate=[a for a in intermediate if amount_in<a<=upper]
+    for index,amount in enumerate(amounts+intermediate):
+        if index>=len(amounts) and eligible:
+            break
         model=contextual_economic_model(fixture,amount_in=amount)
         status=model["status"]
         output=model.get("output_base_units")
