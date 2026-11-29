@@ -308,15 +308,36 @@ def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, 
 def source_cliff_hints(fixture):
     """Fresh direction-specific observations, never signed rejection verdicts.
 
-    Only an authenticated first downward initialized tick with zero
-    remaining liquidity and no lower initialized ticks in the three
-    captured arrays qualifies. Do not infer a cliff on the reverse swap.
-    The first captured route per start mint remains in the primary sample.
+    An authenticated Orca downward liquidity cliff or an empty captured
+    DLMM directional MM prefix can qualify. Neither proves the reverse
+    direction or total protocol liquidity. Preserve captured fallback rows.
     """
     from arb.whirlpool_ticks import authenticated_downward_liquidity_cliff
+    from arb.meteora_dlmm_source_bin_decoder import source_directional_mm_coverage
     hints=[]
     errors=[]
     for i,venue in enumerate(fixture.get("route_venues",[])):
+        if venue=="meteora_dlmm":
+            try:
+                observation,_=source_directional_mm_coverage(fixture,i)
+                # Do not interpret a missing array, initial active-array
+                # shift, or unknown extension as absence of all liquidity.
+                # This only labels a captured MM prefix with no usable
+                # output, and never rejects the pool or its reverse side.
+                if (observation.get("status")=="SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY"
+                        and observation.get("funded_bins")==0
+                        and observation.get("gross_output_capacity")=="0"
+                        and observation.get("matching_orders_blocked") is False
+                        and observation.get("walked_bins",0)>0
+                        and observation.get("bitmap_path_stop_reason")=="BITMAP_COVERAGE_END"
+                        and observation.get("coverage_status")=="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
+                        and all(observation.get(k) is False for k in SAFE)):
+                    hints.append({**observation,"leg_index":i,
+                        "status":"SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
+                        "total_protocol_liquidity_absent_proven":False})
+            except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
+                errors.append({"leg_index":i,"error_class":type(exc).__name__})
+            continue
         if venue!="orca":
             continue
         try:
@@ -345,10 +366,21 @@ def capture_selection(rows,deferred,*,target):
     if any(r.get("source_status")!="CAPTURED" for r in rows+deferred):
         raise ValueError("uncaptured primary selection row")
     needed=target-len(rows)
-    restored=deferred[:needed]
+    # Restore an unseen starting denomination before another route for a
+    # served denomination. Keep deterministic capture order within each pass.
+    served={r["mints"][0] for r in rows if r.get("mints")}
+    restored=[];remaining=[]
+    for row in deferred:
+        mint=(row.get("mints") or [None])[0]
+        if len(restored)<needed and mint is not None and mint not in served:
+            restored.append(row);served.add(mint)
+        else:
+            remaining.append(row)
+    fill=needed-len(restored)
+    restored.extend(remaining[:fill])
     for row in restored:
         row["source_selection"]="CAPTURED_CLIFF_FALLBACK_FOR_FIXED_TARGET"
-    return rows+restored,deferred[needed:]
+    return rows+restored,remaining[fill:]
 
 
 def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, target=None,
@@ -430,8 +462,27 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
                     errors=[{"error_class":type(exc).__name__}]
             entry["source_cliff_hints"]=hints
             entry["source_cliff_hint_errors"]=errors
-            if hints and route["start_mint"] in captured_starts:
+            # A fresh DLMM zero-output observation is stronger than a
+            # historical failure hint. Allow another candidate for the
+            # same start if one remains, retaining the captured original
+            # as a fallback. Do not add attempts for a mint with no
+            # alternative, or apply this policy to an unsupported quote.
+            mint=route["start_mint"]
+            empty_directions={(h.get("pool"),h.get("input_mint")) for h in hints
+                if h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT"}
+            independent_alternative=bool(empty_directions) and any(
+                ix not in attempted and not any(
+                    (leg.get("pool"),leg.get("input")) in empty_directions
+                    for leg in graph["routes"][ix]["legs"])
+                for ix in by_start[mint])
+            # Avoid an unbounded sequence of cliff retries per starting
+            # mint; ordinary capture coverage remains unrestricted by pool.
+            prior_deferred=sum(r["mints"][0]==mint for r in deferred)
+            if hints and mint in captured_starts:
                 entry["source_selection"]="CAPTURED_REDUNDANT_START_CLIFF_DEFERRED"
+                deferred.append(entry)
+            elif independent_alternative and prior_deferred<1:
+                entry["source_selection"]="CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
                 deferred.append(entry)
             else:
                 entry["source_selection"]="CAPTURED_PRIMARY_CANDIDATE"

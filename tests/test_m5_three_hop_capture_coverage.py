@@ -271,6 +271,44 @@ class ThreeHopSourceCoverageTests(unittest.TestCase):
         self.assertNotIn(1,[r["graph_route_index"] for r in accepted])
         self.assertEqual(report["captured_but_not_selected_count"],1)
         self.assertEqual(report["attempted_source_captures"],5)
+    def test_empty_dlmm_direction_defers_only_for_independent_alternative(self):
+        graph={"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY",
+               "routes":[route("A","a1"),route("A","a2"),route("B","b1")]}
+        graph["routes"][0]["legs"][0]["venue"]="meteora_dlmm"
+        seen=[]
+        def fake_capture(rpc,g,index,path,**kwargs):
+            seen.append(index);Path(path).write_text(json.dumps({"index":index}))
+        def hints(fixture):
+            return ([{"status":"SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
+                      "pool":"a1","input_mint":"A"}],[]) if fixture["index"]==0 else ([],[])
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("arb.m5_four_to_six_source_capture.capture",side_effect=fake_capture),patch(
+                    "arb.m5_three_hop_atomic_inventory.source_cliff_hints",side_effect=hints):
+                accepted=source_capture("http://127.0.0.1:8899",graph,directory,target=2)
+            report=json.loads((Path(directory)/"three-hop-inventory.json").read_text())
+        self.assertEqual(seen,[0,2,1])
+        self.assertEqual([r["graph_route_index"] for r in accepted],[2,1])
+        self.assertEqual(report["captured_but_not_selected_count"],1)
+        self.assertEqual(report["source_captured_start_mints"],2)
+
+    def test_empty_dlmm_hint_requires_actual_walk_not_unknown_coverage(self):
+        from arb.m5_three_hop_atomic_inventory import source_cliff_hints,SAFE
+        obs={"status":"SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY","funded_bins":0,
+             "gross_output_capacity":"0","matching_orders_blocked":False,"walked_bins":70,
+             "bitmap_path_stop_reason":"BITMAP_COVERAGE_END",
+             "coverage_status":"CAPTURED_DIRECTIONAL_WINDOW_LIMIT",**SAFE}
+        fixture={"route_venues":["meteora_dlmm"]}
+        with patch("arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",return_value=(obs,[])):
+            hints,errors=source_cliff_hints(fixture)
+            self.assertEqual(len(hints),1)
+            self.assertFalse(hints[0]["total_protocol_liquidity_absent_proven"])
+            self.assertEqual(errors,[])
+        for field,value in (("walked_bins",0),("matching_orders_blocked",True),
+                ("coverage_status","UNAVAILABLE_BITMAP_COVERAGE"),("funded_bins",1)):
+            with patch("arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",
+                       return_value=({**obs,field:value},[])):
+                self.assertEqual(source_cliff_hints(fixture),([],[]))
+
     def test_cliff_fallback_cannot_invent_capture_or_change_identity(self):
         from arb.m5_three_hop_atomic_inventory import capture_selection
         a={"id":"3H-01","source_status":"CAPTURED"}
