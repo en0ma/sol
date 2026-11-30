@@ -22,6 +22,27 @@ class MultitickIndicativeTests(unittest.TestCase):
                 self.assertFalse(q['actionable'])
                 self.assertFalse(q['executable_quote'])
 
+    def test_canonical_terminal_bound_consumes_after_last_initialized_tick(self):
+        from arb.orca_multitick_quote import quote_from_decoded_arrays
+        from arb.orca_tick_math import sqrt_price_from_tick_index
+        state={"token_mint_a":"A","token_mint_b":"B","tick_current_index":0,
+            "tick_spacing":1,"sqrt_price_x64":str(1<<64),
+            "liquidity":"1000000000","fee_rate_hundredths_bps":0}
+        arrays=[{"start_tick":0,"status":"FIXED_VALID","ticks":[
+            {"tick_index":1,"liquidity_net":"100000000"}]},
+            {"start_tick":88,"status":"FIXED_VALID","ticks":[]}]
+        with self.assertRaisesRegex(ValueError,"coverage"):
+            quote_from_decoded_arrays(state,"B",100000,arrays)
+        q=quote_from_decoded_arrays(state,"B",100000,arrays,canonical_sequence=True)
+        self.assertEqual(q["ticks_crossed"],1)
+        self.assertEqual(q["post_liquidity"],"1100000000")
+        self.assertEqual(sum(s["input"] for s in q["steps"]),100000)
+        self.assertEqual(q["directional_boundary_tick"],175)
+        self.assertFalse(q["terminal_boundary_crossed"])
+        self.assertLess(int(q["post_sqrt_price_x64"]),sqrt_price_from_tick_index(175))
+        with self.assertRaisesRegex(ValueError,"terminal price boundary"):
+            quote_from_decoded_arrays(state,"B",100000000,arrays,canonical_sequence=True)
+
     def test_missing_tick_coverage_rejected(self):
         with self.assertRaisesRegex(ValueError, 'missing tick coverage'):
             quote_multitick(self.state(), 'b', 1000000,

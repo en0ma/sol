@@ -13,7 +13,8 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
-def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12):
+def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
+                    terminal_boundary=None):
     """Consume exact input across ordered initialized ticks, failing closed.
 
     ticks: [{'tick_index': int, 'sqrt_price_x64': int,
@@ -56,10 +57,25 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12):
             raise ValueError('unordered or wrong-direction tick price')
         previous = target
         prepared.append((target, net, t['tick_index']))
+    if terminal_boundary is not None:
+        if (not isinstance(terminal_boundary,dict)
+                or type(terminal_boundary.get("tick_index")) is not int
+                or type(terminal_boundary.get("sqrt_price_x64")) is not int):
+            raise ValueError("invalid authenticated terminal price boundary")
+        boundary_tick=terminal_boundary["tick_index"]
+        boundary_price=terminal_boundary["sqrt_price_x64"]
+        if (not 0<boundary_price<1<<128
+                or not (boundary_tick<previous_index and boundary_price<previous if down
+                        else boundary_tick>previous_index and boundary_price>previous)):
+            raise ValueError("terminal price boundary must follow initialized ticks")
+        # A stop bound is not a synthetic initialized tick. It cannot change
+        # liquidity, be crossed or consume input beyond observed coverage.
+        prepared.append((boundary_price,None,boundary_tick))
     if not prepared:
         raise ValueError('missing initialized tick coverage')
     remaining, output, crosses, steps = amount_in, 0, 0, []
     for target, net, tick_index in prepared:
+        stop_only=net is None
         required_net = (_ceil(liquidity * Q * (p - target), p * target)
                         if down else _ceil(liquidity * (target - p), Q))
         if required_net == 0:
@@ -98,6 +114,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12):
             remaining = 0
             p = next_p
             break
+        if stop_only:
+            raise ValueError("input reaches authenticated terminal price boundary")
         if crosses >= max_crossings:
             raise ValueError("crossing budget exceeded")
         if down:
@@ -202,7 +220,27 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
         start += step
     # Bound the nearest observed initialized ticks, preserving trade order.
     # Missing farther liquidity is never silently synthesized.
+    truncated_ticks=len(ticks)>64
     ticks=ticks[:64]
+    if canonical_sequence and not truncated_ticks and covered:
+        # All records in the contiguous authenticated prefix were checked.
+        # The last usable initializable tick is a conservative stop bound:
+        # no extrapolation into unobserved or null arrays.
+        last_start=first+(covered-1)*step
+        edge=max(-MAX_TICK,min(MAX_TICK,last_start if down else last_start+span-spacing))
+        last_tick=ticks[-1]["tick_index"] if ticks else current
+        if edge<last_tick if down else edge>last_tick:
+            boundary_price=sqrt_price_at_tick(edge)
+            result=quote_multitick(state,mint_in,amount_in,ticks,
+                max_crossings=max_crossings,terminal_boundary={
+                    "tick_index":edge,"sqrt_price_x64":boundary_price})
+            return {**result,"tick_arrays_examined":covered,
+                "first_unavailable_array_start":first_gap,
+                "source":"CANONICAL_AUTHENTICATED_TICK_PREFIX_AND_TERMINAL_BOUND",
+                "directional_boundary_tick":edge,
+                "directional_boundary_sqrt_price_x64":str(boundary_price),
+                "terminal_boundary_crossed":False,
+                "actionable":False,"executable_quote":False}
     if not ticks:
         # An authenticated current array with no initialized ticks in the
         # direction still proves a finite no-crossing price interval. Use its
