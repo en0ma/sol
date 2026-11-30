@@ -219,8 +219,12 @@ def capture_priority_indices(routes, *, retries_per_start=3):
 
 
 def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, *,
-                          retries_per_start=3):
+                          retries_per_start=3,fragile_by_start=None):
     """Return a next untried route; reserve fresh starts before duplicates."""
+    fragile_by_start={} if fragile_by_start is None else fragile_by_start
+    def avoids_fragile(mint,index):
+        return not any((leg.get("pool"),leg.get("input")) in fragile_by_start.get(mint,set())
+                       for leg in routes[index]["legs"])
     for depth in range(retries_per_start):
         for mint in starts:
             if mint in captured_starts:
@@ -250,11 +254,13 @@ def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, 
                 if fresh:
                     options.append((fresh,i))
             if options:
-                # Preserve source graph order for equally novel alternatives.
-                return max(options,key=lambda x:(x[0],-x[1]))[1]
+                # Fresh authenticated directional fragility outranks ordinary
+                # novelty; preserve canonical ordering for equally novel choices.
+                return max(options,key=lambda x:(avoids_fragile(mint,x[1]),x[0],-x[1]))[1]
             # If genuine alternatives are absent, still try a different
             # route; never treat a repeated pool as proven unavailable.
-            fallback=next((i for i in indices if i not in attempted),None)
+            fallback=next((i for i in indices if i not in attempted and avoids_fragile(mint,i)),
+                          next((i for i in indices if i not in attempted),None))
             if fallback is not None:
                 return fallback
     # Preserve a fourth (or later) independent pool-path attempt for
@@ -324,16 +330,20 @@ def source_cliff_hints(fixture):
                 # shift, or unknown extension as absence of all liquidity.
                 # This only labels a captured MM prefix with no usable
                 # output, and never rejects the pool or its reverse side.
+                funded=observation.get("funded_bins")
+                gross=observation.get("gross_output_capacity")
+                exhausted=(funded==0 and gross=="0")
+                singleton=(funded==1 and gross=="1" and i<len(fixture["route_venues"])-1)
                 if (observation.get("status")=="SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY"
-                        and observation.get("funded_bins")==0
-                        and observation.get("gross_output_capacity")=="0"
+                        and (exhausted or singleton)
                         and observation.get("matching_orders_blocked") is False
                         and observation.get("walked_bins",0)>0
                         and observation.get("bitmap_path_stop_reason")=="BITMAP_COVERAGE_END"
                         and observation.get("coverage_status")=="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
                         and all(observation.get(k) is False for k in SAFE)):
                     hints.append({**observation,"leg_index":i,
-                        "status":"SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
+                        "status":("SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" if exhausted
+                                  else "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT"),
                         "total_protocol_liquidity_absent_proven":False})
             except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
                 errors.append({"leg_index":i,"error_class":type(exc).__name__})
@@ -413,6 +423,7 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
         for mint in starts)
     captured_starts=set()
     attempted=set()
+    fragile_by_start={}
     # For unsharded CI, try unserved mint starts first. Legacy shard paths
     # retain their original route modulo assignment.
     while True:
@@ -420,7 +431,7 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             break
         if shard_count==1 and target is not None:
             index=capture_attempt_order(graph["routes"],by_start,starts,
-                                        captured_starts,attempted)
+                                        captured_starts,attempted,fragile_by_start=fragile_by_start)
             if index is None:
                 break
             route=graph["routes"][index]
@@ -473,13 +484,17 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             # as a fallback. Do not add attempts for a mint with no
             # alternative, or apply this policy to an unsupported quote.
             mint=route["start_mint"]
-            empty_directions={(h.get("pool"),h.get("input_mint")) for h in hints
-                if h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT"}
-            independent_alternative=bool(empty_directions) and any(
-                ix not in attempted and not any(
-                    (leg.get("pool"),leg.get("input")) in empty_directions
-                    for leg in graph["routes"][ix]["legs"])
-                for ix in by_start[mint])
+            fragile_directions={(h.get("pool"),h.get("input_mint")) for h in hints
+                if h.get("status") in ("SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
+                                       "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT")
+                and isinstance(h.get("pool"),str) and isinstance(h.get("input_mint"),str)}
+            # Reorder only the remaining same-start queue: an alternative
+            # must avoid every freshly observed fragile direction. A reverse
+            # direction or a different pool is a new source hypothesis.
+            alternative_indices=[ix for ix in by_start[mint] if ix not in attempted
+                and not any((leg.get("pool"),leg.get("input")) in fragile_directions
+                            for leg in graph["routes"][ix]["legs"])]
+            independent_alternative=bool(fragile_directions and alternative_indices)
             # Avoid an unbounded sequence of cliff retries per starting
             # mint; ordinary capture coverage remains unrestricted by pool.
             prior_deferred=sum(r["mints"][0]==mint for r in deferred)
@@ -487,8 +502,17 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
                 entry["source_selection"]="CAPTURED_REDUNDANT_START_CLIFF_DEFERRED"
                 deferred.append(entry)
             elif independent_alternative and prior_deferred<1:
-                entry["source_selection"]="CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
+                entry["source_selection"]=("CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
+                    if any(h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" for h in hints)
+                    else "CAPTURED_SINGLE_DLMM_OUTPUT_ALTERNATIVE_DEFERRED")
                 deferred.append(entry)
+                fragile_by_start.setdefault(mint,set()).update(fragile_directions)
+                # Move genuine alternatives ahead of other unattempted
+                # routes without removing a candidate or claiming liquidity
+                # is absent outside the retained source window.
+                tried=[ix for ix in by_start[mint] if ix in attempted]
+                other=[ix for ix in by_start[mint] if ix not in attempted and ix not in alternative_indices]
+                by_start[mint]=tried+alternative_indices+other
             else:
                 entry["source_selection"]="CAPTURED_PRIMARY_CANDIDATE"
                 rows.append(entry)

@@ -309,6 +309,22 @@ class ThreeHopSourceCoverageTests(unittest.TestCase):
                        return_value=({**obs,field:value},[])):
                 self.assertEqual(source_cliff_hints(fixture),([],[]))
 
+    def test_singleton_intermediate_output_is_fragility_not_absence(self):
+        from arb.m5_three_hop_atomic_inventory import source_cliff_hints,SAFE
+        obs={"status":"SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY","funded_bins":1,
+             "gross_output_capacity":"1","matching_orders_blocked":False,"walked_bins":10,
+             "bitmap_path_stop_reason":"BITMAP_COVERAGE_END",
+             "coverage_status":"CAPTURED_DIRECTIONAL_WINDOW_LIMIT",**SAFE}
+        with patch("arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",return_value=(obs,[])):
+            hints,errors=source_cliff_hints({"route_venues":["meteora_dlmm","raydium_cpmm"]})
+            self.assertEqual(errors,[])
+            self.assertEqual(hints[0]["status"],"SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT")
+            self.assertFalse(hints[0]["total_protocol_liquidity_absent_proven"])
+            self.assertEqual(source_cliff_hints({"route_venues":["raydium_cpmm","meteora_dlmm"]}),([],[]))
+        with patch("arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",
+                   return_value=({**obs,"matching_orders_blocked":True},[])):
+            self.assertEqual(source_cliff_hints({"route_venues":["meteora_dlmm","raydium_cpmm"]}),([],[]))
+
     def test_cliff_fallback_cannot_invent_capture_or_change_identity(self):
         from arb.m5_three_hop_atomic_inventory import capture_selection
         a={"id":"3H-01","source_status":"CAPTURED"}
