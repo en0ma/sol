@@ -288,6 +288,22 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     missing=[address for address,value in zip(addresses,values)
              if value is None and address in required_addresses]
     if missing:
+        # Replan only when a missing directional DLMM PDA is actually no
+        # longer part of the independently derived contextual bitmap path.
+        # The outer cache refresh discards the complete failed snapshot.
+        from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,initialized_bitmap_path
+        available={a:v for a,v in zip(addresses,values) if isinstance(v,dict)}
+        for leg,proof in zip(legs,evidence):
+            direction=proof["auxiliary"].get("directional_bin_source")
+            if (leg["venue"]!="meteora_dlmm" or not isinstance(direction,dict)
+                    or direction.get("mode")!=BITMAP_PATH_MODE
+                    or not set(missing)&set(direction.get("bin_arrays",[]))
+                    or leg["pool"] not in available):
+                continue
+            plan=initialized_bitmap_path(leg["pool"],available,
+                input_is_x=direction["input_is_x"],max_arrays=direction["max_arrays_checked"])
+            if any(direction.get(k)!=v for k,v in plan.items()):
+                raise ValueError("DLMM initialized bitmap path changed across source snapshot")
         # An absent source account is not an offline permission to fabricate
         # it. Preserve bounded identities and roles for reproducible triage.
         roles={}

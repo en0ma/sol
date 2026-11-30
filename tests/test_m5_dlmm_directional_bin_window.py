@@ -171,6 +171,29 @@ class InitializedBitmapPathTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_directional_bin_snapshot(self.pool,proof,{self.pool:account})
 
+    def test_missing_initialized_array_replans_only_on_changed_bitmap(self):
+        from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
+        first=self.pool_account(-5,[-20])
+        next_pool=self.pool_account(-5,[-30])
+        old={"value":[first,None]}
+        missing={"context":{"slot":42},"value":[None]}
+        fresh={"value":[next_pool,None]}
+        array={"context":{"slot":44},"value":[self.source(-30)]}
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=[old,missing,fresh,array]) as rpc:
+            proof=inspect_initialized_bitmap_path("http://127.0.0.1:8899",self.pool,input_is_x=True)
+            self.assertEqual(proof["initialized_indexes"],[-30])
+            self.assertEqual(proof["source_context_slot"],44)
+            self.assertEqual(rpc.call_count,4)
+            self.assertTrue(verify_directional_bin_snapshot(self.pool,proof,{
+                self.pool:next_pool,bin_array_pda(self.pool,-30):self.source(-30)}))
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=[old,missing,old]) as rpc:
+            with self.assertRaisesRegex(ValueError,"unchanged path"):
+                inspect_initialized_bitmap_path("http://127.0.0.1:8899",self.pool,input_is_x=True)
+            self.assertEqual(rpc.call_count,3)
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=[old,missing,fresh,missing]):
+            with self.assertRaisesRegex(ValueError,"after path refresh"):
+                inspect_initialized_bitmap_path("http://127.0.0.1:8899",self.pool,input_is_x=True)
+
     def test_truncated_initialized_array_rejected(self):
         from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
         account=self.pool_account(-5,[-20])

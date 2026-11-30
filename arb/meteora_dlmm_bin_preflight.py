@@ -242,23 +242,43 @@ def _authenticated_bitmap_array(pool,index,address,account):
 def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
     require_loopback_rpc(rpc)
     ext=bitmap_extension_pda(pool)
-    response=call(rpc,"getMultipleAccounts",[[pool,ext],
-        {"encoding":"base64","commitment":"confirmed"}])
-    values=response.get("value")
-    if not isinstance(values,list) or len(values)!=2:
-        raise ValueError("incomplete DLMM pool/bitmap source read")
-    accounts={pool:values[0]}
-    if values[1] is not None:
-        accounts[ext]=values[1]
-    plan=initialized_bitmap_path(pool,accounts,input_is_x=input_is_x,max_arrays=max_arrays)
+    def read_plan():
+        response=call(rpc,"getMultipleAccounts",[[pool,ext],
+            {"encoding":"base64","commitment":"confirmed"}])
+        values=response.get("value")
+        if not isinstance(values,list) or len(values)!=2:
+            raise ValueError("incomplete DLMM pool/bitmap source read")
+        accounts={pool:values[0]}
+        if values[1] is not None:
+            accounts[ext]=values[1]
+        return initialized_bitmap_path(pool,accounts,input_is_x=input_is_x,max_arrays=max_arrays)
+    def read_arrays(plan):
+        indexes=plan["initialized_indexes"]
+        addresses=[bin_array_pda(pool,i) for i in indexes]
+        response=call(rpc,"getMultipleAccounts",[addresses,
+            {"encoding":"base64","commitment":"confirmed"}])
+        values=response.get("value");slot=response.get("context",{}).get("slot")
+        if (not isinstance(values,list) or len(values)!=len(addresses)
+                or type(slot) is not int or slot<0):
+            raise ValueError("incomplete DLMM initialized array source read")
+        # Malformed present accounts never trigger recovery.
+        for i,a,v in zip(indexes,addresses,values):
+            if v is not None:
+                _authenticated_bitmap_array(pool,i,a,v)
+        return addresses,values,slot
+    plan=read_plan()
+    addresses,values,slot=read_arrays(plan)
+    if any(v is None for v in values):
+        # A set bitmap bit followed by a null PDA can be a race, not proof
+        # of emptiness. Only a changed authenticated plan permits one retry.
+        refreshed=read_plan()
+        if refreshed==plan:
+            raise ValueError("DLMM initialized bitmap array missing with unchanged path")
+        plan=refreshed
+        addresses,values,slot=read_arrays(plan)
+        if any(v is None for v in values):
+            raise ValueError("DLMM initialized bitmap array missing after path refresh")
     indexes=plan["initialized_indexes"]
-    addresses=[bin_array_pda(pool,i) for i in indexes]
-    response=call(rpc,"getMultipleAccounts",[addresses,
-        {"encoding":"base64","commitment":"confirmed"}])
-    values=response.get("value");slot=response.get("context",{}).get("slot")
-    if (not isinstance(values,list) or len(values)!=len(addresses)
-            or type(slot) is not int or slot<0):
-        raise ValueError("incomplete DLMM initialized array source read")
     observations=[_authenticated_bitmap_array(pool,i,a,v)
                   for i,a,v in zip(indexes,addresses,values)]
     return {**plan,"pool":pool,"source_context_slot":slot,
