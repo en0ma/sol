@@ -162,13 +162,15 @@ def compare_directional_scenarios(envelope,signed_output):
         "protocol_exact_verified":False,**SAFE}
 
 
-def selected_directional_model(envelope):
+def selected_directional_model(envelope,*,allow_non_wsol_flat=False):
     """Preselect a research model without observing the execution output.
 
     Limited to ordinary canonical WSOL and creator-free noncanonical WSOL
     flat-fee configurations tested in isolated execution. Do not infer other pool modes or choose the closest model
     after observing signed output. Budget residue blocks full-input chaining.
     """
+    if type(allow_non_wsol_flat) is not bool:
+        raise ValueError("explicit non-WSOL flat-fee research policy required")
     if not isinstance(envelope,dict) or envelope.get("fee_mode_selected_from_source") is not True:
         return None
     if (envelope.get("status")!="PUMPSWAP_SOURCE_FEE_TIER_SCENARIOS_NOT_EXHAUSTIVE"
@@ -179,8 +181,17 @@ def selected_directional_model(envelope):
     ordinary_flat=(tier.get("status")=="PUMP_NONCANONICAL_SOURCE_FLAT_FEE"
         and tier.get("ordinary_creator_free_wsol_mode") is True
         and (tier.get("fees") or {}).get("creator_fee_bps")==0)
-    if (not (canonical or ordinary_flat) or tier.get("quote_asset")!="WSOL"
+    experimental_flat=(allow_non_wsol_flat
+        and tier.get("status")=="PUMP_NONCANONICAL_SOURCE_FLAT_FEE"
+        and tier.get("quote_asset")=="OTHER"
+        and tier.get("ordinary_creator_free_non_wsol_mode") is True
+        and tier.get("tier_selected") is True
+        and (tier.get("fees") or {}).get("creator_fee_bps")==0)
+    if (not (((canonical or ordinary_flat) and tier.get("quote_asset")=="WSOL") or experimental_flat)
             or tier.get("source_tier_account_authenticated") is not True):
+        return None
+    if experimental_flat and (any(tier.get(k) is not False for k in (*SAFE,"protocol_exact_verified",
+            "onchain_fee_rounding_parity_verified")) or tier.get("ordinary_creator_free_wsol_mode") is not False):
         return None
     fees=tier.get("fees")
     if (not isinstance(fees,dict) or set(fees)!={"lp_fee_bps","protocol_fee_bps","creator_fee_bps"}
@@ -207,6 +218,8 @@ def selected_directional_model(envelope):
             "output_mint":envelope["output_mint"],"amount_in":envelope["amount_in"],
             "fee_components_bps":tier["fees"],"fee_quote_base_units":result["fee_quote_base_units"],
             "source_fee_selection_status":tier["status"],
+            **({"experimental_non_wsol_flat_model":True,
+                "ordinary_economic_ranking_allowed":False} if experimental_flat else {}),
             "protocol_exact_verified":False,"effective_fee_verified":False,**SAFE}
 
 

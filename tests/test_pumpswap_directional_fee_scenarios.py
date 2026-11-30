@@ -41,4 +41,30 @@ class DirectionalFeeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             directional_quote_scenarios(amount_in=100,base_reserve=1000,quote_reserve=2000,
                 quote_spendable=1000,from_base=False,component_fee_bps=[10000,0,0])
+
+    def test_non_wsol_creator_free_flat_requires_explicit_experimental_policy(self):
+        from arb.pumpswap_source_fee_envelope import selected_directional_model,SAFE
+        fees={"lp_fee_bps":20,"protocol_fee_bps":5,"creator_fee_bps":0}
+        tier={"status":"PUMP_NONCANONICAL_SOURCE_FLAT_FEE","tier_selected":True,
+            "quote_asset":"OTHER","ordinary_creator_free_wsol_mode":False,
+            "ordinary_creator_free_non_wsol_mode":True,"fees":fees,
+            "source_tier_account_authenticated":True,"protocol_exact_verified":False,
+            "onchain_fee_rounding_parity_verified":False,**SAFE}
+        envelope={"status":"PUMPSWAP_SOURCE_FEE_TIER_SCENARIOS_NOT_EXHAUSTIVE",
+            "fee_mode_selected_from_source":True,"canonical_source_tier_selection":tier,
+            "pool":"P","source_slot":42,"input_mint":"A","output_mint":"B","amount_in":10000,
+            "direction":"SELL_BASE","candidates":[{"tier":"selected_onchain_source_tier",
+                "directional_fee_scenarios":directional_quote_scenarios(amount_in=10000,
+                    base_reserve=1000000,quote_reserve=2000000,quote_spendable=2000000,
+                    from_base=True,component_fee_bps=[20,5,0])}],**SAFE}
+        self.assertIsNone(selected_directional_model(envelope))
+        chosen=selected_directional_model(envelope,allow_non_wsol_flat=True)
+        self.assertTrue(chosen["experimental_non_wsol_flat_model"])
+        self.assertFalse(chosen["ordinary_economic_ranking_allowed"])
+        self.assertFalse(chosen["protocol_exact_verified"])
+        for key,value in (("ordinary_creator_free_non_wsol_mode",False),
+                ("source_tier_account_authenticated",False),("broadcast",True),
+                ("fees",{**fees,"creator_fee_bps":1})):
+            self.assertIsNone(selected_directional_model({**envelope,
+                "canonical_source_tier_selection":{**tier,key:value}},allow_non_wsol_flat=True))
 if __name__=="__main__":unittest.main()

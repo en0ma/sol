@@ -8,7 +8,8 @@ from arb.fixture_quote_execution_pipeline import extract_pool_states
 from arb.fixture_all_venue_signed_quotes import quote_leg
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 def source_model_output(fixture,row,index,current,observed_unix,result,*,
-                        allow_modeled_dlmm=False,allow_modeled_pumpswap=False):
+                        allow_modeled_dlmm=False,allow_modeled_pumpswap=False,
+                        allow_non_wsol_flat_pumpswap=False):
     """Resolve only the existing source-selected research models, never exactness.
 
     Shared by route chaining and same-fixture fee conversion. Callers still
@@ -42,7 +43,8 @@ def source_model_output(fixture,row,index,current,observed_unix,result,*,
     if (allow_modeled_pumpswap and row["venue"]=="pumpswap"
             and status=="NATIVE_QUOTE_SELECTED_FEE_MODE_NOT_EXACT"):
         from arb.pumpswap_source_fee_envelope import selected_directional_model
-        chosen=selected_directional_model(result.get("native_fee_envelope"))
+        chosen=selected_directional_model(result.get("native_fee_envelope"),
+            allow_non_wsol_flat=allow_non_wsol_flat_pumpswap)
         if chosen is not None:
             if (chosen["pool"]!=row["address"] or chosen["source_slot"]!=fixture["state_accounts_observed_slot"]
                     or chosen["input_mint"]!=mints[index] or chosen["output_mint"]!=mints[index+1]
@@ -53,11 +55,14 @@ def source_model_output(fixture,row,index,current,observed_unix,result,*,
     return status,next_amount,modeled
 
 def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=False,
-                   allow_modeled_pumpswap=False,pricing_clock_slot=None):
+                   allow_modeled_pumpswap=False,pricing_clock_slot=None,
+                   allow_non_wsol_flat_pumpswap=False):
     if pricing_clock_slot is not None and (type(pricing_clock_slot) is not int
             or not 0<pricing_clock_slot<2**64):
         raise ValueError("invalid explicit native pricing slot")
-    if type(allow_modeled_dlmm) is not bool or type(allow_modeled_pumpswap) is not bool:
+    if (type(allow_modeled_dlmm) is not bool or type(allow_modeled_pumpswap) is not bool
+            or type(allow_non_wsol_flat_pumpswap) is not bool
+            or (allow_non_wsol_flat_pumpswap and not allow_modeled_pumpswap)):
         raise ValueError("explicit modeled quote opt-in required")
     rows=extract_pool_states(fixture)
     if any(fixture.get(k) is not False for k in SAFE):
@@ -85,7 +90,8 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
         status,next_amount,modeled=source_model_output(
             fixture,row,index,current,observed_unix,result,
             allow_modeled_dlmm=allow_modeled_dlmm,
-            allow_modeled_pumpswap=allow_modeled_pumpswap)
+            allow_modeled_pumpswap=allow_modeled_pumpswap,
+            allow_non_wsol_flat_pumpswap=allow_non_wsol_flat_pumpswap)
         modeled_legs+=int(modeled)
         if status!="SOURCE_BOUND_INDICATIVE" and not modeled:
             return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED",
@@ -103,6 +109,11 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
                       "input_base_units":current,"output_base_units":next_amount,
                       "source_slot":result["source_slot"],"quote_status":status,
                       "uses_unverified_dynamic_fee_model":modeled})
+        if allow_non_wsol_flat_pumpswap and modeled and row["venue"]=="pumpswap":
+            from arb.pumpswap_source_fee_envelope import selected_directional_model
+            chosen=selected_directional_model(result.get("native_fee_envelope"),allow_non_wsol_flat=True)
+            if chosen is not None and chosen.get("experimental_non_wsol_flat_model") is True:
+                trace[-1]["experimental_non_wsol_flat_model"]=chosen
         if row["venue"]=="orca" and "orca_directional_coverage" in result:
             trace[-1]["orca_directional_coverage"]=result["orca_directional_coverage"]
         if row["venue"]=="orca" and "orca_sparse_source_coverage" in result:
@@ -125,7 +136,7 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
             "quoted_legs":trace,"signed_simulation_verified":False,
             "net_profit_verified":False,**SAFE}
 
-def compare_signed_time_models(fixture,receipt,core,source_model):
+def compare_signed_time_models(fixture,receipt,core,source_model,*,allow_non_wsol_flat_pumpswap=False):
     """Reprice actual signed leg inputs at both retained timestamps.
 
     Caller must already have independently audited the positive and negative
@@ -136,6 +147,9 @@ def compare_signed_time_models(fixture,receipt,core,source_model):
     from arb.meteora_dlmm_signed_event_audit import stable_execution_timestamp,stable_execution_clock
     from arb.source_snapshot_manifest import verify
     verify(fixture)
+    if (type(allow_non_wsol_flat_pumpswap) is not bool
+            or source_model.get("experimental_non_wsol_flat_pumpswap",False) is not allow_non_wsol_flat_pumpswap):
+        raise ValueError("signed comparison experimental quote policy differs")
     slot=fixture["state_accounts_observed_slot"]
     clock=source_model.get("pricing_clock")
     mints=fixture["route_mints"];venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
@@ -157,6 +171,7 @@ def compare_signed_time_models(fixture,receipt,core,source_model):
     evidence=receipt["recorded_n_leg_audit_evidence"]
     unix=stable_execution_timestamp(evidence)
     base={"source_slot":slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        **({"experimental_non_wsol_flat_pumpswap":True} if allow_non_wsol_flat_pumpswap else {}),
         "source_pricing_clock":clock,"execution_clock_before":evidence.get("positive_execution_clock_before"),
         "execution_clock_after":evidence.get("positive_execution_clock_after"),
         "execution_unix":unix,"signed_terminal":post[-1],"source_terminal":source_model.get("output_base_units"),
@@ -195,7 +210,8 @@ def compare_signed_time_models(fixture,receipt,core,source_model):
             if (q.get("pool")!=pools[i] or q.get("venue")!=venues[i] or q.get("source_slot")!=slot):
                 raise ValueError("signed time model quote source differs")
             status,output,modeled=source_model_output(fixture,row,i,amount,t,q,
-                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+                allow_non_wsol_flat_pumpswap=allow_non_wsol_flat_pumpswap)
             if status!="SOURCE_BOUND_INDICATIVE" and not modeled:
                 output=None
             elif type(output) is not int or not 0<output<2**64:
@@ -246,7 +262,8 @@ class _GridFeeScenario:
         return result
 
 
-def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
+def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None,
+                             allow_non_wsol_flat_pumpswap=False):
     """Bound the pre-sign estimate to the original, nonhydrated Clock bytes.
 
     A missing SDK, blocked venue or divergent Clock must not prevent a
@@ -256,6 +273,8 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
     from arb.source_snapshot_manifest import verify
     from arb.m5_signed_start_mint_economics import WSOL,source_native_fee_conversion
     verify(fixture)
+    if type(allow_non_wsol_flat_pumpswap) is not bool:
+        raise ValueError("explicit experimental quote policy required")
     if (_fee_scenario is not None and (type(_fee_scenario) is not _GridFeeScenario
             or _fee_scenario.fixture is not fixture)):
         raise ValueError("invalid grid-local fee scenario")
@@ -267,6 +286,8 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
         raise ValueError("closed source economic route required")
     clock=contextual_pricing_clock(fixture)
     base={"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE","input_base_units":amount_in,
+        **({"experimental_non_wsol_flat_pumpswap":True,"ordinary_economic_ranking_allowed":False}
+           if allow_non_wsol_flat_pumpswap else {}),
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],"start_mint":mints[0],
         "pricing_clock":clock,"output_base_units":None,"gross_delta":None,
@@ -280,7 +301,8 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
         chain=research_chain(fixture,amount_in=amount_in,
             observed_unix=clock["clock"]["unix_timestamp"],
             allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
-            pricing_clock_slot=clock["clock"]["slot"])
+            pricing_clock_slot=clock["clock"]["slot"],
+            allow_non_wsol_flat_pumpswap=allow_non_wsol_flat_pumpswap)
     except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
         return {**base,"reason":"NATIVE_ROUTE_MODEL_UNAVAILABLE","error_class":type(exc).__name__}
     if not isinstance(chain,dict) or any(chain.get(k) is not False for k in SAFE):
