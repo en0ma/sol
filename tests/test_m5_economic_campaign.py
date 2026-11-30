@@ -734,4 +734,17 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):audit_economic_fee_topology(wrong,parent)
         with self.assertRaises(ValueError):audit_economic_fee_topology({"id":"EC-00000"},parent)
 
+
+
+class ContextualEconomicReplayGuardTests(unittest.TestCase):
+    def test_replay_requires_local_isolation_before_loading_or_signing(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import signed_contextual_economic_replay
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":"remote"}),patch(
+                "arb.next_ten_signed_atomic_offline.run_four_to_six_venue") as runner:
+            with self.assertRaisesRegex(ValueError,"isolated offline"):
+                signed_contextual_economic_replay("http://127.0.0.1:8899",{}, {},1,
+                    model={},retain_receipt=lambda r:None)
+            runner.assert_not_called()
+
 if __name__=="__main__":unittest.main()

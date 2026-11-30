@@ -17,7 +17,12 @@ jobs:
   exact-clock-replay:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [original, optimized]
     env:
+      REPLAY_SIZE: ${{ matrix.size }}
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
       SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
@@ -75,7 +80,7 @@ jobs:
           from arb.dlmm_offline_clock import audit_contextual_replay_clock
           from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity,signed_net_economics
           from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
-          from arb.m5_economic_campaign import economic_size_plan,source_size_grid,rank_positive
+          from arb.m5_economic_campaign import economic_size_plan,source_size_grid,rank_positive,signed_contextual_economic_replay
           root=Path(os.environ["RUNNER_TEMP"])
           def pinned(path,digest):
               raw=path.read_bytes()
@@ -104,44 +109,43 @@ jobs:
           old_sensitivity=signed_priority_fee_sensitivity(f,old,old_core)
           (root/"original-sensitivity.json").write_text(json.dumps(old_sensitivity,indent=2)+"\n")
           plan,refinement=economic_size_plan(f,source_size_grid(f),optimize_positive=True)
-          model=contextual_economic_model(f,amount_in=amount)
-          assert model["output_base_units"]==10037424
-          assert model["estimated_net_delta"]==37079
+          original_model=contextual_economic_model(f,amount_in=amount)
           best=next(s for s in plan["samples"] if s["amount"]==plan["initial_signed_input"])
-          assert best["estimated_net"]>=37079
-          (root/"source-model.json").write_text(json.dumps({"model":model,"plan":plan,"refinement":refinement},indent=2)+"\n")
-          receipt=run_four_to_six_venue("http://127.0.0.1:8899",f,amount_in=amount,
-              ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
-          (root/"signed-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
-          core=audit_signed_core(receipt,f,row,amount)
-          clock=audit_contextual_replay_clock(f,receipt)
+          mode=os.environ["REPLAY_SIZE"]
+          selected=amount if mode=="original" else best["amount"]
+          model=contextual_economic_model(f,amount_in=selected)
+          old_comparison=compare_signed_time_models(f,old,old_core,original_model)
+          (root/"source-model.json").write_text(json.dumps({
+              "original_model":original_model,"original_signed_comparison":old_comparison,
+              "selected_model":model,"plan":plan,"refinement":refinement,"selected_amount":selected,
+              "mode":mode},indent=2)+"\n")
+          assert original_model["output_base_units"]==10037424,original_model
+          assert original_model["estimated_net_delta"]==37079,original_model
+          assert best["estimated_net"]>=37079,best
           seen=set()
           reserve_receipt_signatures(old,seen)
-          reserve_receipt_signatures(receipt,seen)
-          comparison=compare_signed_time_models(f,receipt,core,model)
-          sensitivity=signed_priority_fee_sensitivity(f,receipt,core)
-          economics=signed_net_economics(receipt,start_mint=row["start_mint"],source_slot=row["source_slot"],
-              fixture=f,observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
-          audit={"status":"PINNED_POSITIVE_ECONOMIC_CONTEXTUAL_REPLAY_RECHECKED",
-              "id":row["id"],"source_slot":row["source_slot"],"source_fixture_sha256":row["fixture_sha256"],
-              "baseline_run":46428596952,"clock_audit":clock,"comparison":comparison,
-              "economics":economics,"priority_fee_sensitivity":sensitivity,"original_priority_fee_sensitivity":old_sensitivity,
-              "original_and_replay_distinct_packets":len(seen),
-              "additional_peak_research_best_sample":best,
-              "additional_peak_best_signed":best["amount"]==amount,
-              "excluded_from_primary_inventory":True,
-              "fresh_source_capture":False,"net_profit_verified":False,
-              "actionable":False,"broadcast":False,"live_execution_approved":False}
+          def retain(receipt):
+              (root/"signed-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+          replay=signed_contextual_economic_replay("http://127.0.0.1:8899",f,row,selected,
+              model=model,retain_receipt=retain,prior_signatures=seen)
+          audit={**replay,"baseline_run":46428596952,"source_fixture_sha256":row["fixture_sha256"],
+              "original_priority_fee_sensitivity":old_sensitivity,
+              "additional_peak_research_best_sample":best,"replay_size":mode,
+              "additional_peak_best_signed":best["amount"]==selected}
           (root/"positive-replay-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
-          print(json.dumps(audit))
-          assert core["positive_post_balances"][-1]==10037424
-          assert comparison["all_execution_leg_outputs_match"] is True
-          assert economics["estimated_net_delta_start_mint_base_units"]==37079
+          print(json.dumps({"status":audit["status"],"amount":selected,
+              "terminal":replay["signed_core"]["positive_post_balances"][-1],
+              "source_terminal_matches":replay["source_terminal_matches"],
+              "signed_net":replay["signed_economics"]["estimated_net_delta_start_mint_base_units"]}))
+          assert replay["source_terminal_matches"] is True
+          assert replay["source_execution_time_comparison"]["all_execution_leg_outputs_match"] is True
+          assert replay["signed_economics"]["estimated_net_delta_start_mint_base_units"]==model["estimated_net_delta"]
+
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: m5-primary-327-positive-economic-replay
+          name: m5-primary-327-positive-economic-replay-${{ matrix.size }}
           path: |
             ${{ runner.temp }}/original-sensitivity.json
             ${{ runner.temp }}/source-model.json

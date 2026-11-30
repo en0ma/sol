@@ -1244,6 +1244,77 @@ def verify_economic_clock_selection(fixture,attempt,receipt):
     return claim
 
 
+def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
+                                       retain_receipt,prior_signatures=()):
+    """Replay one independently priced candidate at its retained Clock.
+
+    The caller supplies a durable receipt writer. Preserve the raw signed
+    receipt before verification, including rejected prefixes. No live RPC,
+    fallback clock, interpolated output, or claim of profitable execution.
+    """
+    import os
+    from arb.pumpswap_local_simulation import local_rpc_only
+    from arb.source_snapshot_manifest import verify
+    from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+    from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+    from arb.atomic_graph_coordinator import SignedPrefixFailure
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock,contextual_replay_target
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("economic contextual replay requires isolated offline fork")
+    if (not callable(retain_receipt) or type(amount) is not int or not 0<amount<2**64
+            or not isinstance(prior_signatures,(list,tuple,set,frozenset))
+            or any(not isinstance(x,str) or not x for x in prior_signatures)
+            or len(set(prior_signatures))!=len(prior_signatures)):
+        raise ValueError("invalid contextual economic replay parameters")
+    verify(fixture)
+    mints=fixture["route_mints"];pools=fixture["route_pool_addresses"];venues=fixture["route_venues"]
+    slot=fixture["state_accounts_observed_slot"];manifest=fixture["state_account_manifest_sha256"]
+    topology=[{"venue":v,"pool":p,"input":mints[i],"output":mints[i+1]}
+              for i,(v,p) in enumerate(zip(venues,pools))]
+    if (original["legs"]!=topology or original["source_slot"]!=slot
+            or original["manifest_sha256"]!=manifest or original["start_mint"]!=mints[0]
+            or original["hops"]!=len(pools) or any(original.get(k) is not False for k in SAFE)):
+        raise ValueError("contextual economic replay original source identity differs")
+    recomputed=contextual_economic_model(fixture,amount_in=amount)
+    if model!=recomputed:
+        raise ValueError("contextual economic replay native model differs on recomputation")
+    target=contextual_replay_target(fixture)
+    if (model.get("pricing_clock")!=target or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or type(model.get("estimated_net_delta")) is not int or model["estimated_net_delta"]<=0
+            or model.get("net_profit_verified") is not False
+            or any(model.get(k) is not False for k in SAFE)):
+        raise ValueError("contextual economic replay requires costed positive native source model")
+    try:
+        receipt=run_four_to_six_venue(rpc,fixture,amount_in=amount,
+            ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
+    except SignedPrefixFailure as exc:
+        retain_receipt(exc.packet)
+        raise
+    retain_receipt(receipt)
+    core=audit_signed_core(receipt,fixture,original,amount)
+    clock=audit_contextual_replay_clock(fixture,receipt)
+    seen=set(prior_signatures)
+    reserve_receipt_signatures(receipt,seen)
+    if len(seen)!=len(prior_signatures)+2:
+        raise ValueError("contextual economic replay signature coverage differs")
+    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    economics=signed_net_economics(receipt,start_mint=mints[0],source_slot=slot,
+        fixture=fixture,observed_unix=target["clock"]["unix_timestamp"])
+    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
+    matched=core["positive_post_balances"][-1]==model["output_base_units"]
+    return {"status":"CONTEXTUAL_SIGNED_ECONOMIC_REPLAY_RECHECKED",
+        "id":original["id"],"amount":amount,"source_slot":slot,"manifest_sha256":manifest,
+        "start_mint":mints[0],"source_model":model,"signed_core":core,"clock_audit":clock,
+        "source_execution_time_comparison":comparison,"signed_economics":economics,
+        "priority_fee_sensitivity":sensitivity,"source_terminal_matches":matched,
+        "distinct_prior_and_replay_packets":len(seen),"packet_signatures":sorted(seen),
+        "excluded_from_primary_inventory":True,"fresh_source_capture":False,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False):
     import os
