@@ -835,3 +835,45 @@ class PositiveExecutionSchedulingTests(unittest.TestCase):
         self.assertEqual(groups["groups"][0]["route_ids"],["0","1"])
         self.assertEqual(groups["groups"][0]["same_mint_alternatives"][0]["best_individual_modeled_net"],100)
         self.assertFalse(groups["aggregate_profit_computed"])
+
+
+class SharedDirectionalPreflightTests(unittest.TestCase):
+    def test_same_direction_single_flight_and_deep_copy(self):
+        from arb.m5_four_to_six_source_capture import SharedDirectionalPreflight
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        entered=Event();release=Event();calls=[]
+        cache=SharedDirectionalPreflight()
+        key=("orca","p","a","b")
+        def loader():
+            calls.append(1);entered.set()
+            if not release.wait(2):raise RuntimeError("test loader not released")
+            return ({"authenticated":True,"mints":["a","b"]},("p","a","b"),{"ticks":[1]})
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            first=ex.submit(cache.load,key,loader)
+            self.assertTrue(entered.wait(2))
+            second=ex.submit(cache.load,key,loader)
+            release.set()
+            a,b=first.result(),second.result()
+        a[2]["ticks"].append(2)
+        self.assertEqual(b[2]["ticks"],[1])
+        self.assertEqual(len(calls),1)
+        self.assertEqual(cache.statistics()["cache_hits"],1)
+        self.assertTrue(cache.invalidate(key))
+        self.assertFalse(cache.available(key))
+    def test_ttl_capacity_and_failed_load_not_cached(self):
+        from arb.m5_four_to_six_source_capture import SharedDirectionalPreflight
+        clock=[0]
+        cache=SharedDirectionalPreflight(ttl_seconds=1,capacity=1,now=lambda:clock[0])
+        def loader(k):
+            return ({"authenticated":True,"mints":list(k[2:4])},k[1:],{})
+        a=("orca","p","a","b");b=("orca","q","b","a")
+        cache.load(a,lambda:loader(a))
+        clock[0]=2
+        cache.load(a,lambda:loader(a))
+        cache.load(b,lambda:loader(b))
+        with self.assertRaises(ValueError):cache.load(a,lambda:None)
+        s=cache.statistics()
+        self.assertEqual((s["authenticated_loads"],s["expired_entries"],s["evicted_entries"],s["retained_entries"]),(3,1,1,1))
+        self.assertFalse(cache.available(a))
+        self.assertFalse(s["contextual_account_reads_reused"])

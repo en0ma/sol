@@ -25,6 +25,99 @@ def source_direction_cache_key(graph,leg):
     return key
 
 
+class SharedDirectionalPreflight:
+    """Bounded single-flight cache of preliminary directional account hints.
+
+    Every route still rereads all accounts at one contextual source slot and
+    reruns the existing owner/layout/bitmap/tick/vault checks. No captured
+    balances, price models, manifests or simulator state are cached here.
+    A stripe serializes loads/invalidation of a key without blocking all
+    other directions. Copy nested evidence so workers cannot mutate peers.
+    """
+    def __init__(self,*,ttl_seconds=90,capacity=256,now=None):
+        from threading import Lock
+        from collections import OrderedDict
+        import time
+        if (type(ttl_seconds) is not int or not 1<=ttl_seconds<=300
+                or type(capacity) is not int or not 1<=capacity<=2048
+                or (now is not None and not callable(now))):
+            raise ValueError("invalid shared preliminary cache bounds")
+        self.ttl=ttl_seconds
+        self.capacity=capacity
+        self.now=now or time.monotonic
+        self.entries=OrderedDict()
+        self.lock=Lock()
+        self.stripes=tuple(Lock() for _ in range(32))
+        self.hits=0;self.loads=0;self.expired=0;self.evicted=0;self.invalidated=0
+
+    def _stripe(self,key):
+        return self.stripes[hash(key)%len(self.stripes)]
+
+    def available(self,key):
+        with self.lock:
+            entry=self.entries.get(key)
+            return entry is not None and self.now()-entry[0]<self.ttl
+
+    def load(self,key,loader):
+        from copy import deepcopy
+        if not isinstance(key,tuple) or len(key) not in (4,5) or not callable(loader):
+            raise ValueError("invalid shared directional preflight key")
+        with self._stripe(key):
+            with self.lock:
+                entry=self.entries.get(key)
+                if entry is not None:
+                    if self.now()-entry[0]<self.ttl:
+                        self.entries.move_to_end(key)
+                        self.hits+=1
+                        return deepcopy(entry[1])
+                    del self.entries[key]
+                    self.expired+=1
+            value=loader()
+            if (not isinstance(value,tuple) or len(value)!=3
+                    or not isinstance(value[0],dict) or value[0].get("authenticated") is not True
+                    or not isinstance(value[1],tuple) or not isinstance(value[2],dict)
+                    or set(value[0].get("mints",[]))!={key[2],key[3]}
+                    or not {key[1],key[2],key[3]}<=set(value[1])):
+                raise ValueError("shared preflight source direction identity differs")
+            retained=deepcopy(value)
+            with self.lock:
+                self.loads+=1
+                self.entries[key]=(self.now(),retained)
+                while len(self.entries)>self.capacity:
+                    self.entries.popitem(last=False)
+                    self.evicted+=1
+            return deepcopy(retained)
+
+    def invalidate(self,key):
+        with self._stripe(key):
+            with self.lock:
+                if key in self.entries:
+                    del self.entries[key]
+                    self.invalidated+=1
+                    return True
+                return False
+
+    def statistics(self):
+        with self.lock:
+            return {"policy":"SHARED_DIRECTIONAL_PREFLIGHT_TTL_SINGLE_FLIGHT_V1",
+                "ttl_seconds":self.ttl,"capacity":self.capacity,"retained_entries":len(self.entries),
+                "cache_hits":self.hits,"authenticated_loads":self.loads,"expired_entries":self.expired,
+                "evicted_entries":self.evicted,"invalidated_entries":self.invalidated,
+                "contextual_account_reads_reused":False,**SAFE}
+
+
+def load_directional_preflight(rpc,graph,leg,venue_cache,shared_preflight):
+    key=source_direction_cache_key(graph,leg)
+    if shared_preflight is not None:
+        return shared_preflight.load(key,lambda:source_leg_preflight(rpc,graph,leg))
+    cached=venue_cache.get(key) if venue_cache is not None else None
+    if cached is None:
+        cached=source_leg_preflight(rpc,graph,leg)
+        if venue_cache is not None:
+            venue_cache[key]=cached
+    return cached
+
+
 # Only explicit context drift errors can trigger a fresh read. Malformed
 # bytes, wrong owners, missing required accounts, unsafe flags and RPC
 # transport errors remain ordinary failed captures.
@@ -50,7 +143,11 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
         raise ValueError("invalid source capture cache refresh inventory")
     keys=[source_direction_cache_key(graph,leg)
           for leg in graph["routes"][route_index]["legs"]]
-    cached_before=[key for key in keys if key in venue_cache]
+    shared=options.get("shared_preflight")
+    if shared is not None and not isinstance(shared,SharedDirectionalPreflight):
+        raise ValueError("invalid shared source preliminary cache")
+    cached_before=[key for key in keys if key in venue_cache or
+                   (shared is not None and shared.available(key))]
     refresh_evidence.update({"status":"NO_CONTEXT_REFRESH",
         "cached_route_directions_before_capture":len(cached_before),
         "fresh_capture_attempted":False,"fresh_capture_succeeded":False,
@@ -59,16 +156,18 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
         return capture_fn(rpc,graph,route_index,output,
                           venue_cache=venue_cache,**options)
     except ValueError as exc:
-        if not cached_before or str(exc) not in CACHE_CONTEXT_DRIFT:
+        if (not cached_before and shared is None) or str(exc) not in CACHE_CONTEXT_DRIFT:
             raise
         # Refresh every cached direction in this route, including entries
         # populated by the failed attempt. Other routes and reverse
         # directions retain their independent cache entries.
         removed=0
         for key in keys:
-            if key in venue_cache:
+            local_removed=key in venue_cache
+            if local_removed:
                 del venue_cache[key]
-                removed+=1
+            shared_removed=shared.invalidate(key) if shared is not None else False
+            removed+=int(local_removed or shared_removed)
         refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_ATTEMPTED",
             initial_diagnostic=str(exc),fresh_capture_attempted=True,
             invalidated_route_directions=removed)
@@ -80,6 +179,8 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
         # to subsequent routes.
         for key in keys:
             venue_cache.pop(key,None)
+            if shared is not None:
+                shared.invalidate(key)
         refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_BLOCKED",
             fresh_diagnostic=str(exc)[:400])
         raise
@@ -176,7 +277,7 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
 
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
-            capture_context_clock=False,allow_sparse_orca=False):
+            capture_context_clock=False,allow_sparse_orca=False,shared_preflight=None):
     local_rpc_only(rpc)
     if type(capture_context_clock) is not bool or type(allow_sparse_orca) is not bool:
         raise ValueError("explicit contextual Clock capture option required")
@@ -195,6 +296,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         raise ValueError("two to six source hops required")
     if venue_cache is not None and not isinstance(venue_cache,dict):
         raise ValueError("source venue cache must be a per-fork mapping")
+    if shared_preflight is not None and not isinstance(shared_preflight,SharedDirectionalPreflight):
+        raise ValueError("invalid shared source preliminary cache")
     current=route.get("start_mint")
     mints=[current]
     addresses=[]
@@ -207,14 +310,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source graph mint/venue continuity absent")
         # Account evidence can be direction-specific (notably Orca tick arrays).
         # Never reuse a pool's forward evidence for its reverse swap.
-        cache_key=source_direction_cache_key(graph,leg)
-        cached=venue_cache.get(cache_key) if venue_cache is not None else None
-        if cached is None:
-            proof,extra,aux=source_leg_preflight(rpc,graph,leg)
-            if venue_cache is not None:
-                venue_cache[cache_key]=(proof,extra,aux)
-        else:
-            proof,extra,aux=cached
+        proof,extra,aux=load_directional_preflight(rpc,graph,leg,venue_cache,shared_preflight)
         if (proof.get("authenticated") is not True or
                 set(proof.get("mints",[]))!={current,leg["output"]}):
             raise ValueError("source pool reauthentication failed")
@@ -257,14 +353,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     # Preserve the signed route and Clock request even if no fee path fits.
     if clock_requested and mints[0]!=WSOL and "fee_conversion_path_candidates" in route:
         def load_fee_leg(leg):
-            key=source_direction_cache_key(graph,leg)
-            cached=venue_cache.get(key) if venue_cache is not None else None
-            if cached is None:
-                proof,extra,aux=source_leg_preflight(rpc,graph,leg)
-                if venue_cache is not None:
-                    venue_cache[key]=(proof,extra,aux)
-            else:
-                proof,extra,aux=cached
+            proof,extra,aux=load_directional_preflight(rpc,graph,leg,venue_cache,shared_preflight)
             if (proof.get("authenticated") is not True or
                     set(proof.get("mints",[]))!={leg["input"],leg["output"]}):
                 raise ValueError("fee-only source pool reauthentication failed")

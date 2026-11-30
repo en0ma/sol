@@ -1024,7 +1024,7 @@ def pricing_coverage(captured,rows):
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
-    from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
+    from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh,SharedDirectionalPreflight
     from arb.m5_seven_venue_route_scan import ORDER
     from arb.opportunity_graph import cycles
     from arb.pumpswap_local_simulation import local_rpc_only
@@ -1071,7 +1071,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
-    report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
+    shared_preflight=SharedDirectionalPreflight() if workers>1 else None
+    report["capture_schedule"]=("BOUNDED_ROLLING_WINDOW_SHARED_PREFLIGHT_V3" if shared_preflight is not None
+                                else "BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2")
     report["source_capture_checkpoint_interval"]=16
     capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
     def capture_one(i,cache):
@@ -1086,7 +1088,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
         try:
             refresh={}
             captured=capture_with_context_refresh(capture,rpc,graph,i,partial,
-                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True)
+                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True,
+                **({"shared_preflight":shared_preflight} if shared_preflight is not None else {}))
             raw=partial.read_bytes()
             fixture=json.loads(raw)
             row.update(status="SOURCE_CAPTURED",source_slot=captured["source_slot"],
@@ -1121,6 +1124,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
                 capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
                 checkpoint=len(report["routes"])
     report["capture_journal_sha256"]=hashlib.sha256(journal.read_bytes()).hexdigest()
+    if shared_preflight is not None:
+        report["shared_preflight_statistics"]=shared_preflight.statistics()
     validate_candidate_manifest(report,primary_rows)
     verify_capture_journal(root,report)
     capture_inventory_checkpoint(root,report,completed=True,elapsed=time.monotonic()-start)
@@ -1205,12 +1210,26 @@ def verify_capture_journal(root,source):
     if policy is None and claimed is None and not path.exists():
         return None
     if (policy not in ("BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT",
-                       "BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2")
+                       "BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2",
+                       "BOUNDED_ROLLING_WINDOW_SHARED_PREFLIGHT_V3")
             or type(source.get("capture_workers")) is not int
             or not 1<=source["capture_workers"]<=4
             or source.get("source_capture_checkpoint_interval")!=16
             or not isinstance(claimed,str) or len(claimed)!=64):
         raise ValueError("economic capture journal policy differs")
+    if policy=="BOUNDED_ROLLING_WINDOW_SHARED_PREFLIGHT_V3":
+        stats=source.get("shared_preflight_statistics")
+        keys=("cache_hits","authenticated_loads","expired_entries","evicted_entries","invalidated_entries","retained_entries")
+        if (not isinstance(stats,dict) or stats.get("policy")!="SHARED_DIRECTIONAL_PREFLIGHT_TTL_SINGLE_FLIGHT_V1"
+                or stats.get("contextual_account_reads_reused") is not False
+                or stats.get("ttl_seconds")!=90 or stats.get("capacity")!=256
+                or source["capture_workers"]<2 or any(stats.get(k) is not False for k in SAFE)
+                or any(type(stats.get(k)) is not int or stats[k]<0 for k in keys)
+                or stats["retained_entries"]>stats["capacity"]
+                or stats["authenticated_loads"]!=sum(stats[k] for k in keys[2:])):
+            raise ValueError("economic shared preliminary cache statistics differ")
+    elif "shared_preflight_statistics" in source:
+        raise ValueError("economic shared cache metadata lacks matching capture policy")
     raw=path.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=claimed:
         raise ValueError("economic capture journal digest mismatch")
