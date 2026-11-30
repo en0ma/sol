@@ -321,6 +321,31 @@ class ThreeHopSourceCoverageTests(unittest.TestCase):
             capture_selection([a],[a],target=2)
 
 
+class PrimaryClockScheduleTests(unittest.TestCase):
+    def test_source_slot_order_preserves_original_shard_and_detects_changed_fixture(self):
+        import hashlib,json,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from arb.m5_three_hop_atomic_inventory import primary_clock_execution_order
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            rows=[]
+            for i,slot in enumerate((30,10,20,10)):
+                raw=json.dumps({"state_accounts_observed_slot":slot}).encode()
+                name=str(i)+".json"
+                (root/name).write_bytes(raw)
+                rows.append({"id":str(i),"fixture":name,"source_status":"CAPTURED",
+                    "source_fixture_sha256":hashlib.sha256(raw).hexdigest()})
+            with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",
+                       side_effect=lambda f:{"clock":{"slot":f["state_accounts_observed_slot"]+1}}):
+                self.assertEqual([r["id"] for r in primary_clock_execution_order(root,rows)],
+                    ["1","3","2","0"])
+                self.assertEqual([r["id"] for r in rows],["0","1","2","3"])
+                (root/"1.json").write_text("{}")
+                with self.assertRaisesRegex(ValueError,"digest differs"):
+                    primary_clock_execution_order(root,rows)
+
+
 if __name__ == "__main__":
     unittest.main()
 

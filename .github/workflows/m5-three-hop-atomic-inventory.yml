@@ -351,7 +351,7 @@ jobs:
                             "dlmm_swap_activation_rejections":graph["source_swap_eligibility_rejection_count"],
                             "selection_policy":graph["three_hop_sample_policy"]}))
           PY
-          python3 -m arb.m5_three_hop_atomic_inventory --phase source --graph "$RUNNER_TEMP/triangles/graph.json" --directory "$RUNNER_TEMP/triangles" --source-target 140 --allow-sparse-orca --capture-context-clock
+          python3 -m arb.m5_three_hop_atomic_inventory --phase source --graph "$RUNNER_TEMP/triangles/graph.json" --directory "$RUNNER_TEMP/triangles" --source-target 140 --allow-sparse-orca --capture-context-clock --canonical-orca-tick-arrays
           python3 - <<'PY'
           import json,os
           from pathlib import Path
@@ -467,7 +467,7 @@ jobs:
           PY
       - name: Sign and simulate fourteen assigned routes and record verified receipts
         run: |
-          python3 -m arb.m5_three_hop_atomic_inventory --phase offline --directory "$RUNNER_TEMP/source-artifact/triangles" --amount 100000 --shard-index ${{ matrix.shard }} --shard-count 10
+          python3 -m arb.m5_three_hop_atomic_inventory --phase offline --directory "$RUNNER_TEMP/source-artifact/triangles" --amount 100000 --shard-index ${{ matrix.shard }} --shard-count 10 --contextual-clock-replay
           python3 - <<'PY'
           import json,os
           from pathlib import Path

@@ -384,8 +384,13 @@ def capture_selection(rows,deferred,*,target):
 
 
 def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, target=None,
-                   allow_sparse_orca=False,capture_context_clock=False):
+                   allow_sparse_orca=False,capture_context_clock=False,
+                   canonical_orca_tick_arrays=False):
     from arb.m5_four_to_six_source_capture import capture,capture_with_context_refresh
+    if type(canonical_orca_tick_arrays) is not bool or (canonical_orca_tick_arrays and not allow_sparse_orca):
+        raise ValueError("canonical Orca capture requires explicit sparse account policy")
+    if canonical_orca_tick_arrays:
+        graph={**graph,"canonical_orca_tick_arrays":True}
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=True)
     if graph.get("status")!="SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY":
@@ -1119,7 +1124,59 @@ def audit_rejected_retry_receipts(root,report):
     return seen
 
 
-def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
+PRIMARY_CLOCK_POLICY="ASCENDING_SOURCE_SLOT_CONTEXTUAL_REPLAY_WHEN_REACHABLE_V1"
+
+
+def primary_clock_execution_order(root,rows):
+    """Keep shard membership and persisted route order, execute by source slot."""
+    import hashlib
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    ranked=[]
+    for i,row in enumerate(rows):
+        if row["source_status"]!="CAPTURED":
+            continue
+        raw=(root/row["fixture"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=row["source_fixture_sha256"]:
+            raise ValueError("primary clock schedule fixture digest differs")
+        f=json.loads(raw)
+        source_slot=f["state_accounts_observed_slot"]
+        if type(source_slot) is not int or not 0<source_slot<2**64:
+            raise ValueError("invalid primary clock schedule source slot")
+        clock=contextual_pricing_clock(f)
+        target=clock["clock"]["slot"] if clock is not None else source_slot
+        ranked.append((target,i,row))
+    return [row for _,_,row in sorted(ranked,key=lambda x:x[:2])]
+
+
+def primary_clock_selection(fixture,before):
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.m5_economic_campaign import economic_clock_selection
+    clock=contextual_pricing_clock(fixture)
+    if clock is not None:
+        return economic_clock_selection(fixture,before)
+    if (not isinstance(before,dict) or type(before.get("slot")) is not int
+            or before["slot"]<0 or type(before.get("unix_timestamp")) is not int
+            or before["unix_timestamp"]<0):
+        raise ValueError("invalid offline primary Clock observation")
+    return {"policy":PRIMARY_CLOCK_POLICY,"source_pricing_clock":None,
+        "offline_before_selection":before,"use_contextual_replay":False,
+        "reason":"SOURCE_CONTEXTUAL_CLOCK_UNAVAILABLE","source_bank_reproduced":False,**SAFE}
+
+
+def verify_primary_clock_selection(fixture,attempt,receipt):
+    claim=attempt.get("clock_selection")
+    if not isinstance(claim,dict) or claim!=primary_clock_selection(fixture,claim.get("offline_before_selection")):
+        raise ValueError("primary clock selection differs on recheck")
+    if claim["source_pricing_clock"] is not None:
+        from arb.m5_economic_campaign import verify_economic_clock_selection
+        verify_economic_clock_selection(fixture,attempt,receipt)
+    elif "contextual_clock_replay" in receipt:
+        raise ValueError("unavailable source Clock cannot support contextual replay")
+    return claim
+
+
+def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1,
+                     contextual_clock=False):
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
     import os
@@ -1139,7 +1196,13 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
     report["shard_count"]=shard_count
     report["shard_cycle_count"]=len(report["routes"])
     report["requested_exact_input_base_units"]=amount
-    for row in report["routes"]:
+    if type(contextual_clock) is not bool:
+        raise ValueError("explicit primary contextual clock policy required")
+    execution_rows=primary_clock_execution_order(root,report["routes"]) if contextual_clock else report["routes"]
+    if contextual_clock:
+        report["primary_clock_policy"]=PRIMARY_CLOCK_POLICY
+        report["clock_execution_route_ids"]=[r["id"] for r in execution_rows]
+    for row in execution_rows:
         if row["source_status"]!="CAPTURED":
             continue
         row["atomic_build_status"]="BUILD_ATTEMPTED_NO_SIGNED_PACKET"
@@ -1148,7 +1211,8 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
         try:
             fixture=json.loads((root/row["fixture"]).read_text())
             from arb.dlmm_offline_clock import align_permissioned_dlmm_clock
-            row["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
+            if not contextual_clock:
+                row["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
             row["signed_exact_input_attempts"]=[]
             initial_amount=amount
             if fixture.get("contextual_source_clock") is not None:
@@ -1166,9 +1230,20 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1):
                         from arb.m5_source_indicative_route_chain import contextual_economic_model
                         attempt["pre_sign_source_economics"]=contextual_economic_model(
                             fixture,amount_in=exact_input)
+                    options={}
+                    if contextual_clock:
+                        from arb.next_ten_fork_pool_probe import source_clock
+                        selection=primary_clock_selection(fixture,source_clock(rpc))
+                        attempt["clock_selection"]=selection
+                        if selection["use_contextual_replay"]:
+                            options["contextual_clock_replay"]=True
+                        else:
+                            attempt["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
                     receipt=run_four_to_six_venue(
                         rpc,fixture,amount_in=exact_input,
-                        ephemeral_source_registry=True,retain_audit_evidence=True)
+                        ephemeral_source_registry=True,retain_audit_evidence=True,**options)
+                    if contextual_clock and receipt.get("signed_atomic_simulation_verified") is True:
+                        verify_primary_clock_selection(fixture,attempt,receipt)
                     error=recorded_positive_failure(receipt,fixture,exact_input)
                     if error is not None:
                         if amount_index==0:
@@ -1389,6 +1464,10 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
             or len(routes)!=expected_count or len({r["id"] for r in routes})!=len(routes)
             or (expected_ids is not None and [r["id"] for r in routes]!=expected_ids)):
         raise ValueError("invalid primary shard route coverage")
+    if report.get("primary_clock_policy") is not None:
+        if (report["primary_clock_policy"]!=PRIMARY_CLOCK_POLICY
+                or report.get("clock_execution_route_ids")!=[r["id"] for r in primary_clock_execution_order(root,routes)]):
+            raise ValueError("primary contextual clock execution schedule differs")
     size_rows=audit_primary_size_plans(root,report)
     fee_rows=[r.pop("fee_source_audit") for r in size_rows]
     size_by_id={r["id"]:r for r in size_rows}
@@ -1421,6 +1500,14 @@ def _audit_primary_inventory(directory,*,expected_count,expected_ids=None):
             "legs":[{"venue":v,"pool":p,"input":mints[i],"output":mints[i+1]}
                     for i,(v,p) in enumerate(zip(venues,pools))]}
         audit=audit_signed_core(receipt,fixture,source_row,amount)
+        if report.get("primary_clock_policy")==PRIMARY_CLOCK_POLICY:
+            chosen=[a for a in row["signed_exact_input_attempts"] if a["status"]=="RECEIPT_RETURNED"
+                    and a["amount_base_units"]==amount]
+            if len(chosen)!=1:
+                raise ValueError("primary accepted contextual clock attempt missing")
+            audit["clock_selection"]=verify_primary_clock_selection(fixture,chosen[0],receipt)
+        elif "contextual_clock_replay" in receipt:
+            raise ValueError("primary contextual receipt lacks execution policy")
         if row.get("source_size_plan") is not None:
             plan=row["source_size_plan"]
             first=row["signed_exact_input_attempts"][0]
@@ -1492,6 +1579,8 @@ def main():
     p.add_argument("--source-target",type=int,default=None)
     p.add_argument("--allow-sparse-orca",action="store_true")
     p.add_argument("--capture-context-clock",action="store_true")
+    p.add_argument("--canonical-orca-tick-arrays",action="store_true")
+    p.add_argument("--contextual-clock-replay",action="store_true")
     p.add_argument("--shard-index",type=int,default=0)
     p.add_argument("--shard-count",type=int,default=1)
     args=p.parse_args()
@@ -1500,12 +1589,14 @@ def main():
         result=source_capture(args.rpc,json.loads(Path(args.graph).read_text()),args.directory,
                               shard_index=args.shard_index,shard_count=args.shard_count,target=args.source_target,
                               allow_sparse_orca=args.allow_sparse_orca,
-                              capture_context_clock=args.capture_context_clock)
+                              capture_context_clock=args.capture_context_clock,
+                              canonical_orca_tick_arrays=args.canonical_orca_tick_arrays)
         print(json.dumps({"three_hop_capture_attempts":len(result),
                           "source_captured":sum(r["source_status"]=="CAPTURED" for r in result)}))
     else:
         r=offline_simulate(args.rpc,args.directory,amount=args.amount,
-                           shard_index=args.shard_index,shard_count=args.shard_count)
+                           shard_index=args.shard_index,shard_count=args.shard_count,
+                           contextual_clock=args.contextual_clock_replay)
         print(json.dumps({"cycle_count":r["cycle_count"],
                           "signed_builds":r.get("build_confirmed",0),
                           "verified_simulations":r.get("simulations_verified",0)}))
