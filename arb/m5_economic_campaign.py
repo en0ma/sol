@@ -1986,9 +1986,96 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
 
 
+ORCA_ROUNDED_CROSSING_POLICY="ARCHIVED_ORCA_ROUNDED_INITIALIZED_CROSSING_V1"
+
+
+def archived_orca_rounded_crossing_plan(source_directory,results_directory,audit_directory):
+    """Reprice genuine archived zero-output-crossing blockers, without ordinary ranking."""
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+    originals,report,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    rows=[];recovered=[];selected=[];blocked_samples=0;blocked_routes=0
+    for old in report["pricing_rows"]:
+        old_plan=old.get("size_plan") or {}
+        blocked=[sample for sample in old_plan.get("samples",[])
+            if (sample.get("blocked_native_prefix") or {}).get("blocked_venue")=="orca"
+            and sample["blocked_native_prefix"].get("native_reason")=="dust at tick crossing"]
+        if not blocked:
+            continue
+        blocked_samples+=len(blocked);blocked_routes+=1
+        original=originals[old["id"]];fixture=_fixture(Path(source_directory),original)
+        candidates=[]
+        with fixture_decode_scope(fixture):
+            for sample in blocked:
+                amount=sample["amount"]
+                prefix=sample["blocked_native_prefix"]
+                baseline=contextual_economic_model(fixture,amount_in=amount)
+                from arb.m5_source_indicative_route_chain import source_blocked_prefix_summary
+                if source_blocked_prefix_summary(fixture,baseline,amount)!=prefix:
+                    raise ValueError("archived Orca original blocked prefix changed")
+                model=contextual_economic_model(fixture,amount_in=amount,allow_orca_zero_output_crossings=True)
+                trace=(model.get("native_chain") or {}).get("quoted_legs",[])
+                crossings=[{"index":leg["index"],"pool":leg["pool"],"input":leg["input_base_units"],
+                    "output":leg["output_base_units"],"ticks":leg["experimental_orca_zero_output_crossings"]}
+                    for leg in trace if leg.get("experimental_orca_zero_output_crossings")]
+                if (model.get("source_slot")!=original["source_slot"]
+                        or model.get("manifest_sha256")!=original["manifest_sha256"]
+                        or model.get("input_base_units")!=amount
+                        or model.get("ordinary_economic_ranking_allowed") is not False
+                        or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+                    raise ValueError("experimental Orca model source binding differs")
+                complete=model.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                rows.append({"id":original["id"],"amount":amount,"complete":complete,
+                    "blocked_venue":model.get("blocked_venue"),"crossings":crossings,
+                    "output":model["output_base_units"],"gross":model["gross_delta"],"estimated_net":model["estimated_net_delta"],
+                    "net_profit_verified":False,**SAFE})
+                if not complete or not crossings:
+                    continue
+                if not any(leg["index"]==prefix["completed_legs"] and leg["pool"]==prefix["blocked_pool"]
+                           for leg in crossings):
+                    raise ValueError("experimental Orca crossing did not recover original blocked leg")
+                output=model["output_base_units"];gross=model["gross_delta"];cost=model["estimated_message_fee_base_units"]
+                net=model["estimated_net_delta"]
+                if (type(output) is not int or not 0<output<2**64 or gross!=output-amount
+                        or (cost is None and net is not None)
+                        or (cost is not None and (type(cost) is not int or cost<0 or net!=gross-cost))):
+                    raise ValueError("experimental Orca route economics invalid")
+                candidate={"id":original["id"],"hops":original["hops"],"source_slot":original["source_slot"],
+                    "start_mint":original["start_mint"],"manifest_sha256":original["manifest_sha256"],
+                    "fixture_sha256":original["fixture_sha256"],"amount":amount,"output":output,
+                    "gross":gross,"estimated_net":net,"crossings":crossings,
+                    "original_route_complete":any(v["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                        for v in old_plan["samples"]), "net_profit_verified":False,**SAFE}
+                recovered.append(candidate)
+                if type(net) is int or gross<=0:
+                    candidates.append(candidate)
+        if candidates:
+            # Compare only amounts of this exact starting mint and route.
+            # Unknown fees never substitute a zero fee in positive ranking.
+            best=min(candidates,key=lambda c:(c["estimated_net"] is None,
+                -(c["estimated_net"] if c["estimated_net"] is not None else c["gross"]),c["amount"]))
+            selected.append({**best,"control":"orca-"+best["id"],
+                "nonpositive":best["estimated_net"] is None or best["estimated_net"]<=0,
+                "uncosted_negative_gross":best["estimated_net"] is None,
+                "experimental_orca_zero_output_crossings":True})
+    return {"status":"ARCHIVED_ORCA_ROUNDED_CROSSING_RESEARCH_ONLY",
+        "policy":ORCA_ROUNDED_CROSSING_POLICY,"baseline_run":PUMP_FLAT_329_PINNED_RUN,
+        "baseline_artifact_digests":PUMP_FLAT_329_DIGESTS,"original_packets":sorted(prior),
+        "original_blocked_samples":blocked_samples,"original_blocked_routes":blocked_routes,
+        "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
+        "previously_unpriced_routes_recovered":len({r["id"] for r in recovered if not r["original_route_complete"]}),
+        "experimental_positive_net_samples":sum(type(r["estimated_net"]) is int and r["estimated_net"]>0 for r in recovered),
+        "pricing_rows":rows,"recovered":recovered,"selected":selected,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "ordinary_economic_ranking_allowed":False,"fresh_source_capture":False,"net_profit_verified":False,**SAFE}
+
+
 def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
     originals,_,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
-    if (plan.get("original_packets")!=sorted(prior)
+    from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
+    policy=plan.get("policy")
+    if (policy not in (DLMM_CAPACITY_REFINEMENT_POLICY,ORCA_ROUNDED_CROSSING_POLICY)
+            or plan.get("original_packets")!=sorted(prior)
             or plan.get("baseline_artifact_digests")!=PUMP_FLAT_329_DIGESTS
             or any(plan.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))):
         raise ValueError("DLMM archive control baseline differs")
@@ -1998,16 +2085,29 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
     selected=matches[0];original=originals[selected["id"]]
     fixture=_fixture(Path(source_directory),original)
     from arb.m5_source_indicative_route_chain import contextual_economic_model
-    model=contextual_economic_model(fixture,amount_in=selected["amount"])
+    orca_mode=policy==ORCA_ROUNDED_CROSSING_POLICY
+    model=contextual_economic_model(fixture,amount_in=selected["amount"],
+        **({"allow_orca_zero_output_crossings":True} if orca_mode else {}))
+    net=selected.get("estimated_net")
+    uncosted=orca_mode and selected.get("uncosted_negative_gross") is True
+    if orca_mode:
+        crossings=[{"index":leg["index"],"pool":leg["pool"],"input":leg["input_base_units"],
+            "output":leg["output_base_units"],"ticks":leg["experimental_orca_zero_output_crossings"]}
+            for leg in (model.get("native_chain") or {}).get("quoted_legs",[])
+            if leg.get("experimental_orca_zero_output_crossings")]
+        if (not crossings or selected.get("crossings")!=crossings
+                or selected.get("experimental_orca_zero_output_crossings") is not True
+                or model.get("ordinary_economic_ranking_allowed") is not False):
+            raise ValueError("experimental Orca selected crossing evidence differs")
     if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
             or model.get("source_slot")!=selected["source_slot"]
             or model.get("manifest_sha256")!=selected["manifest_sha256"]
             or model.get("output_base_units")!=selected["output"]
             or model.get("gross_delta")!=selected["gross"]
             or model.get("estimated_net_delta")!=selected["estimated_net"]
-            or type(selected.get("estimated_net")) is not int
-            or selected["nonpositive"] is not (selected["estimated_net"]<=0)
-            or (selected["nonpositive"] and original["hops"] not in (4,5,6))
+            or (uncosted and (net is not None or selected["gross"]>0 or selected["nonpositive"] is not True))
+            or (not uncosted and (type(net) is not int or selected["nonpositive"] is not (net<=0)))
+            or (not orca_mode and selected["nonpositive"] and original["hops"] not in (4,5,6))
             or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
         raise ValueError("DLMM archive selected model differs")
     return fixture,original,selected,model,prior
@@ -2033,7 +2133,8 @@ def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prio
     if len(seen)!=len(prior)+2:
         raise ValueError("DLMM archive control packet coverage differs")
     clock=audit_contextual_replay_clock(fixture,receipt)
-    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    comparison=compare_signed_time_models(fixture,receipt,core,model,
+        **({"allow_orca_zero_output_crossings":True} if selected.get("experimental_orca_zero_output_crossings") is True else {}))
     costs=signed_net_economics(receipt,start_mint=original["start_mint"],source_slot=original["source_slot"],
         fixture=fixture,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"])
     sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
@@ -2076,7 +2177,8 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
 
 
 def audit_archived_dlmm_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
-    rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory)
+    builder=archived_orca_rounded_crossing_plan if plan.get("policy")==ORCA_ROUNDED_CROSSING_POLICY else archived_dlmm_capacity_plan
+    rebuilt=builder(source_directory,results_directory,audit_directory)
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)
@@ -2110,7 +2212,8 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         rows.append(row)
     accepted=[r for r in rows if r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
     matched=[r for r in accepted if r["source_terminal_matches"] and r["comparison"]["all_execution_leg_outputs_match"] is True]
-    return {"status":"ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED",
+    return {"status":("ARCHIVED_ORCA_ROUNDED_CROSSING_PACKETS_INDEPENDENTLY_RECHECKED"
+            if plan.get("policy")==ORCA_ROUNDED_CROSSING_POLICY else "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),

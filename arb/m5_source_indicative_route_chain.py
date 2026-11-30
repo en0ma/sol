@@ -228,7 +228,9 @@ def compare_signed_time_models(fixture,receipt,core,source_model,*,allow_non_wso
                 raise ValueError("signed time model output invalid")
             sample[label]={"status":status,"output":output,
                 "delta":None if output is None else output-actual,
-                "modeled":modeled}
+                "modeled":modeled,
+                **({"experimental_orca_zero_output_crossings":q["experimental_orca_zero_output_crossings"]}
+                   if allow_orca_zero_output_crossings and q.get("experimental_orca_zero_output_crossings") else {})}
         samples.append(sample)
     complete=all(s["execution"]["output"] is not None for s in samples)
     return {**base,"status":"SIGNED_TIME_ONLY_NATIVE_LEG_COMPARISON",

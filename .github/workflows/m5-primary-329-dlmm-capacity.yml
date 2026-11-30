@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/m5-primary-329-dlmm-capacity.yml"
       - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/dlmm_offline_clock.py"
       - "arb/m5_source_indicative_route_chain.py"
       - "arb/m5_economic_campaign.py"
       - "arb/m5_signed_start_mint_economics.py"

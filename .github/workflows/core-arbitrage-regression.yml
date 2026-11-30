@@ -62,6 +62,7 @@ jobs:
             test_m5_directional_source_capture.py \
             test_adaptive_n_leg_cpi.py \
             test_orca_multitick_quote.py \
+            test_m5_orca_zero_output_crossing.py \
             test_m5_signed_start_mint_economics.py \
             test_m5_fee_conversion_paths.py \
             test_m5_fee_conversion_source.py \
