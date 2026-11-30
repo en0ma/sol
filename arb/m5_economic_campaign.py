@@ -1122,6 +1122,37 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
         "paid_fee_verified":False,"net_profit_verified":False,"independent_svm_replay":False,**SAFE}
 
 
+ECONOMIC_CLOCK_POLICY="CONTEXTUAL_CLOCK_WHEN_FORWARD_REACHABLE_V1"
+
+
+def economic_clock_selection(fixture,before):
+    from arb.dlmm_offline_clock import contextual_replay_target
+    target=contextual_replay_target(fixture)
+    if (not isinstance(before,dict) or type(before.get("slot")) is not int
+            or not 0<=before["slot"]<2**64 or type(before.get("unix_timestamp")) is not int
+            or before["unix_timestamp"]<0):
+        raise ValueError("economic offline Clock observation invalid")
+    reachable=before["slot"]<=target["clock"]["slot"]
+    return {"policy":ECONOMIC_CLOCK_POLICY,"source_pricing_clock":target,
+        "offline_before_selection":before,"use_contextual_replay":reachable,
+        "reason":"FORWARD_REACHABLE" if reachable else "OFFLINE_SLOT_ALREADY_AHEAD",
+        "source_bank_reproduced":False,**SAFE}
+
+
+def verify_economic_clock_selection(fixture,attempt,receipt):
+    claim=attempt.get("clock_selection")
+    if not isinstance(claim,dict) or claim!=economic_clock_selection(fixture,claim.get("offline_before_selection")):
+        raise ValueError("economic signed clock selection differs")
+    if claim["use_contextual_replay"]:
+        from arb.dlmm_offline_clock import audit_contextual_replay_clock
+        audit=audit_contextual_replay_clock(fixture,receipt)
+        if audit["source_pricing_clock"]!=claim["source_pricing_clock"]:
+            raise ValueError("economic signed clock replay target differs")
+    elif "contextual_clock_replay" in receipt:
+        raise ValueError("unexpected contextual replay evidence on nonaligned control")
+    return claim
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False):
     import os
@@ -1174,6 +1205,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
     if capture_journal is not None:
         report["capture_journal_audit"]=capture_journal
+    if historical is None:
+        report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
+    report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if historical is not None:
         report["historical_source_identity"]=historical
         if len(rows)!=len(captured):
@@ -1198,9 +1232,19 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         amount = candidate["amount"]
         attempt = {**candidate,"status":"SIGNED_PREPARATION_BLOCKED","net_profit_verified":False, **SAFE}
         try:
-            align_permissioned_dlmm_clock(rpc,f)
+            options={}
+            if historical is None:
+                from arb.next_ten_fork_pool_probe import source_clock
+                selection=economic_clock_selection(f,source_clock(rpc))
+                attempt["clock_selection"]=selection
+                if selection["use_contextual_replay"]:
+                    options["contextual_clock_replay"]=True
+            if not options:
+                align_permissioned_dlmm_clock(rpc,f)
+            # An attempted aligned replay that fails never silently retries
+            # using another clock; preserve its rejection or preparation error.
             receipt = run_four_to_six_venue(rpc,f,amount_in=amount,program_cache=program_cache,
-                ephemeral_source_registry=True,retain_audit_evidence=True)
+                ephemeral_source_registry=True,retain_audit_evidence=True,**options)
         except SignedPrefixFailure as exc:
             failure=audit_economic_prefix(exc.packet,f,r,amount)
             reserve_economic_rejected_signature(failure,seen|rejected_signatures,prefix_signatures)
@@ -1218,6 +1262,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 # A runner acceptance that fails this independent audit is a
                 # hard CI failure, not an ordinary candidate rejection.
                 audit = audit_signed_core(receipt,f,r,amount)
+                if historical is None:
+                    verify_economic_clock_selection(f,attempt,receipt)
                 reserve_receipt_signatures(receipt,seen)
                 if seen&(rejected_signatures|prefix_signatures):
                     raise ValueError("economic accepted packet reuses rejected signature")
@@ -1402,6 +1448,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise ValueError("economic invalid accepted attempt status")
         f=load_fixture(original)
         audit=audit_signed_core(receipt,f,original,candidate["amount"])
+        if report.get("economic_clock_policy")==ECONOMIC_CLOCK_POLICY:
+            verify_economic_clock_selection(f,attempt,receipt)
+        elif "clock_selection" in attempt or "contextual_clock_replay" in receipt:
+            raise ValueError("economic clock evidence lacks campaign policy")
         if audit!=attempt.get("audit"):
             raise ValueError("economic persisted signed audit differs")
         reserve_receipt_signatures(receipt,seen)
@@ -1417,6 +1467,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if reconciliation!=attempt.get("source_signed_model_reconciliation"):
             raise ValueError("economic signed source model reconciliation differs")
         sensitivity=None
+        if report.get("priority_sensitivity_policy")=="NATIVE_TOTAL_FEE_REPRICING_V1" and "priority_fee_sensitivity" not in attempt:
+            raise ValueError("economic signed priority sensitivity missing")
         if "priority_fee_sensitivity" in attempt:
             from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
             sensitivity=signed_priority_fee_sensitivity(f,receipt,audit)

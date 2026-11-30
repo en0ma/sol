@@ -174,6 +174,26 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual(len({r["start_mint"] for r in ordered[5:]}),3)
         self.assertNotEqual(ordered[2]["legs"][0]["venue"],ordered[0]["legs"][0]["venue"])
 
+    def test_economic_clock_selection_never_rewinds_and_requires_replay_evidence(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import economic_clock_selection,verify_economic_clock_selection
+        target={"clock":{"slot":100,"unix_timestamp":42},"source_slot":99,**SAFE}
+        with patch("arb.dlmm_offline_clock.contextual_replay_target",return_value=target),patch(
+                "arb.dlmm_offline_clock.audit_contextual_replay_clock",
+                return_value={"source_pricing_clock":target}) as audit:
+            f={}
+            forward=economic_clock_selection(f,{"slot":99,"unix_timestamp":100})
+            self.assertTrue(forward["use_contextual_replay"])
+            self.assertEqual(verify_economic_clock_selection(f,{"clock_selection":forward},{}),forward)
+            audit.assert_called_once()
+            ahead=economic_clock_selection(f,{"slot":101,"unix_timestamp":1})
+            self.assertFalse(ahead["use_contextual_replay"])
+            self.assertEqual(verify_economic_clock_selection(f,{"clock_selection":ahead},{}),ahead)
+            with self.assertRaisesRegex(ValueError,"unexpected contextual"):
+                verify_economic_clock_selection(f,{"clock_selection":ahead},{"contextual_clock_replay":{}})
+            with self.assertRaisesRegex(ValueError,"selection differs"):
+                verify_economic_clock_selection(f,{"clock_selection":{**ahead,"use_contextual_replay":True}},{})
+    
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):
