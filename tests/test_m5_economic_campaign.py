@@ -790,3 +790,28 @@ class FreshCoverageBindingTests(unittest.TestCase):
         both={**report,"rejected_prefix_packet_signatures":["c"]}
         with self.assertRaisesRegex(ValueError,"partition differs"):
             verified_economic_packet_partition(both,{**audit,**both})
+
+
+class FreshCoveragePartitionTests(unittest.TestCase):
+    def test_three_campaign_signature_partition(self):
+        from arb.m5_economic_campaign import audit_signature_partition
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        primary=[{"shard":i,"verified":1,"independently_audited":1,
+                  "distinct_packet_signatures":[f"a{i}",f"b{i}"],
+                  "distinct_rejected_retry_packet_signatures":[]} for i in range(10)]
+        economic={"status":"ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+            "independently_accepted":1,"packet_signatures":["e1","e2"],
+            "source_inventory_sha256":"s","offline_report_sha256":"r",
+            "independent_svm_replay":False,"net_profit_verified":False,**safe}
+        coverage={"status":"FRESH_LONG_HOP_COVERAGE_INDEPENDENTLY_RECHECKED",
+            "binding":{"source_inventory_sha256":"s","offline_report_sha256":"r"},
+            "independently_accepted":1,"packet_signatures":["c1","c2"],
+            "rejected_packet_signatures":["c3"],"rejected_prefix_packet_signatures":["c4"],
+            "distinct_new_packets":4,"excluded_from_primary_inventory":True,
+            "excluded_from_positive_economic_inventory":True,
+            "independent_svm_replay":False,"net_profit_verified":False,**safe}
+        result=audit_signature_partition(primary,economic,coverage)
+        self.assertEqual(result["distinct_audited_packet_count"],26)
+        self.assertEqual(result["fresh_long_hop_accepted_packet_count"],2)
+        with self.assertRaisesRegex(ValueError,"reuses primary"):
+            audit_signature_partition(primary,economic,{**coverage,"packet_signatures":["a0","c2"]})

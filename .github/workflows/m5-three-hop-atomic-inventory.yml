@@ -722,8 +722,129 @@ jobs:
           path: ${{ runner.temp }}/economic-results/economic-independent-audit.json
           if-no-files-found: error
 
+  fresh-long-hop-controls:
+    needs: [economic-independent-audit, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        hops: [4, 5, 6]
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      COVERAGE_HOPS: ${{ matrix.hops }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install pinned reference and isolated simulator
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p "$RUNNER_TEMP/fresh-coverage"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/fresh-coverage/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline coverage fork unavailable")
+          PY
+      - name: Run one fresh source-bound nonpositive long-hop control
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import run_fresh_coverage_control
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=run_fresh_coverage_control("http://127.0.0.1:8899",
+              root/"economic-campaign",root/"economic-results",root/"economic-audit",
+              root/"fresh-coverage",hops=int(os.environ["COVERAGE_HOPS"]))
+          print(json.dumps({k:v for k,v in report.items() if k!="replay"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fresh-coverage-${{ matrix.hops }}
+          path: ${{ runner.temp }}/fresh-coverage/
+          if-no-files-found: error
+
+  fresh-long-hop-independent-audit:
+    needs: [fresh-long-hop-controls, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fresh-coverage-*
+          path: ${{ runner.temp }}/fresh-coverage-results
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Independently recheck native models and signed coverage receipts
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_fresh_coverage_results
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=audit_fresh_coverage_results(root/"economic-campaign",root/"economic-results",
+              root/"economic-audit",root/"fresh-coverage-results")
+          (root/"fresh-long-hop-independent-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-fresh-long-hop-independent-audit
+          path: ${{ runner.temp }}/fresh-long-hop-independent-audit.json
+          if-no-files-found: error
+
   verify-cross-campaign-packet-partition:
-    needs: [economic-independent-audit, verify-global-simulation-coverage]
+    needs: [economic-independent-audit, verify-global-simulation-coverage, fresh-long-hop-independent-audit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -736,7 +857,11 @@ jobs:
         with:
           name: m5-economic-independent-audit
           path: ${{ runner.temp }}/economic-audit
-      - name: Reconcile disjoint primary and economic signatures
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-fresh-long-hop-independent-audit
+          path: ${{ runner.temp }}/fresh-coverage-audit
+      - name: Reconcile disjoint primary, economic and fresh coverage signatures
         run: |
           python3 - <<'PY'
           import json,os
@@ -745,7 +870,8 @@ jobs:
           root=Path(os.environ["RUNNER_TEMP"])
           reports=[json.loads(p.read_text()) for p in (root/"shard-metrics").glob("*/three-hop-shard-metrics.json")]
           economic=json.loads((root/"economic-audit/economic-independent-audit.json").read_text())
-          report=audit_signature_partition(reports,economic)
+          coverage=json.loads((root/"fresh-coverage-audit/fresh-long-hop-independent-audit.json").read_text())
+          report=audit_signature_partition(reports,economic,coverage)
           (root/"cross-campaign-packet-partition.json").write_text(json.dumps(report,indent=2)+"\n")
           print(json.dumps(report))
           PY

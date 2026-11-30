@@ -1505,6 +1505,167 @@ def selected_coverage_model(fixture,original,selected):
     return model
 
 
+def run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,*,hops):
+    """One independently selected nonpositive control in its own offline fork."""
+    from arb.atomic_graph_coordinator import SignedPrefixFailure
+    if type(hops) is not int or hops not in (4,5,6):
+        raise ValueError("invalid fresh long-hop coverage length")
+    originals,binding,report,seen=fresh_coverage_inputs(source_directory,results_directory,audit_directory)
+    root=Path(output);root.mkdir(parents=True,exist_ok=True)
+    _write(root/"binding.json",binding)
+    selected=next((r for r in binding["selection"]["selected"] if r["hops"]==hops),None)
+    result={"status":"NO_ELIGIBLE_COSTED_CONTROL","hops":hops,"selected":selected,
+            "receipt_sha256":None,"excluded_from_positive_economic_inventory":True,
+            "net_profit_verified":False,**SAFE}
+    if selected is None:
+        _write(root/"coverage-result.json",result)
+        return result
+    original=originals[selected["id"]]
+    fixture=pinned_coverage_fixture(source_directory,original,selected)
+    model=selected_coverage_model(fixture,original,selected)
+    _write(root/"source-model.json",model)
+    receipt_path=root/"signed-receipt.json"
+    if receipt_path.exists():
+        raise ValueError("fresh coverage output already contains a signed packet")
+    def retain(receipt):
+        if receipt_path.exists():
+            raise ValueError("multiple fresh coverage receipts for same control")
+        _write(receipt_path,receipt)
+    try:
+        replay=signed_contextual_economic_replay(rpc,fixture,original,selected["amount"],
+            model=model,retain_receipt=retain,prior_signatures=seen,nonpositive_coverage_control=True)
+    except SignedPrefixFailure as exc:
+        if not receipt_path.exists():
+            raise ValueError("fresh long-hop rejected prefix receipt not retained") from exc
+        raw=receipt_path.read_bytes();packet=json.loads(raw)
+        evidence=audit_economic_prefix(packet,fixture,original,selected["amount"])
+        if evidence["signature"] in seen:
+            raise ValueError("fresh long-hop prefix reuses original economic signature")
+        result.update(status="SIGNED_PREFIX_REJECTED",receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                      rejection=evidence)
+    except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
+        if not receipt_path.exists():
+            result.update(status="SIGNED_PREPARATION_BLOCKED",diagnostic=str(exc)[:450],error_class=type(exc).__name__)
+        else:
+            raw=receipt_path.read_bytes();receipt=json.loads(raw)
+            if receipt.get("signed_atomic_simulation_verified") is True and receipt.get("rollback_failure_case_verified") is True:
+                raise
+            evidence=audit_economic_rejected_packet(receipt,fixture,original,selected["amount"])
+            if evidence is not None and evidence["signature"] in seen:
+                raise ValueError("fresh long-hop rejection reuses original economic signature")
+            result.update(status="SIGNED_RECEIPT_NOT_ACCEPTED",receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                          rejection=evidence)
+    else:
+        result.update(status="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",
+            receipt_sha256=hashlib.sha256(receipt_path.read_bytes()).hexdigest(),replay=replay)
+    _write(root/"coverage-result.json",result)
+    return result
+
+
+def audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory):
+    """Recompute source model and every retained acceptance/rejection independently."""
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock
+    from arb.m5_source_indicative_route_chain import compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    originals,binding,report,prior=fresh_coverage_inputs(source_directory,results_directory,audit_directory)
+    root=Path(coverage_directory)
+    selected={r["hops"]:r for r in binding["selection"]["selected"]}
+    accepted=set();rejected=set();prefix=set();rows=[]
+    def reserve(signature,group):
+        if not isinstance(signature,str) or not signature or signature in prior|accepted|rejected|prefix:
+            raise ValueError("fresh long-hop duplicate audited signature")
+        group.add(signature)
+    for h in (4,5,6):
+        directory=root/("fresh-coverage-"+str(h))
+        if json.loads((directory/"binding.json").read_text())!=binding:
+            raise ValueError("fresh long-hop cross-job binding differs")
+        r=json.loads((directory/"coverage-result.json").read_text())
+        item=selected.get(h);status=r.get("status")
+        if (r.get("hops")!=h or r.get("selected")!=item
+                or r.get("excluded_from_positive_economic_inventory") is not True
+                or any(r.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+            raise ValueError("fresh long-hop result identity differs")
+        receipt_path=directory/"signed-receipt.json"
+        if item is None:
+            if status!="NO_ELIGIBLE_COSTED_CONTROL" or receipt_path.exists() or r.get("receipt_sha256") is not None:
+                raise ValueError("fresh long-hop missing eligibility promoted")
+            rows.append({"hops":h,"status":status,**SAFE})
+            continue
+        original=originals[item["id"]]
+        fixture=pinned_coverage_fixture(source_directory,original,item)
+        model=selected_coverage_model(fixture,original,item)
+        if json.loads((directory/"source-model.json").read_text())!=model:
+            raise ValueError("fresh long-hop source model differs")
+        row={"hops":h,"id":item["id"],"status":status,"source_slot":item["source_slot"],
+             "amount":item["amount"],"source_fixture_sha256":item["fixture_sha256"],**SAFE}
+        if status=="SIGNED_PREPARATION_BLOCKED":
+            if receipt_path.exists() or r.get("receipt_sha256") is not None or not isinstance(r.get("error_class"),str):
+                raise ValueError("fresh long-hop preparation block contains signed evidence")
+            rows.append({**row,"diagnostic":r.get("diagnostic")})
+            continue
+        raw=receipt_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=r.get("receipt_sha256"):
+            raise ValueError("fresh long-hop receipt digest differs")
+        packet=json.loads(raw)
+        row["receipt_sha256"]=r["receipt_sha256"]
+        if status=="SIGNED_PREFIX_REJECTED":
+            evidence=audit_economic_prefix(packet,fixture,original,item["amount"])
+            if evidence!=r.get("rejection"):
+                raise ValueError("fresh long-hop rejected prefix audit differs")
+            reserve(evidence["signature"],prefix)
+            row["rejection"]=evidence
+        elif status=="SIGNED_RECEIPT_NOT_ACCEPTED":
+            evidence=audit_economic_rejected_packet(packet,fixture,original,item["amount"])
+            if evidence!=r.get("rejection"):
+                raise ValueError("fresh long-hop rejected packet audit differs")
+            if evidence is not None:
+                reserve(evidence["signature"],rejected)
+            row["rejection"]=evidence
+        elif status=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED":
+            core=audit_signed_core(packet,fixture,original,item["amount"])
+            clock=audit_contextual_replay_clock(fixture,packet)
+            comparison=compare_signed_time_models(fixture,packet,core,model)
+            economics=signed_net_economics(packet,start_mint=original["start_mint"],
+                source_slot=original["source_slot"],fixture=fixture,
+                observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
+            sensitivity=signed_priority_fee_sensitivity(fixture,packet,core)
+            match=core["positive_post_balances"][-1]==model["output_base_units"]
+            replay=r["replay"]
+            if (replay.get("nonpositive_coverage_control") is not True
+                    or replay.get("excluded_from_positive_economic_inventory") is not True
+                    or any(replay.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+                raise ValueError("fresh long-hop replay promoted from control")
+            for key,value in (("source_model",model),("signed_core",core),("clock_audit",clock),
+                    ("source_execution_time_comparison",comparison),("signed_economics",economics),
+                    ("priority_fee_sensitivity",sensitivity),("source_terminal_matches",match)):
+                if replay.get(key)!=value:
+                    raise ValueError("fresh long-hop independent acceptance differs: "+key)
+            pair=set()
+            reserve_receipt_signatures(packet,pair)
+            for sig in pair:
+                reserve(sig,accepted)
+            if replay.get("packet_signatures")!=sorted(prior|pair):
+                raise ValueError("fresh long-hop original packet binding differs")
+            row.update(signed_terminal=core["positive_post_balances"][-1],source_terminal_matches=match,
+                execution_leg_matches=comparison["all_execution_leg_outputs_match"],
+                signed_economics=economics)
+        else:
+            raise ValueError("unsupported fresh long-hop result status")
+        rows.append(row)
+    count=sum(r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED" for r in rows)
+    if len(accepted)!=2*count:
+        raise ValueError("fresh long-hop accepted packet count differs")
+    return {"status":"FRESH_LONG_HOP_COVERAGE_INDEPENDENTLY_RECHECKED",
+        "binding":binding,"rows":rows,"independently_accepted":count,
+        "packet_signatures":sorted(accepted),"rejected_packet_signatures":sorted(rejected),
+        "rejected_prefix_packet_signatures":sorted(prefix),
+        "distinct_new_packets":len(accepted|rejected|prefix),
+        "source_terminal_matches":sum(r.get("source_terminal_matches") is True for r in rows),
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def pinned_327_coverage_inputs(source_directory,prior_directory):
     """Pin source and original complete economic report before selection."""
     root=Path(source_directory);prior=Path(prior_directory)
@@ -2062,7 +2223,7 @@ def compare_economic_replay(previous_raw,current_raw,current_audit):
         "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
-def audit_signature_partition(primary_reports,economic_audit):
+def audit_signature_partition(primary_reports,economic_audit,coverage_audit=None):
     """Keep independently audited primary and economic packet sets disjoint.
 
     This is a cross-artifact identity check, not another execution claim.
@@ -2103,6 +2264,31 @@ def audit_signature_partition(primary_reports,economic_audit):
         raise ValueError("economic accepted or rejected packet reuses rejected signature")
     if (economic|economic_rejected|economic_prefix)&(accepted|rejected|terminal|prefix):
         raise ValueError("economic packet reuses primary signature")
+    extra={}
+    all_packets=accepted|rejected|terminal|prefix|economic|economic_rejected|economic_prefix
+    if coverage_audit is not None:
+        if (coverage_audit.get("status")!="FRESH_LONG_HOP_COVERAGE_INDEPENDENTLY_RECHECKED"
+                or coverage_audit.get("excluded_from_primary_inventory") is not True
+                or coverage_audit.get("excluded_from_positive_economic_inventory") is not True
+                or any(coverage_audit.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))
+                or coverage_audit.get("binding",{}).get("offline_report_sha256")!=economic_audit.get("offline_report_sha256")
+                or coverage_audit.get("binding",{}).get("source_inventory_sha256")!=economic_audit.get("source_inventory_sha256")):
+            raise ValueError("fresh coverage independent audit binding differs")
+        count=coverage_audit.get("independently_accepted")
+        if type(count) is not int or not 0<=count<=3:
+            raise ValueError("invalid fresh coverage acceptance count")
+        ca=signatures(coverage_audit.get("packet_signatures"),2*count)
+        cr=signatures(coverage_audit.get("rejected_packet_signatures"))
+        cp=signatures(coverage_audit.get("rejected_prefix_packet_signatures"))
+        if ca&cr or (ca|cr)&cp or all_packets&(ca|cr|cp):
+            raise ValueError("fresh coverage packet reuses primary or economic signature")
+        if coverage_audit.get("distinct_new_packets")!=len(ca|cr|cp):
+            raise ValueError("fresh coverage packet partition count differs")
+        all_packets|=ca|cr|cp
+        extra={"fresh_long_hop_accepted_packet_count":len(ca),
+            "fresh_long_hop_rejected_packet_count":len(cr),
+            "fresh_long_hop_rejected_prefix_packet_count":len(cp),
+            "fresh_long_hop_controls_counted_separately":True}
     return {"status":"PRIMARY_AND_ECONOMIC_SIGNATURE_PARTITION_RECHECKED",
         "primary_accepted_packet_count":len(accepted),"primary_rejected_retry_packet_count":len(rejected),
         "primary_final_rejected_packet_count":len(terminal),
@@ -2110,6 +2296,6 @@ def audit_signature_partition(primary_reports,economic_audit):
         "economic_accepted_packet_count":len(economic),
         "economic_rejected_packet_count":len(economic_rejected),
         "economic_rejected_prefix_packet_count":len(economic_prefix),
-        "distinct_audited_packet_count":len(accepted|rejected|terminal|prefix|economic|economic_rejected|economic_prefix),
+        "distinct_audited_packet_count":len(all_packets),**extra,
         "primary_and_economic_routes_counted_separately":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
