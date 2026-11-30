@@ -115,6 +115,32 @@ def align_contextual_replay_clock(rpc,fixture):
         "source_bank_reproduced":False,"consensus_state_attested":False,**SAFE}
 
 
+def select_contextual_signing_clock(rpc,fixture,attempt,selector):
+    """Choose once from the actual paused signing Clock, not a pre-hydration read.
+
+    The N-leg runner owns the pause/resume lifetime. Selection must happen
+    after account hydration and runtime account preparation. A retry may
+    already be beyond the retained target: record that nonaligned scenario,
+    never rewind or silently retry after an alignment failure.
+    """
+    import os
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("contextual signing selection requires source-disconnected offline fork")
+    if not isinstance(attempt,dict) or "clock_selection" in attempt or not callable(selector):
+        raise ValueError("invalid or repeated contextual signing selection")
+    before=source_clock(rpc)
+    selection=selector(fixture,before)
+    if (not isinstance(selection,dict) or selection.get("offline_before_selection")!=before
+            or type(selection.get("use_contextual_replay")) is not bool
+            or any(selection.get(k) is not False for k in SAFE)):
+        raise ValueError("contextual signing selection not bound to actual Clock")
+    attempt["clock_selection"]=selection
+    if not selection["use_contextual_replay"]:
+        attempt["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
+    return selection["use_contextual_replay"]
+
+
 def audit_contextual_replay_clock(fixture,receipt):
     """Verify original Clock provenance and actual signed readbacks, not RPC authenticity."""
     from arb.meteora_dlmm_signed_event_audit import stable_execution_clock

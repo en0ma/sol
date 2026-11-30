@@ -1240,13 +1240,9 @@ def offline_simulate(rpc,directory,*,amount=100000,shard_index=0,shard_count=1,
                             fixture,amount_in=exact_input)
                     options={}
                     if contextual_clock:
-                        from arb.next_ten_fork_pool_probe import source_clock
-                        selection=primary_clock_selection(fixture,source_clock(rpc))
-                        attempt["clock_selection"]=selection
-                        if selection["use_contextual_replay"]:
-                            options["contextual_clock_replay"]=True
-                        else:
-                            attempt["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
+                        from arb.dlmm_offline_clock import select_contextual_signing_clock
+                        options["contextual_clock_selector"]=lambda: select_contextual_signing_clock(
+                            rpc,fixture,attempt,primary_clock_selection)
                     receipt=run_four_to_six_venue(
                         rpc,fixture,amount_in=exact_input,
                         ephemeral_source_registry=True,retain_audit_evidence=True,**options)

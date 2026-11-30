@@ -584,7 +584,7 @@ def run_three_venue(rpc,fixture,*,amount_in=100_000_000,program_cache=None):
 
 def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
                           ephemeral_source_registry=False,retain_audit_evidence=False,
-                          contextual_clock_replay=False):
+                          contextual_clock_replay=False,contextual_clock_selector=None):
     """Actually hydrate, construct, sign and simulate an authenticated 2–6-hop route.
 
     Reuse the existing 2–6-hop adaptive signer and independent CPI/rollback
@@ -594,6 +594,9 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
     from arb.atomic_graph_coordinator import simulate_adaptive_n_leg_offline,SignedPrefixFailure
     if type(contextual_clock_replay) is not bool or (contextual_clock_replay and not retain_audit_evidence):
         raise ValueError("contextual Clock replay requires retained signed audit evidence")
+    if contextual_clock_selector is not None and (not callable(contextual_clock_selector)
+            or contextual_clock_replay or not retain_audit_evidence):
+        raise ValueError("contextual Clock selector requires exclusive retained signing evidence")
     if contextual_clock_replay:
         from arb.dlmm_offline_clock import contextual_replay_target
         contextual_replay_target(fixture)
@@ -730,11 +733,15 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
     # the isolated signed positive and rollback negative packets are executed.
     # This is Surfpool's documented surfnet_pauseClock cheatcode, NOT a stubbed
     # account or a fabricated timestamp.
-    freeze_clock="orca" in venues or contextual_clock_replay
+    freeze_clock="orca" in venues or contextual_clock_replay or contextual_clock_selector is not None
     clock_replay=None
     if freeze_clock:
         call(rpc,"surfnet_pauseClock",[])
     try:
+        if contextual_clock_selector is not None:
+            contextual_clock_replay=contextual_clock_selector()
+            if type(contextual_clock_replay) is not bool:
+                raise ValueError("contextual signing selector must return a boolean")
         if contextual_clock_replay:
             from arb.dlmm_offline_clock import align_contextual_replay_clock
             clock_replay=align_contextual_replay_clock(rpc,fixture)

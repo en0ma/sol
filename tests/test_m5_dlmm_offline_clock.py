@@ -116,5 +116,38 @@ class ExplicitContextualClockReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"source-disconnected"):
                 align_contextual_replay_clock("http://127.0.0.1:8899",f)
 
+class SigningClockSelectionTests(unittest.TestCase):
+    def test_late_retry_clock_is_explicit_non_aligned_scenario(self):
+        from arb.dlmm_offline_clock import select_contextual_signing_clock
+        from arb.m5_economic_campaign import economic_clock_selection
+        f=fixture()
+        pricing={"clock":{"slot":201,"unix_timestamp":100}}
+        attempt={}
+        after_hydration={"slot":202,"unix_timestamp":101}
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
+                "arb.dlmm_offline_clock.contextual_replay_target",return_value=pricing),patch(
+                "arb.dlmm_offline_clock.source_clock",return_value=after_hydration),patch(
+                "arb.dlmm_offline_clock.align_permissioned_dlmm_clock",return_value={"status":"aligned"}) as align:
+            self.assertFalse(select_contextual_signing_clock("http://127.0.0.1:8899",f,attempt,economic_clock_selection))
+            self.assertEqual(attempt["clock_selection"]["offline_before_selection"],after_hydration)
+            self.assertEqual(attempt["clock_selection"]["reason"],"OFFLINE_SLOT_ALREADY_AHEAD")
+            align.assert_called_once_with("http://127.0.0.1:8899",f)
+            with self.assertRaisesRegex(ValueError,"repeated"):
+                select_contextual_signing_clock("http://127.0.0.1:8899",f,attempt,economic_clock_selection)
+
+    def test_reachable_signing_clock_keeps_strict_replay_and_no_fallback(self):
+        from arb.dlmm_offline_clock import select_contextual_signing_clock
+        from arb.m5_economic_campaign import economic_clock_selection
+        f=fixture()
+        pricing={"clock":{"slot":201,"unix_timestamp":100}}
+        attempt={}
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
+                "arb.dlmm_offline_clock.contextual_replay_target",return_value=pricing),patch(
+                "arb.dlmm_offline_clock.source_clock",return_value={"slot":200,"unix_timestamp":100}),patch(
+                "arb.dlmm_offline_clock.align_permissioned_dlmm_clock") as align:
+            self.assertTrue(select_contextual_signing_clock("http://127.0.0.1:8899",f,attempt,economic_clock_selection))
+            self.assertEqual(attempt["clock_selection"]["reason"],"FORWARD_REACHABLE")
+            align.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

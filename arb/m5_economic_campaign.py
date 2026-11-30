@@ -1853,12 +1853,10 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         try:
             options={}
             if historical is None:
-                from arb.next_ten_fork_pool_probe import source_clock
-                selection=economic_clock_selection(f,source_clock(rpc))
-                attempt["clock_selection"]=selection
-                if selection["use_contextual_replay"]:
-                    options["contextual_clock_replay"]=True
-            if not options:
+                from arb.dlmm_offline_clock import select_contextual_signing_clock
+                options["contextual_clock_selector"]=lambda: select_contextual_signing_clock(
+                    rpc,f,attempt,economic_clock_selection)
+            else:
                 align_permissioned_dlmm_clock(rpc,f)
             # An attempted aligned replay that fails never silently retries
             # using another clock; preserve its rejection or preparation error.
