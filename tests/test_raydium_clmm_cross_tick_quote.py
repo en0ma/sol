@@ -114,3 +114,45 @@ class RaydiumFeeOnOutputResearchModels(RaydiumCrossTickSourceNativeTests):
         with self.assertRaisesRegex(ValueError,"fee collection mode"):
             quote_across_initialized_ticks(
                 self.pool(),"mint0",1000,2500,self.ticks(),fee_on_input="output")
+
+
+class NativeRaydiumBoundaryTests(unittest.TestCase):
+    def test_raydium_tick_constants_and_boundary_order_rounding(self):
+        from arb.raydium_clmm_native_math import sqrt_price_at_tick,limit_order_exact_input
+        self.assertEqual(sqrt_price_at_tick(-443636),4295048016)
+        self.assertEqual(sqrt_price_at_tick(443636),79226673521066979257578248091)
+        self.assertEqual(sqrt_price_at_tick(0),Q)
+        r=limit_order_exact_input(100,Q,True,100000,True,50,20)
+        self.assertEqual((r["gross_input_base_units"],r["gross_output_base_units"]), (78,70))
+        self.assertEqual((r["partial_order_output"],r["open_order_output"]),(20,50))
+        r=limit_order_exact_input(100,Q,False,100000,False,50,20)
+        self.assertEqual((r["gross_input_base_units"],r["output_base_units"]),(70,63))
+    def test_limit_order_only_tick_matches_before_crossing(self):
+        state={"token_mint_0":"a","token_mint_1":"b","tick_current":0,"tick_spacing":1,
+               "sqrt_price_x64":Q,"liquidity":10**10}
+        ticks=[{"tick_index":0,"liquidity_net":0,"liquidity_gross":0,
+                "orders_amount":1000,"part_filled_orders_remaining":100},
+               {"tick_index":-10,"liquidity_net":0,"liquidity_gross":1}]
+        r=quote_across_initialized_ticks(state,"a",500,0,ticks,native_protocol_math=True)
+        self.assertEqual(r["amount_out"],500)
+        self.assertEqual(r["crossed_ticks"],0)
+        self.assertEqual(r["limit_order_matches"][0]["remaining_order_output"],600)
+        self.assertFalse(r["steps"][-1]["initialized_tick_crossed"])
+    def test_dynamic_fee_groups_and_source_decay(self):
+        from arb.raydium_clmm_native_math import DynamicFeeWalk,sqrt_price_at_tick
+        info={"filter_period":5,"decay_period":100,"reduction_factor":5000,
+              "dynamic_fee_control":1000,"max_volatility_accumulator":100000,
+              "tick_spacing_index_reference":-5,"volatility_reference":10000,
+              "volatility_accumulator":20000,"last_update_timestamp":100}
+        walk=DynamicFeeWalk(info,1,0,110)
+        self.assertEqual(walk.reference,10000)
+        self.assertEqual(walk.rate(1000),1001)
+        state={"token_mint_0":"a","token_mint_1":"b","tick_current":0,
+               "tick_spacing":1,"sqrt_price_x64":Q,"liquidity":10**10}
+        ticks=[{"tick_index":10,"liquidity_net":0,"liquidity_gross":10**10}]
+        r=quote_across_initialized_ticks(state,"b",2000000,1000,ticks,
+            native_protocol_math=True,dynamic_fee_info=info,observed_unix=110)
+        self.assertGreater(len(r["steps"]),1)
+        self.assertEqual(sum(s["gross_input_base_units"] for s in r["steps"]),2000000)
+        self.assertGreater(r["steps"][-1]["effective_fee_rate_ppm"],r["steps"][0]["effective_fee_rate_ppm"])
+        self.assertFalse(r["protocol_exact_verified"])

@@ -208,7 +208,7 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                 if start%(60*state["tick_spacing"])!=0:
                     raise ValueError("CLMM source tick array start is misaligned")
                 array_starts.append(start)
-                candidates.extend(initialized_ticks(raw,start,state["tick_spacing"]))
+                candidates.extend(initialized_ticks(raw,start,state["tick_spacing"],include_limit_orders=True))
             if not candidates:
                 raise ValueError("CLMM initialized source ticks unavailable")
             from arb.raydium_clmm import (
@@ -224,11 +224,14 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
             # bitmap rather than assuming an absent array is empty.
             pool_raw=base64.b64decode(fixture["accounts"][pool]["data"][0],validate=True)
             bitmap=pool_raw[POOL_BITMAP_OFFSET:POOL_BITMAP_OFFSET+POOL_BITMAP_BYTES]
+            from arb.raydium_clmm_native_math import dynamic_fee_info_from_pool
+            dynamic_fee=dynamic_fee_info_from_pool(pool_raw,state["tick_spacing"])
             native=quote_across_initialized_ticks(
                 {**state,"authenticated_tick_array_starts":array_starts},
                 leg["input_mint"],amount_in,fee,candidates,
                 max_crossings=32,fee_on_input=selected_fee_on_input,
-                default_bitmap_bytes=bitmap,extension_bitmap_bytes=extension_raw)
+                default_bitmap_bytes=bitmap,extension_bitmap_bytes=extension_raw,
+                native_protocol_math=True,dynamic_fee_info=dynamic_fee,observed_unix=observed_unix)
             q={**leg,"amount_in":amount_in,
                "amount_out":native["amount_out"],
                "snapshot_slot":row["snapshot_slot"]}
@@ -319,6 +322,10 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                 "clmm_bitmap_coverage":({"default_pool_bitmap_coverage_used":native["default_pool_bitmap_coverage_used"],
                     "bitmap_proven_empty_array_starts":native["bitmap_proven_empty_array_starts"]}
                     if v=="raydium_clmm" else None),
+                **({"clmm_native_order_matches":native["limit_order_matches"]}
+                   if v=="raydium_clmm" and "limit_order_matches" in native else {}),
+                **({"clmm_dynamic_fee_walk":native["dynamic_fee_walk"]}
+                   if v=="raydium_clmm" and "dynamic_fee_walk" in native else {}),
                 "source_fee_mode_scenario":(
                     "OUTPUT_COUNTERFACTUAL" if native_mode_scenario
                     else "SOURCE_POOL_FEE_ON_ENUM"),

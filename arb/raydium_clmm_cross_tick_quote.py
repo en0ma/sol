@@ -65,15 +65,18 @@ def bitmap_coverage(starts,spacing,current_tick,bitmap_bytes,extension_raw=None)
 
 def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
                                   *,max_crossings=32,fee_on_input=True,
-                                  default_bitmap_bytes=None,extension_bitmap_bytes=None):
+                                  default_bitmap_bytes=None,extension_bitmap_bytes=None,
+                                  native_protocol_math=False,dynamic_fee_info=None,observed_unix=None):
     """Simulate crossing source-initialized ticks, respecting per-tick liquidity net.
 
     Fee rounding is per swap step. A limit-cross requires enough gross input to
     cover its net input plus the fee (ceil), with any unspent amount conserved.
     If the active liquidity becomes zero or a next tick is missing, reject.
     """
-    if type(fee_on_input)is not bool:
+    if type(fee_on_input)is not bool or type(native_protocol_math) is not bool:
         raise ValueError("CLMM source fee collection mode must be explicit")
+    if dynamic_fee_info is not None and not native_protocol_math:
+        raise ValueError("CLMM dynamic fee requires native protocol tick arithmetic")
     if type(amount_in)is not int or not 0<amount_in<2**64:
         raise ValueError("CLMM exact input must fit u64")
     if type(fee_rate_ppm)is not int or not 0<=fee_rate_ppm<DEN:
@@ -120,14 +123,22 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
         if not isinstance(row,dict):
             raise ValueError("malformed CLMM source initialized tick")
         i,net,gross=(row.get(k) for k in ("tick_index","liquidity_net","liquidity_gross"))
-        if (any(type(x)is not int for x in (i,net,gross)) or
+        opened=row.get("orders_amount",0);partial=row.get("part_filled_orders_remaining",0)
+        if (any(type(x)is not int for x in (i,net,gross,opened,partial)) or
                 i in by_index or not -443636<=i<=443636 or
-                gross<=0 or abs(net)>gross):
+                gross<0 or abs(net)>gross or not 0<=opened<=((1<<64)-1)
+                or not 0<=partial<=((1<<64)-1) or opened+partial>=1<<64
+                or (not gross and not (native_protocol_math and opened+partial))
+                or (not native_protocol_math and (opened or partial))):
             raise ValueError("source CLMM tick index, liquidity or uniqueness invalid")
         if starts is not None and (i%spacing or i//span*span not in starts):
             raise ValueError("CLMM initialized tick not in authenticated array")
         by_index[i]=row
     from arb.orca_tick_math import sqrt_price_from_tick_index
+    from arb.raydium_clmm_native_math import sqrt_price_at_tick,DynamicFeeWalk,limit_order_exact_input
+    tick_price=sqrt_price_at_tick if native_protocol_math else sqrt_price_from_tick_index
+    dynamic=DynamicFeeWalk(dynamic_fee_info,state["tick_spacing"],tick,observed_unix) if dynamic_fee_info is not None else None
+    order_steps=[]
     remaining=amount_in
     fee_total=out=0
     fee_input_total=0
@@ -151,7 +162,9 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
                 for array_start in range(first,last+span,span):
                     if array_start not in starts:
                         raise ValueError("CLMM source tick array range has an unobserved gap")
-        target=sqrt_price_from_tick_index(target_index)
+        actual_target=tick_price(target_index)
+        rate=dynamic.rate(fee_rate_ppm) if dynamic is not None else fee_rate_ppm
+        target,group_tick,skipped=dynamic.bounded(actual_target,liq,zero) if dynamic is not None else (actual_target,None,True)
         if zero and target>price:
             raise ValueError("CLMM downwards initialized tick above active price")
         if not zero and target<price:
@@ -159,7 +172,7 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
         # A source tick at the current exact price must still apply its signed
         # liquidity delta; the zero-delta crossing does not spend swap input.
         needed=delta_input(liq,price,target,zero)
-        gross_to_limit=(ceil_div(needed*DEN,DEN-fee_rate_ppm)
+        gross_to_limit=(ceil_div(needed*DEN,DEN-rate)
                         if fee_on_input else needed)
         if remaining>=gross_to_limit:
             spent=gross_to_limit
@@ -168,7 +181,7 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
             net_in=needed
         else:
             spent=remaining
-            fee=ceil_div(spent*fee_rate_ppm,DEN) if fee_on_input else 0
+            fee=ceil_div(spent*rate,DEN) if fee_on_input else 0
             net_in=spent-fee
             if net_in<=0:
                 raise ValueError("CLMM input entirely exhausted by swap fees")
@@ -176,11 +189,13 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
             if next_price==price or (next_price<=target if zero else next_price>=target):
                 raise ValueError("CLMM zero price movement or unverified tick crossing")
             reached=False
-        if spent<0 or spent>remaining:
+            if native_protocol_math and fee_on_input:
+                net_in=delta_input(liq,price,next_price,zero)
+        if spent<0 or spent>remaining or not 0<=net_in<=spent:
             raise ValueError("CLMM swap input accounting underflow")
         fee=spent-net_in
         gross_out=delta_output(liq,price,next_price,zero)
-        output_fee=ceil_div(gross_out*fee_rate_ppm,DEN) if not fee_on_input else 0
+        output_fee=ceil_div(gross_out*rate,DEN) if not fee_on_input else 0
         got=gross_out-output_fee
         if got<0:
             raise ValueError("CLMM output calculation negative")
@@ -196,23 +211,54 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
                       "gross_output_base_units":gross_out,
                       "fee_output_base_units":output_fee,
                       "liquidity_before":liq,
-                      "initialized_tick_crossed":reached})
+                      "initialized_tick_crossed":reached and target==actual_target,
+                      **({"effective_fee_rate_ppm":rate,"dynamic_tick_group":dynamic.group,
+                          "dynamic_group_boundary":group_tick} if dynamic is not None else {})})
         price=next_price
+        if len(steps)>1024:
+            raise ValueError("CLMM native dynamic step budget exhausted")
         if not reached:
             break
+        if target!=actual_target:
+            if dynamic is None or group_tick is None:
+                raise ValueError("CLMM synthetic group boundary without dynamic fee state")
+            dynamic.advance(zero,False,group_tick)
+            continue
+        record=by_index[target_index]
+        opened=record.get("orders_amount",0);partial=record.get("part_filled_orders_remaining",0)
+        if native_protocol_math and opened+partial:
+            order=limit_order_exact_input(remaining,price,zero,rate,fee_on_input,opened,partial) if remaining else None
+            if order is not None:
+                remaining-=order["gross_input_base_units"]
+                out+=order["output_base_units"]
+                fee_input_total+=order["fee_input_base_units"]
+                fee_output_total+=order["fee_output_base_units"]
+                order_steps.append({"tick_index":target_index,"effective_fee_rate_ppm":rate,
+                    "source_open_order_amount":opened,"source_partial_order_amount":partial,**order})
+                steps.append({"from_sqrt_x64":price,"to_sqrt_x64":price,
+                    "source_next_tick":target_index,"liquidity_before":liq,
+                    "initialized_tick_crossed":False,"step_kind":"LIMIT_ORDER_MATCH",**order})
+            # Liquidity is crossed only after the unfilled order cohort clears.
+            if order is None or order["remaining_order_output"]:
+                steps[-1]["initialized_tick_crossed"]=False
+                if remaining:
+                    raise ValueError("CLMM limit-order remainder with unconsumed input")
+                break
         if len(crossed)>=max_crossings:
             if remaining:raise ValueError("CLMM authenticated crossing budget exhausted")
             break
         change=by_index[target_index]["liquidity_net"]
         after=liq-change if zero else liq+change
-        if not 0<after<1<<128:
-            if remaining:raise ValueError("CLMM crossing has zero or invalid next liquidity")
+        if not (0<=after<1<<128 if native_protocol_math else 0<after<1<<128):
+            if remaining or native_protocol_math:raise ValueError("CLMM crossing has zero or invalid next liquidity")
         liq=after
         crossed.append({"tick_index":target_index,
                         "source_liquidity_net":change,
                         "liquidity_after_crossing":liq})
         current_tick=target_index-1 if zero else target_index
-        if len(steps)>max_crossings+1:
+        if dynamic is not None:
+            dynamic.advance(zero,skipped,target_index)
+        elif not native_protocol_math and len(steps)>max_crossings+1:
             raise ValueError("CLMM crossing iteration bound")
     if remaining or not 0<out<2**64:
         raise ValueError("CLMM source arrays cannot fully fill positive exact input")
@@ -229,4 +275,7 @@ def quote_across_initialized_ticks(state,mint_in,amount_in,fee_rate_ppm,ticks,
             "default_pool_bitmap_coverage_used":coverage is not None,
             "bitmap_proven_empty_array_starts":sorted(proven_empty),
             "tick_array_liquidity_source_verified":True,
+            **({"native_tick_math":"RAYDIUM_Q64_RECIPROCAL"} if native_protocol_math else {}),
+            **({"limit_order_matches":order_steps} if order_steps else {}),
+            **({"dynamic_fee_walk":dynamic.evidence()} if dynamic is not None else {}),
             "protocol_exact_verified":False,"signed_simulation_verified":False,**SAFE}

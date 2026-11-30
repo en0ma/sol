@@ -50,3 +50,17 @@ class ClmmTickDecodeTests(unittest.TestCase):
         raw[44+5*168:48+5*168]=(500).to_bytes(4,"little",signed=True)
         with self.assertRaisesRegex(ValueError,"forged index"):
             initialized_ticks(bytes(raw),0,10)
+
+    def test_limit_order_only_tick_retained_and_wrong_position_rejected(self):
+        raw=self.fixture()
+        pos=44+5*168
+        raw[pos+124:pos+132]=(100).to_bytes(8,"little")
+        raw[pos+132:pos+140]=(50).to_bytes(8,"little")
+        raw[pos+140:pos+156]=(1<<64).to_bytes(16,"little")
+        rows=initialized_ticks(bytes(raw),0,10,include_limit_orders=True)
+        self.assertEqual([r["tick_index"] for r in rows],[30,50,70])
+        self.assertEqual(rows[1]["orders_amount"],100)
+        self.assertEqual(rows[1]["part_filled_orders_remaining"],50)
+        raw[pos:pos+4]=(0).to_bytes(4,"little")
+        with self.assertRaisesRegex(ValueError,"initialized .*index"):
+            initialized_ticks(bytes(raw),0,10,include_limit_orders=True)
