@@ -1390,6 +1390,115 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+PRIMARY_327_COVERAGE_BASELINE=46428596952
+PRIMARY_327_REPORT_SHA256="eef9f437b58ba58fc4c4e3613440e982712628819b95ceaf3c28bec12166821b"
+PRIMARY_327_SOURCE_SHA256="2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5"
+
+
+def pinned_327_coverage_inputs(source_directory,prior_directory):
+    """Pin source and original complete economic report before selection."""
+    root=Path(source_directory);prior=Path(prior_directory)
+    raw=(root/"economic-source-inventory.json").read_bytes()
+    report_raw=(prior/"economic-offline-report.json").read_bytes()
+    if (hashlib.sha256(raw).hexdigest()!=PRIMARY_327_SOURCE_SHA256
+            or hashlib.sha256(report_raw).hexdigest()!=PRIMARY_327_REPORT_SHA256):
+        raise ValueError("pinned 327 coverage source or report digest differs")
+    inventory=json.loads(raw);report=json.loads(report_raw)
+    captured=validate_source_inventory(inventory)
+    if (report.get("source_inventory_sha256")!=PRIMARY_327_SOURCE_SHA256
+            or report.get("candidate_inventory_sha256")!=inventory["candidate_inventory_sha256"]
+            or report.get("ranked_positive")!=rank_positive(report["pricing_rows"])
+            or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+        raise ValueError("pinned coverage original economic report differs")
+    originals={r["id"]:r for r in captured}
+    for row in report["pricing_rows"]:
+        original=originals.get(row["id"])
+        if original is None or any(row.get(k)!=v for k,v in original.items()):
+            raise ValueError("pinned coverage pricing row source differs")
+    selection=select_nonpositive_coverage_controls(report["pricing_rows"])
+    return originals,selection,report
+
+
+def pinned_coverage_fixture(root,original,selected):
+    from arb.source_snapshot_manifest import verify
+    if (selected["id"]!=original["id"] or
+            any(selected[k]!=original[k] for k in ("fixture_sha256","manifest_sha256","source_slot","start_mint","hops"))):
+        raise ValueError("pinned coverage selection source identity differs")
+    name=original["fixture"]
+    if not isinstance(name,str) or Path(name).name!=name:
+        raise ValueError("invalid coverage fixture name")
+    raw=(Path(root)/name).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=selected["fixture_sha256"]:
+        raise ValueError("pinned coverage fixture digest differs")
+    f=json.loads(raw)
+    verify(f)
+    if (f["state_account_manifest_sha256"]!=selected["manifest_sha256"]
+            or f["state_accounts_observed_slot"]!=selected["source_slot"]):
+        raise ValueError("pinned coverage manifest differs")
+    return f
+
+
+def audit_pinned_327_coverage(source_directory,prior_directory,results_directory):
+    """Independent cross-job replay audit without any signer or simulator RPC."""
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock
+    from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    originals,selection,report=pinned_327_coverage_inputs(source_directory,prior_directory)
+    if selection["missing_hop_counts"]:
+        raise ValueError("pinned 327 long-hop selection incomplete")
+    root=Path(results_directory)
+    seen=set(report["packet_signatures"])
+    prior_count=len(seen)
+    rows=[]
+    for item in selection["selected"]:
+        h=item["hops"];rid=item["id"];original=originals[rid]
+        f=pinned_coverage_fixture(source_directory,original,item)
+        result_dir=root/("coverage-"+str(h))
+        if json.loads((result_dir/"selection.json").read_text())!=selection:
+            raise ValueError("signed coverage selection differs across jobs")
+        recorded=json.loads((result_dir/"coverage-audit.json").read_text())
+        model=contextual_economic_model(f,amount_in=item["amount"])
+        if (recorded.get("source_model")!=model
+                or recorded.get("id")!=rid or recorded.get("amount")!=item["amount"]
+                or recorded.get("nonpositive_coverage_control") is not True
+                or recorded.get("excluded_from_positive_economic_inventory") is not True
+                or any(recorded.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+                or type(model.get("estimated_net_delta")) is not int or model["estimated_net_delta"]>0):
+            raise ValueError("signed coverage model or control identity differs")
+        receipt=json.loads((result_dir/"signed-receipt.json").read_text())
+        core=audit_signed_core(receipt,f,original,item["amount"])
+        clock=audit_contextual_replay_clock(f,receipt)
+        comparison=compare_signed_time_models(f,receipt,core,model)
+        economics=signed_net_economics(receipt,start_mint=original["start_mint"],
+            source_slot=original["source_slot"],fixture=f,
+            observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
+        sensitivity=signed_priority_fee_sensitivity(f,receipt,core)
+        match=core["positive_post_balances"][-1]==model["output_base_units"]
+        for key,value in (("signed_core",core),("clock_audit",clock),
+                ("source_execution_time_comparison",comparison),("signed_economics",economics),
+                ("priority_fee_sensitivity",sensitivity),("source_terminal_matches",match)):
+            if recorded.get(key)!=value:
+                raise ValueError("independent long-hop replay differs: "+key)
+        reserve_receipt_signatures(receipt,seen)
+        rows.append({"id":rid,"hops":h,"source_slot":original["source_slot"],
+            "fixture_sha256":item["fixture_sha256"],"amount":item["amount"],
+            "signed_terminal":core["positive_post_balances"][-1],
+            "source_terminal_matches":match,"execution_leg_matches":comparison["all_execution_leg_outputs_match"],
+            "signed_economics":economics,
+            "receipt_sha256":hashlib.sha256((result_dir/"signed-receipt.json").read_bytes()).hexdigest(),
+            "positive_signature":core["positive_signature"],"negative_signature":core["negative_signature"],**SAFE})
+    if len(seen)!=prior_count+2*len(rows):
+        raise ValueError("cross-job long-hop signed packet partition differs")
+    return {"status":"PINNED_327_LONG_HOP_CONTROLS_INDEPENDENTLY_RECHECKED",
+        "baseline_run":PRIMARY_327_COVERAGE_BASELINE,"selection":selection,"rows":rows,
+        "independently_accepted":len(rows),"distinct_new_packets":len(seen)-prior_count,
+        "distinct_packets_including_original_positive":len(seen),
+        "source_terminal_matches":sum(r["source_terminal_matches"] for r in rows),
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False):
     import os
