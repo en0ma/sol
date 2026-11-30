@@ -14,7 +14,7 @@ def _ceil(n, d):
 
 
 def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
-                    terminal_boundary=None):
+                    terminal_boundary=None,allow_zero_output_crossings=False):
     """Consume exact input across ordered initialized ticks, failing closed.
 
     ticks: [{'tick_index': int, 'sqrt_price_x64': int,
@@ -23,6 +23,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
     """
     if type(amount_in) is not int or not 0 < amount_in < (1 << 64):
         raise ValueError('invalid exact input amount')
+    if type(allow_zero_output_crossings) is not bool:
+        raise ValueError("explicit Whirlpool crossing rounding policy required")
     if type(max_crossings) is not int or not 0 <= max_crossings <= 64:
         raise ValueError('invalid crossing budget')
     if not isinstance(ticks, list) or len(ticks) > 64:
@@ -122,8 +124,10 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             step_out = liquidity * (p - target) // Q
         else:
             step_out = liquidity * Q * (target - p) // (p * target)
-        if step_out <= 0:
+        if step_out < 0 or (step_out==0 and not allow_zero_output_crossings):
             raise ValueError('dust at tick crossing')
+        # Initialized crossing may consume input with rounded zero output.
+        # Never allow a synthetic terminal bound to cross.
         next_liquidity = liquidity - net if down else liquidity + net
         if not 0 < next_liquidity < (1 << 128):
             raise ValueError('invalid liquidity following tick crossing')
@@ -138,7 +142,12 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             break
     if remaining != 0:
         raise ValueError('missing tick coverage for remaining input')
-    return {'status': 'INDICATIVE_MULTITICK_ONLY', 'mint_in': mint_in,
+    if allow_zero_output_crossings:
+        if not 0<output<2**64 or sum(step["input"] for step in steps)!=amount_in:
+            raise ValueError("Whirlpool rounded crossing route has no positive full fill")
+    return {**({"experimental_zero_output_crossings":[step["tick_index"] for step in steps
+                    if step["kind"]=="cross" and step["input"]>0 and step["output"]==0]}
+               if allow_zero_output_crossings else {}),'status': 'INDICATIVE_MULTITICK_ONLY', 'mint_in': mint_in,
             'mint_out': b if down else a, 'amount_in': amount_in,
             'estimated_output_base_units': output, 'ticks_crossed': crosses,
             'post_sqrt_price_x64': str(p), 'post_liquidity': str(liquidity),
@@ -147,7 +156,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
 
 
 def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_tick=None,
-                              *, max_crossings=12,canonical_sequence=False):
+                              *, max_crossings=12,canonical_sequence=False,allow_zero_output_crossings=False):
     """Bridge validated tick observations to the indicative multi-tick model.
 
     The price converter is an injected, independently verified tick-math
@@ -156,7 +165,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
     implied by providing a callback, and the result is never executable.
     """
     from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts
-    if type(canonical_sequence) is not bool:
+    if type(canonical_sequence) is not bool or type(allow_zero_output_crossings) is not bool:
         raise ValueError("explicit Whirlpool quote array policy required")
     if sqrt_price_at_tick is None:
         from arb.orca_tick_math import sqrt_price_from_tick_index
@@ -232,7 +241,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
         if edge<last_tick if down else edge>last_tick:
             boundary_price=sqrt_price_at_tick(edge)
             result=quote_multitick(state,mint_in,amount_in,ticks,
-                max_crossings=max_crossings,terminal_boundary={
+                max_crossings=max_crossings,allow_zero_output_crossings=allow_zero_output_crossings,terminal_boundary={
                     "tick_index":edge,"sqrt_price_x64":boundary_price})
             return {**result,"tick_arrays_examined":covered,
                 "first_unavailable_array_start":first_gap,
@@ -280,7 +289,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
                 "source_current_array_initialized_tick_count":len(records),
                 "actionable":False,"executable_quote":False}
     result = quote_multitick(state, mint_in, amount_in, ticks,
-                             max_crossings=max_crossings)
+                             max_crossings=max_crossings,allow_zero_output_crossings=allow_zero_output_crossings)
     return {**result, "tick_arrays_examined": covered,
             "first_unavailable_array_start": first_gap,
             "source": "SUPPLIED_ARRAYS_AND_REFERENCE_TICK_MATH",

@@ -30,8 +30,8 @@ def orca_directional_coverage(native):
 
 
 def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
-              clmm_fee_on_input=True,pricing_clock_slot=None):
-    if type(clmm_fee_on_input)is not bool:
+              clmm_fee_on_input=True,pricing_clock_slot=None,allow_orca_zero_output_crossings=False):
+    if type(clmm_fee_on_input)is not bool or type(allow_orca_zero_output_crossings) is not bool:
         raise ValueError("CLMM source fee mode must be explicit")
     if type(leg_index)is not int or not 0<=leg_index<6 or type(amount_in)is not int or not 0<amount_in<2**64:
         raise ValueError("invalid signed leg number or amount")
@@ -157,6 +157,7 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                     native=quote_from_decoded_arrays(
                         state,leg["input_mint"],amount_in,
                         decoded_arrays,max_crossings=64,
+                        **({"allow_zero_output_crossings":True} if allow_orca_zero_output_crossings else {}),
                         **({"canonical_sequence":True} if canonical_sequence else {}))
             else:
                 if orca_fee_oracle is not None:
@@ -333,6 +334,8 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                    if v=="orca" and "directional_boundary_tick" in native else {}),
                 **({"orca_sparse_source_coverage":native["sparse_source_coverage"]}
                    if v=="orca" and "sparse_source_coverage" in native else {}),
+                **({"experimental_orca_zero_output_crossings":native["experimental_zero_output_crossings"]}
+                   if v=="orca" and native.get("experimental_zero_output_crossings") else {}),
                 "protocol_exact_verified":False,**SAFE}
     except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
         return {"venue":v,"pool":pool,"leg_index":leg_index,
