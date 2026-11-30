@@ -12,7 +12,7 @@ VENUES=frozenset(("orca","raydium_cpmm","raydium_clmm","meteora_dlmm",
                   "meteora_damm_v2","pumpswap","raydium_amm_v4"))
 
 def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
-              clmm_fee_on_input=True):
+              clmm_fee_on_input=True,pricing_clock_slot=None):
     if type(clmm_fee_on_input)is not bool:
         raise ValueError("CLMM source fee mode must be explicit")
     if type(leg_index)is not int or not 0<=leg_index<6 or type(amount_in)is not int or not 0<amount_in<2**64:
@@ -256,7 +256,7 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                     from arb.meteora_damm_v2_source_scenarios import scenario_envelope
                     candidate=scenario_envelope(fixture,pool=pool,
                         mint_in=leg["input_mint"],amount_in=amount_in,
-                        observed_unix=observed_unix)
+                        observed_unix=observed_unix,pricing_clock_slot=pricing_clock_slot)
                     if (candidate.get("status")!="DAMM_V2_OFFICIAL_RUST_NATIVE_QUOTE"
                             or candidate.get("pool")!=pool
                             or candidate.get("source_slot")!=row["snapshot_slot"]

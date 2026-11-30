@@ -51,6 +51,18 @@ def audit_swap_event(response,keys,ix,pool,payer,leg_index,amount_in,amount_out)
     return {"status":"DLMM_RECORDED_SWAP_EVENT_RECONCILED","event":e,
             "protocol_exact_verified":False,**SAFE}
 
+def stable_execution_clock(evidence):
+    """An exact slot/time scenario requires both retained readbacks to agree."""
+    timestamp=stable_execution_timestamp(evidence)
+    if timestamp is None:
+        return None
+    before=evidence["positive_execution_clock_before"]
+    after=evidence["positive_execution_clock_after"]
+    if before["slot"]!=after["slot"]:
+        return None
+    return {"slot":before["slot"],"unix_timestamp":timestamp}
+
+
 def stable_execution_timestamp(evidence):
     a=evidence.get("positive_execution_clock_before")
     b=evidence.get("positive_execution_clock_after")

@@ -53,7 +53,10 @@ def source_model_output(fixture,row,index,current,observed_unix,result,*,
     return status,next_amount,modeled
 
 def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=False,
-                   allow_modeled_pumpswap=False):
+                   allow_modeled_pumpswap=False,pricing_clock_slot=None):
+    if pricing_clock_slot is not None and (type(pricing_clock_slot) is not int
+            or not 0<pricing_clock_slot<2**64):
+        raise ValueError("invalid explicit native pricing slot")
     if type(allow_modeled_dlmm) is not bool or type(allow_modeled_pumpswap) is not bool:
         raise ValueError("explicit modeled quote opt-in required")
     rows=extract_pool_states(fixture)
@@ -73,8 +76,10 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
     trace=[]
     modeled_legs=0
     for index,row in enumerate(rows):
+        clock_options=({"pricing_clock_slot":pricing_clock_slot}
+                       if row["venue"]=="meteora_damm_v2" and pricing_clock_slot is not None else {})
         result=quote_leg(fixture,leg_index=index,amount_in=current,
-                         observed_unix=observed_unix)
+                         observed_unix=observed_unix,**clock_options)
         if not isinstance(result,dict) or any(result.get(k) is not False for k in SAFE):
             raise ValueError("unsafe or malformed native leg quote")
         status,next_amount,modeled=source_model_output(
@@ -124,7 +129,7 @@ def compare_signed_time_models(fixture,receipt,core,source_model):
     comparison on original source state, not a re-execution or proof that
     the source pool and execution bank share a slot.
     """
-    from arb.meteora_dlmm_signed_event_audit import stable_execution_timestamp
+    from arb.meteora_dlmm_signed_event_audit import stable_execution_timestamp,stable_execution_clock
     from arb.source_snapshot_manifest import verify
     verify(fixture)
     slot=fixture["state_accounts_observed_slot"]
@@ -156,13 +161,30 @@ def compare_signed_time_models(fixture,receipt,core,source_model):
     if clock is None or unix is None:
         return {**base,"status":"SIGNED_TIME_MODEL_CLOCK_UNAVAILABLE","legs":[],"all_execution_leg_outputs_match":None}
     source_unix=clock["clock"]["unix_timestamp"]
+    execution_clock=stable_execution_clock(evidence)
     rows=extract_pool_states(fixture);samples=[]
     actual_outputs=amounts[1:]+[post[-1]]
     for i,(row,amount,actual) in enumerate(zip(rows,amounts,actual_outputs)):
         sample={"index":i,"pool":pools[i],"venue":venues[i],"input":amount,"signed_output":actual}
         for label,t in (("source",source_unix),("execution",unix)):
             try:
-                q=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=t)
+                options={}
+                if venues[i]=="meteora_damm_v2":
+                    # Slot-activated fee schedules must not be evaluated at
+                    # the captured source slot while calling it execution time.
+                    observed_slot=clock["clock"]["slot"] if label=="source" else (
+                        execution_clock["slot"] if execution_clock is not None else None)
+                    if observed_slot is None and row["decoded_pool_state"]["activation_type"]==0:
+                        sample[label]={"status":"EXECUTION_SLOT_NOT_STABLE","output":None,
+                                       "delta":None,"modeled":False}
+                        continue
+                    if observed_slot is not None and observed_slot>0:
+                        options["pricing_clock_slot"]=observed_slot
+                    elif row["decoded_pool_state"]["activation_type"]==0:
+                        sample[label]={"status":"EXECUTION_SLOT_NOT_USABLE","output":None,
+                                       "delta":None,"modeled":False}
+                        continue
+                q=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=t,**options)
             except (RuntimeError,OSError) as exc:
                 sample[label]={"status":"NATIVE_RUNTIME_UNAVAILABLE","output":None,"error_class":type(exc).__name__}
                 continue
@@ -253,7 +275,8 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None):
     try:
         chain=research_chain(fixture,amount_in=amount_in,
             observed_unix=clock["clock"]["unix_timestamp"],
-            allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+            allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+            pricing_clock_slot=clock["clock"]["slot"])
     except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
         return {**base,"reason":"NATIVE_ROUTE_MODEL_UNAVAILABLE","error_class":type(exc).__name__}
     if not isinstance(chain,dict) or any(chain.get(k) is not False for k in SAFE):
