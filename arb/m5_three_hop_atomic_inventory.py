@@ -691,6 +691,9 @@ def recorded_positive_failure(receipt,fixture,amount):
         audit_exact_input_payload(venues[i],source["decoded_pool_state"],
             mints[i],mints[i+1],payload,payload,receipt["planned_inputs"][i],final_leg=False)
         aux=fixture["leg_evidence_by_index"][i].get("auxiliary",{})
+        if venues[i]=="orca" and aux.get("orca_tick_array_policy") is not None:
+            from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction
+            audit_canonical_whirlpool_instruction(fixture,i,ordered)
         if venues[i]=="meteora_dlmm":
             from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,audit_initialized_bitmap_instruction
             directional=aux.get("directional_bin_source")

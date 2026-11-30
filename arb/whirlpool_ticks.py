@@ -459,6 +459,32 @@ def verify_sparse_tick_fixture(fixture):
     return sorted(missing)
 
 
+def audit_canonical_whirlpool_instruction(fixture,leg_index,ordered_metas):
+    """Re-derive source account sequence and bind every tick slot in the wire.
+
+    Legacy fixture evidence retains its original audit rules. New canonical
+    evidence cannot claim the correct accounts merely by set membership.
+    """
+    proof=fixture["leg_evidence_by_index"][leg_index]
+    aux=proof.get("auxiliary",{})
+    if aux.get("orca_tick_array_policy") is None:
+        return None
+    if aux.get("orca_tick_array_policy")!=CANONICAL_SWAP_ARRAY_POLICY:
+        raise ValueError("unknown signed Whirlpool tick array policy")
+    verify_sparse_tick_fixture(fixture)
+    claim=aux["sparse_tick_source"]
+    keys=claim["ordered_arrays"]
+    expected=keys+[keys[-1]]*(3-len(keys))
+    if (not isinstance(ordered_metas,list) or len(ordered_metas)!=11
+            or ordered_metas[2]!=proof["pool"] or ordered_metas[7:10]!=expected
+            or ordered_metas[10]!=aux["oracle"]):
+        raise ValueError("signed canonical Whirlpool tick array order differs")
+    return {"leg_index":leg_index,"ordered_tick_arrays":expected,
+        "source_slot":fixture["state_accounts_observed_slot"],
+        "source_manifest_sha256":fixture["state_account_manifest_sha256"],
+        "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
 def verify_sparse_tick_offline(rpc,fixture):
     from arb.pumpswap_local_simulation import local_rpc_only
     local_rpc_only(rpc)

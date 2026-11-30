@@ -247,6 +247,20 @@ class ContextClockTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"sequence changed"):
                 contextual_sparse_tick_proof("pool",{**state,"tick_current_index":86},"B",aux,{},123)
 
+    def test_canonical_whirlpool_signed_binding_requires_order_and_padded_positions(self):
+        from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction,CANONICAL_SWAP_ARRAY_POLICY
+        from unittest.mock import patch
+        fixture={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"a"*64,
+            "leg_evidence_by_index":[{"pool":"pool","auxiliary":{
+                "orca_tick_array_policy":CANONICAL_SWAP_ARRAY_POLICY,"oracle":"oracle",
+                "sparse_tick_source":{"ordered_arrays":["x","y"]}}}]}
+        metas=["token","authority","pool","userA","vaultA","userB","vaultB","x","y","y","oracle"]
+        with patch("arb.whirlpool_ticks.verify_sparse_tick_fixture",return_value=["x"]):
+            self.assertEqual(audit_canonical_whirlpool_instruction(fixture,0,metas)["ordered_tick_arrays"],["x","y","y"])
+            for wrong in ([*metas[:7],"y","x","y","oracle"],[*metas[:7],"x","y","z","oracle"],metas[:-1]):
+                with self.assertRaisesRegex(ValueError,"order differs"):
+                    audit_canonical_whirlpool_instruction(fixture,0,wrong)
+
     def test_context_clock_is_exact_or_explicitly_unavailable(self):
         from arb.next_ten_fork_pool_probe import contextual_route_clock,CLOCK_SYSVAR,SAFETY
         raw=bytearray(40);raw[:8]=(123).to_bytes(8,"little")

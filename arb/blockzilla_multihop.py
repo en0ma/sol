@@ -707,6 +707,9 @@ def audit_signed_core(receipt,fixture,row,amount):
         payload_audits.append(audit_exact_input_payload(venues[i],
             source_rows[i]["decoded_pool_state"],mints[i],mints[i+1],
             bytes(a.data),bytes(b.data),amounts[i],final_leg=i==n-1))
+        if venues[i]=="orca" and fixture["leg_evidence_by_index"][i]["auxiliary"].get("orca_tick_array_policy") is not None:
+            from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction
+            audit_canonical_whirlpool_instruction(fixture,i,metas)
         if venues[i]=="meteora_dlmm":
             from arb.meteora_dlmm_bin_preflight import (
                 BITMAP_PATH_MODE,audit_initialized_bitmap_instruction)
