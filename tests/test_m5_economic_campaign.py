@@ -815,3 +815,23 @@ class FreshCoveragePartitionTests(unittest.TestCase):
         self.assertEqual(result["fresh_long_hop_accepted_packet_count"],2)
         with self.assertRaisesRegex(ValueError,"reuses primary"):
             audit_signature_partition(primary,economic,{**coverage,"packet_signatures":["a0","c2"]})
+
+
+class PositiveExecutionSchedulingTests(unittest.TestCase):
+    def test_rank_windows_are_preserved_and_overlap_not_summed(self):
+        from arb.m5_economic_campaign import positive_execution_schedule,positive_pool_overlap_groups
+        rows=[];ranked=[]
+        for i,slot in enumerate((100,20,50,40,10)):
+            rid=str(i)
+            rows.append({"id":rid,"start_mint":"A","hops":2,"source_slot":slot,
+                "legs":[{"pool":"shared" if i<2 else "p"+rid},{"pool":"q"+rid}],
+                "size_plan":{"pricing_clock":{"source_slot":slot,"clock":{"slot":slot+1,"unix_timestamp":slot+100}}}})
+            ranked.append({"id":rid,"start_mint":"A","modeled_net":100-i})
+        schedule=positive_execution_schedule(rows,ranked)
+        self.assertEqual([r["id"] for r in schedule["rows"]],["1","3","2","0","4"])
+        self.assertFalse(schedule["exact_clock_guaranteed"])
+        groups=positive_pool_overlap_groups(rows,ranked)
+        self.assertEqual(groups["overlap_component_count"],4)
+        self.assertEqual(groups["groups"][0]["route_ids"],["0","1"])
+        self.assertEqual(groups["groups"][0]["same_mint_alternatives"][0]["best_individual_modeled_net"],100)
+        self.assertFalse(groups["aggregate_profit_computed"])

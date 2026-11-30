@@ -685,6 +685,91 @@ def rank_positive(rows):
     return ordered
 
 
+ECONOMIC_SIGNING_ORDER_POLICY="RANK_WINDOWS_OF_FOUR_ASCENDING_CONTEXTUAL_CLOCK_V1"
+
+
+def positive_execution_schedule(rows,ranked):
+    """Preserve ranked admission windows, execute each window in Clock order.
+
+    A long campaign can still exhaust its deadline or encounter an earlier
+    slot in a later window. Record that explicitly; never rewind or claim
+    the source bank was reproduced. Economic ranking is not changed.
+    """
+    by_id={r["id"]:r for r in rows}
+    if len(by_id)!=len(rows) or len({c["id"] for c in ranked})!=len(ranked):
+        raise ValueError("duplicate economic execution schedule identity")
+    planned=[]
+    for offset in range(0,len(ranked),4):
+        window=[]
+        for position,candidate in enumerate(ranked[offset:offset+4],offset):
+            row=by_id.get(candidate["id"])
+            if row is None or row["start_mint"]!=candidate["start_mint"]:
+                raise ValueError("economic schedule ranked route missing")
+            clock=row["size_plan"]["pricing_clock"]
+            source=row["source_slot"]
+            target=clock.get("clock",{}).get("slot")
+            timestamp=clock.get("clock",{}).get("unix_timestamp")
+            if (type(source) is not int or not 0<source<2**64
+                    or type(target) is not int or target-source not in (0,1)
+                    or type(timestamp) is not int or timestamp<=0
+                    or clock.get("source_slot")!=source):
+                raise ValueError("economic signing schedule invalid source Clock")
+            window.append({"id":candidate["id"],"rank_position":position,
+                "window":offset//4,"source_slot":source,"clock_slot":target,
+                "unix_timestamp":timestamp})
+        planned.extend(sorted(window,key=lambda r:(r["clock_slot"],r["unix_timestamp"],r["rank_position"])))
+    return {"policy":ECONOMIC_SIGNING_ORDER_POLICY,"window_size":4,"rows":planned,
+            "all_ranked_candidates_retained":True,"exact_clock_guaranteed":False,**SAFE}
+
+
+def positive_pool_overlap_groups(rows,ranked):
+    """Identify overlapping alternative routes, not a realizable portfolio."""
+    by_id={r["id"]:r for r in rows}
+    parent={r["id"]:r["id"] for r in ranked}
+    pool_routes=defaultdict(list);route_pools={}
+    def root(x):
+        while parent[x]!=x:
+            parent[x]=parent[parent[x]];x=parent[x]
+        return x
+    def join(a,b):
+        a=root(a);b=root(b)
+        if a!=b:
+            parent[max(a,b)]=min(a,b)
+    for candidate in ranked:
+        rid=candidate["id"];row=by_id[rid]
+        pools=[leg["pool"] for leg in row["legs"]]
+        if len(pools)!=row["hops"] or len(set(pools))!=len(pools):
+            raise ValueError("economic pool overlap invalid route")
+        route_pools[rid]=set(pools)
+        for pool in pools:
+            if not isinstance(pool,str) or not pool:
+                raise ValueError("economic overlap invalid pool")
+            if pool_routes[pool]:
+                join(rid,pool_routes[pool][0])
+            pool_routes[pool].append(rid)
+    components=defaultdict(list)
+    for c in ranked:
+        components[root(c["id"])].append(c)
+    groups=[]
+    for rid,candidates in sorted(components.items()):
+        ids=[c["id"] for c in candidates]
+        pools=set().union(*(route_pools[i] for i in ids))
+        overlaps=[{"pool":p,"route_ids":pool_routes[p]} for p in sorted(pools) if len(pool_routes[p])>1]
+        mint_groups=defaultdict(list)
+        for c in candidates:
+            mint_groups[c["start_mint"]].append(c)
+        groups.append({"component_id":rid,"route_ids":ids,"distinct_pools":len(pools),
+            "shared_pools":overlaps,"source_slots":sorted({by_id[i]["source_slot"] for i in ids}),
+            "same_mint_alternatives":[{"start_mint":mint,"best_individual_id":members[0]["id"],
+                "best_individual_modeled_net":members[0]["modeled_net"],
+                "route_ids":[c["id"] for c in members]} for mint,members in sorted(mint_groups.items())],
+            "independent_realizability_verified":False,"aggregate_profit_computed":False})
+    return {"status":"POSITIVE_ROUTE_POOL_OVERLAP_RESEARCH_ONLY",
+        "positive_candidate_count":len(ranked),"overlap_component_count":len(groups),
+        "shared_pool_count":sum(len(g["shared_pools"]) for g in groups),"groups":groups,
+        "aggregate_profit_computed":False,"net_profit_verified":False,**SAFE}
+
+
 COVERAGE_CONTROL_POLICY="NONPOSITIVE_COSTED_4_TO_6_HOP_VENUE_COVERAGE_V1"
 
 
@@ -1823,9 +1908,15 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
     if capture_journal is not None:
         report["capture_journal_audit"]=capture_journal
+    execution_order=ranked
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
         report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
+        schedule=positive_execution_schedule(rows,ranked)
+        report["positive_execution_schedule"]=schedule
+        report["positive_pool_overlap"]=positive_pool_overlap_groups(rows,ranked)
+        lookup={c["id"]:c for c in ranked}
+        execution_order=[lookup[r["id"]] for r in schedule["rows"]]
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if historical is not None:
         report["historical_source_identity"]=historical
@@ -1835,7 +1926,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     deadline = time.monotonic()+signing_seconds
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     seen = set(); rejected_signatures=set(); prefix_signatures=set(); program_cache = {}
-    for candidate in ranked:
+    for candidate in execution_order:
         if time.monotonic() >= deadline:
             break
         r = originals[candidate["id"]]
@@ -1973,6 +2064,19 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             or len(attempts)>len(ranked)
             or report.get("unattempted_positive_candidates")!=len(ranked)-len(attempts)):
         raise ValueError("economic persisted ranking or signed attempt coverage differs")
+    execution_order=ranked
+    if "positive_execution_schedule" in report:
+        if historical is not None:
+            raise ValueError("historical campaign cannot claim fresh scheduling")
+        schedule=positive_execution_schedule(rows,ranked)
+        if report["positive_execution_schedule"]!=schedule:
+            raise ValueError("economic positive execution schedule differs")
+        if report.get("positive_pool_overlap")!=positive_pool_overlap_groups(rows,ranked):
+            raise ValueError("economic positive overlap groups differ")
+        lookup={c["id"]:c for c in ranked}
+        execution_order=[lookup[r["id"]] for r in schedule["rows"]]
+    elif "positive_pool_overlap" in report:
+        raise ValueError("economic overlap claim lacks execution policy")
     for row,original in zip(rows,captured):
         if any(row.get(k)!=v for k,v in original.items()):
             raise ValueError("economic pricing row differs from captured source")
@@ -2017,7 +2121,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     seen=set();rejected_signatures=set();rejected_packet_evidence=[]
     prefix_signatures=set();prefix_evidence=[]
     accepted=[];receipt_names=set();rejected=0;preparation_blocked=0
-    for attempt,candidate in zip(attempts,ranked):
+    for attempt,candidate in zip(attempts,execution_order):
         check_time()
         if (not isinstance(attempt,dict) or any(attempt.get(k)!=v for k,v in candidate.items())
                 or attempt.get("net_profit_verified") is not False
@@ -2130,6 +2234,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "rejected_prefix_packet_evidence":prefix_evidence,
         "signed_prefix_rejections":len(prefix_evidence),
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    if "positive_execution_schedule" in report:
+        result["positive_execution_schedule"]=report["positive_execution_schedule"]
+        result["positive_pool_overlap"]=report["positive_pool_overlap"]
     if capture_journal is not None:
         result["capture_journal_audit"]=capture_journal
     if historical is not None:
