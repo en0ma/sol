@@ -685,6 +685,75 @@ def rank_positive(rows):
     return ordered
 
 
+COVERAGE_CONTROL_POLICY="NONPOSITIVE_COSTED_4_TO_6_HOP_VENUE_COVERAGE_V1"
+
+
+def select_nonpositive_coverage_controls(rows):
+    """Select one control per 4–6 hop count without comparing mint-valued net.
+
+    All original pricing rows must first satisfy the ordinary independent
+    grid arithmetic/ranking boundary. Positive routes are excluded entirely.
+    Each eligible route contributes a single existing costed sample nearest
+    its own historical BASE input (not a cross-token notion of capital).
+    Try all six hop orders to diversify coverage greedily, with stable ties.
+    """
+    from itertools import permutations
+    positives={r["id"] for r in rank_positive(rows)}
+    by_hops={h:[] for h in (4,5,6)}
+    for row in rows:
+        hops=row.get("hops")
+        if hops not in by_hops or row["id"] in positives or row.get("size_plan") is None:
+            continue
+        legs=row.get("legs")
+        if (not isinstance(legs,list) or len(legs)!=hops
+                or len({l["pool"] for l in legs})!=hops
+                or legs[0]["input"]!=row["start_mint"]
+                or legs[-1]["output"]!=row["start_mint"]
+                or any(a["output"]!=b["input"] for a,b in zip(legs,legs[1:]))
+                or any(l["venue"] not in ("orca","raydium_cpmm","raydium_clmm","raydium_amm_v4",
+                       "meteora_dlmm","meteora_damm_v2","pumpswap") for l in legs)):
+            raise ValueError("nonpositive coverage route topology differs")
+        samples=[s for s in row["size_plan"]["samples"]
+                 if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                 and type(s["estimated_net"]) is int and s["estimated_net"]<=0]
+        if not samples:
+            continue
+        sample=min(samples,key=lambda s:(abs(s["amount"]-BASE),s["amount"]))
+        by_hops[hops].append({"id":row["id"],"hops":hops,"source_slot":row["source_slot"],
+            "fixture_sha256":row["fixture_sha256"],"manifest_sha256":row["manifest_sha256"],
+            "start_mint":row["start_mint"],"amount":sample["amount"],
+            "original_output":sample["output"],"original_modeled_net":sample["estimated_net"],
+            "venues":sorted({l["venue"] for l in legs}),"pools":sorted(l["pool"] for l in legs),
+            "positive_economic_candidate":False,"net_profit_verified":False,**SAFE})
+    orders=[]
+    def coverage(items):
+        return (set(v for item in items for v in item["venues"]),
+                set(p for item in items for p in item["pools"]),
+                {item["start_mint"] for item in items})
+    present=tuple(h for h in (4,5,6) if by_hops[h])
+    for order in permutations(present):
+        chosen=[]
+        for h in order:
+            venues,pools,mints=coverage(chosen)
+            def score(c):
+                return (-len(set(c["venues"])-venues),-int(c["start_mint"] not in mints),
+                        -len(set(c["pools"])-pools),-len(c["venues"]),c["id"])
+            chosen.append(min(by_hops[h],key=score))
+        selected=sorted(chosen,key=lambda c:c["hops"])
+        venues,pools,mints=coverage(selected)
+        orders.append(((-len(venues),-len(mints),-len(pools),
+                        tuple(c["id"] for c in selected)),selected))
+    selected=min(orders,key=lambda x:x[0])[1] if orders else []
+    venues,pools,mints=coverage(selected)
+    return {"status":"SEPARATE_NONPOSITIVE_SIGNED_COVERAGE_SELECTION",
+        "policy":COVERAGE_CONTROL_POLICY,
+        "eligible_counts_by_hops":{str(h):len(by_hops[h]) for h in by_hops},
+        "selected":selected,"covered_venues":sorted(venues),"distinct_pools":len(pools),
+        "distinct_start_mints":len(mints),"missing_hop_counts":[h for h in by_hops if not by_hops[h]],
+        "cross_mint_net_ranked":False,"excluded_from_positive_economic_inventory":True,
+        "net_profit_verified":False,**SAFE}
+
+
 def _write(path, value):
     import os,tempfile
     path=Path(path)
@@ -1245,7 +1314,8 @@ def verify_economic_clock_selection(fixture,attempt,receipt):
 
 
 def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
-                                       retain_receipt,prior_signatures=()):
+                                       retain_receipt,prior_signatures=(),
+                                       nonpositive_coverage_control=False):
     """Replay one independently priced candidate at its retained Clock.
 
     The caller supplies a durable receipt writer. Preserve the raw signed
@@ -1264,7 +1334,8 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     local_rpc_only(rpc)
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("economic contextual replay requires isolated offline fork")
-    if (not callable(retain_receipt) or type(amount) is not int or not 0<amount<2**64
+    if (type(nonpositive_coverage_control) is not bool
+            or not callable(retain_receipt) or type(amount) is not int or not 0<amount<2**64
             or not isinstance(prior_signatures,(list,tuple,set,frozenset))
             or any(not isinstance(x,str) or not x for x in prior_signatures)
             or len(set(prior_signatures))!=len(prior_signatures)):
@@ -1283,10 +1354,12 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
         raise ValueError("contextual economic replay native model differs on recomputation")
     target=contextual_replay_target(fixture)
     if (model.get("pricing_clock")!=target or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
-            or type(model.get("estimated_net_delta")) is not int or model["estimated_net_delta"]<=0
+            or type(model.get("estimated_net_delta")) is not int
+            or (model["estimated_net_delta"]>0 if nonpositive_coverage_control else model["estimated_net_delta"]<=0)
+            or (nonpositive_coverage_control and len(pools) not in (4,5,6))
             or model.get("net_profit_verified") is not False
             or any(model.get(k) is not False for k in SAFE)):
-        raise ValueError("contextual economic replay requires costed positive native source model")
+        raise ValueError("contextual economic replay native model does not satisfy selected costed control policy")
     try:
         receipt=run_four_to_six_venue(rpc,fixture,amount_in=amount,
             ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
@@ -1312,6 +1385,8 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
         "priority_fee_sensitivity":sensitivity,"source_terminal_matches":matched,
         "distinct_prior_and_replay_packets":len(seen),"packet_signatures":sorted(seen),
         "excluded_from_primary_inventory":True,"fresh_source_capture":False,
+        "nonpositive_coverage_control":nonpositive_coverage_control,
+        "excluded_from_positive_economic_inventory":nonpositive_coverage_control,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 

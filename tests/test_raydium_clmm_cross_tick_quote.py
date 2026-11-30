@@ -141,7 +141,7 @@ class NativeRaydiumBoundaryTests(unittest.TestCase):
     def test_dynamic_fee_groups_and_source_decay(self):
         from arb.raydium_clmm_native_math import DynamicFeeWalk,sqrt_price_at_tick
         info={"filter_period":5,"decay_period":100,"reduction_factor":5000,
-              "dynamic_fee_control":1000,"max_volatility_accumulator":100000,
+              "dynamic_fee_control":50000,"max_volatility_accumulator":100000,
               "tick_spacing_index_reference":-5,"volatility_reference":10000,
               "volatility_accumulator":20000,"last_update_timestamp":100}
         walk=DynamicFeeWalk(info,1,0,110)

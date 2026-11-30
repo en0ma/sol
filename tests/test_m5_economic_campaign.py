@@ -748,3 +748,27 @@ class ContextualEconomicReplayGuardTests(unittest.TestCase):
             runner.assert_not_called()
 
 if __name__=="__main__":unittest.main()
+
+
+class NonpositiveCoverageSelectionTests(unittest.TestCase):
+    def test_hop_coverage_is_not_cross_mint_profit_ranking(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import select_nonpositive_coverage_controls,BASE
+        def row(rid,hops,venues,start="A",net=-1):
+            mints=[start]+[rid+str(i) for i in range(hops-1)]+[start]
+            return {"id":rid,"hops":hops,"source_slot":100,
+                "fixture_sha256":"a"*64,"manifest_sha256":"b"*64,"start_mint":start,
+                "legs":[{"venue":venues[i],"pool":rid+str(i),"input":mints[i],
+                         "output":mints[i+1]} for i in range(hops)],
+                "size_plan":{"samples":[{"amount":BASE,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                       "output":BASE-1,"estimated_net":net}]}}
+        rows=[row("a",4,["orca"]*4),row("b",4,["pumpswap"]*4,"B",-1000000),
+              row("c",5,["orca","raydium_cpmm","raydium_clmm","orca","orca"]),
+              row("d",6,["meteora_dlmm","meteora_damm_v2","raydium_amm_v4"]*2,"C"),
+              row("e",4,["orca"]*4,"D",1)]
+        with patch("arb.m5_economic_campaign.rank_positive",return_value=[{"id":"e"}]):
+            result=select_nonpositive_coverage_controls(rows)
+            self.assertEqual([r["id"] for r in result["selected"]],["b","c","d"])
+            self.assertEqual(len(result["covered_venues"]),7)
+            self.assertFalse(result["cross_mint_net_ranked"])
+            self.assertEqual(result,select_nonpositive_coverage_controls(rows[::-1]))
