@@ -439,6 +439,8 @@ def verify_sparse_tick_fixture(fixture):
         return []
     verify(fixture)
     rows=extract_pool_states(fixture)
+    if len(rows)!=len(fixture["leg_evidence_by_index"]):
+        raise ValueError("Whirlpool contextual leg inventory differs")
     missing=set()
     for i,(row,proof) in enumerate(zip(rows,fixture["leg_evidence_by_index"])):
         aux=proof["auxiliary"];claim=aux.get("sparse_tick_source")

@@ -52,6 +52,31 @@ class FeeSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"required contextual"):
             self.bind()
 
+    def test_canonical_orca_null_arrays_are_optional_but_vault_is_not(self):
+        from arb.whirlpool_ticks import CANONICAL_SWAP_ARRAY_POLICY
+        def load(l):
+            keys,proof=load_leg(l)
+            return [*keys,"tick-a","tick-b"],{**proof,"auxiliary":{
+                "orca_tick_array_policy":CANONICAL_SWAP_ARRAY_POLICY,
+                "tick_arrays":["tick-a","tick-b"],"oracle":"oracle"}}
+        legacy=prepare_fee_capture(plan(self.path),"A",self.base,
+            load_leg=load,optional_addresses=lambda l:[])
+        self.assertIn("tick-a",legacy["required_addresses"])
+        prepared=prepare_fee_capture(plan(self.path),"A",self.base,
+            load_leg=load,optional_addresses=lambda l:[],allow_canonical_orca_sparse=True)
+        self.assertEqual(prepared["optional_addresses"],["tick-a","tick-b"])
+        self.assertIn("vault-p",prepared["required_addresses"])
+        self.assertIn("tick-a",prepared["combined_addresses"])
+        self.assertNotIn("tick-a",prepared["required_addresses"])
+        # A caller cannot supply an optional tick role that aliases a mint.
+        def bad(l):
+            keys,proof=load(l)
+            proof["auxiliary"]["tick_arrays"]=["A"]
+            return keys,proof
+        blocked=prepare_fee_capture(plan(self.path),"A",self.base,
+            load_leg=bad,optional_addresses=lambda l:[],allow_canonical_orca_sparse=True)
+        self.assertEqual(blocked["status"],"FEE_ONLY_PATH_UNAVAILABLE")
+
     def test_budget_fallback_preserves_route_and_path_order(self):
         prepared=prepare_fee_capture(plan([leg("p",WSOL,"H"),leg("q","H","A")],self.path),
             "A",self.base,load_leg=load_leg,optional_addresses=lambda l:[],max_accounts=5)
