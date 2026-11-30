@@ -58,6 +58,35 @@ class HistoricalRecoveryTests(unittest.TestCase):
                 baseline_artifacts(p,root,RECENT_BASELINE_RUN)
             with self.assertRaises(ValueError):baseline_artifacts(p,root,1)
 
+    def test_primary_325_baseline_pins_eight_rejections_and_all_packet_partitions(self):
+        from arb.m5_historical_recovery import PRIMARY_325_RUN,baseline_artifacts
+        import tempfile
+        from pathlib import Path
+        original,metrics=self.baseline()
+        for i,m in enumerate(metrics):
+            desired=14 if i<2 else 13
+            while m["verified"]<desired:
+                rid=m["failures"].pop(0)["id"]
+                m["verified"]+=1;m["independently_audited"]+=1
+                m["verified_route_ids"].append(rid)
+                m["distinct_packet_signatures"].extend((rid+"a",rid+"b"))
+                m["audited_source_bindings"].append({"id":rid,"fixture_sha256":"a"*64,
+                    "pools":["p","q","r"],"start_mint":"A"})
+        metrics[0]["distinct_rejected_prefix_packet_signatures"]=["prior-prefix"]
+        metrics[1]["distinct_final_rejected_packet_signatures"]=["prior-terminal"]
+        metrics[2]["distinct_rejected_retry_packet_signatures"]=["prior-retry"]
+        rejected,failures,signatures=validate_baseline(original,metrics,baseline_run=PRIMARY_325_RUN)
+        self.assertEqual(len(rejected),8)
+        self.assertEqual(len(signatures),267)
+        self.assertEqual([len(rejected[i::3]) for i in range(3)],[3,3,2])
+        metrics[9]["distinct_packet_signatures"][0]="prior-prefix"
+        with self.assertRaises(ValueError):
+            validate_baseline(original,metrics,baseline_run=PRIMARY_325_RUN)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);p=root/"original.json";p.write_text("{}")
+            with self.assertRaisesRegex(ValueError,"pinned primary 325"):
+                baseline_artifacts(p,root,PRIMARY_325_RUN)
+
     def test_forged_source_and_replay_rejected(self):
         original,metrics=self.baseline()
         for mutation in ("assignment","signature","source","failure"):
