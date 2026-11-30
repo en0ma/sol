@@ -224,6 +224,34 @@ def refinement_amounts(base_samples,*,upper):
                 chosen.append(n)
                 if len(chosen)==8:
                     return sorted(chosen)
+    # Probe boundaries where two incomplete samples reach different legs.
+    # Only native re-pricing, not interpolation, may establish a full quote.
+    partial=[]
+    for left,right in zip(base_samples,base_samples[1:]):
+        a,b=left["amount"],right["amount"]
+        lp=left.get("blocked_native_prefix");rp=right.get("blocked_native_prefix")
+        if (left.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+                or right.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+                or not isinstance(lp,dict) or not isinstance(rp,dict)):
+            continue
+        for prefix in (lp,rp):
+            if (type(prefix.get("completed_legs")) is not int
+                    or not 0<=prefix["completed_legs"]<=5
+                    or type(prefix.get("blocked_leg_input")) is not int
+                    or not 0<prefix["blocked_leg_input"]<2**64
+                    or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
+                raise ValueError("invalid economic blocked native prefix")
+        progress=abs(lp["completed_legs"]-rp["completed_legs"])
+        if not progress or a>=upper or b-a<=1:
+            continue
+        partial.append((progress,a,min(b,upper)))
+    partial.sort(key=lambda p:(-p[0],-Fraction(p[2]-p[1],p[1]),p[1]))
+    for _,a,b in partial:
+        for n in (isqrt(a*b),a+(b-a)//2,a+(b-a)//4,a+3*(b-a)//4):
+            if a<n<b and n not in original and n not in chosen:
+                chosen.append(n)
+                if len(chosen)==8:
+                    return sorted(chosen)
     return sorted(chosen)
 
 
@@ -243,12 +271,14 @@ def economic_size_plan(fixture,grid):
 
 def _economic_size_plan(fixture,grid):
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
-    base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"])
+    base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"],
+        retain_blocked_prefix=True)
     meta=refinement_metadata(base["samples"],grid["additional_size_bound_base_units"])
     extras=meta["additional_amounts"]
     if not extras:
         return base,None
-    refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}))
+    refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}),
+        retain_blocked_prefix=True)
     if any(refined.get(k)!=base.get(k) for k in ("source_slot","manifest_sha256","start_mint",
             "pricing_clock","requested_input","status",*SAFE)):
         raise ValueError("refined economic plan source identity differs")

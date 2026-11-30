@@ -550,7 +550,42 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         "protocol_exact_verified":False,"net_profit_verified":False,**SAFE}
 
 
-def primary_economic_size_plan(fixture,*,amount_in,amounts=None):
+def source_blocked_prefix_summary(fixture,model,amount):
+    """Authenticate partial native progress without inventing terminal economics."""
+    if model.get("reason")!="NATIVE_ROUTE_MODEL_BLOCKED":
+        return None
+    chain=model.get("native_chain")
+    if not isinstance(chain,dict):
+        raise ValueError("missing native blocked prefix")
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    blocked=chain.get("blocked_leg_index")
+    trace=chain.get("quoted_legs")
+    if (chain.get("status")!="NATIVE_ROUTE_INDICATIVE_BLOCKED"
+            or type(blocked) is not int or not 0<=blocked<len(venues)
+            or chain.get("blocked_venue")!=venues[blocked]
+            or model.get("blocked_leg")!=blocked or model.get("blocked_venue")!=venues[blocked]
+            or not isinstance(trace,list) or len(trace)!=blocked
+            or any(chain.get(k) is not False for k in (*SAFE,"full_route_quoted",
+                "signed_simulation_verified","net_profit_verified"))):
+        raise ValueError("native blocked prefix identity differs")
+    current=amount
+    for i,leg in enumerate(trace):
+        if not isinstance(leg,dict):
+            raise ValueError("native blocked prefix trace malformed")
+        out=leg.get("output_base_units")
+        if (leg.get("index")!=i or leg.get("venue")!=venues[i] or leg.get("pool")!=pools[i]
+                or leg.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                or leg.get("input_base_units")!=current or type(out) is not int or not 0<out<2**64):
+            raise ValueError("native blocked prefix amount continuity differs")
+        current=out
+    return {"completed_legs":blocked,"blocked_venue":venues[blocked],
+            "blocked_pool":pools[blocked],"blocked_leg_input":current,
+            "blocked_leg_input_mint":fixture["route_mints"][blocked],
+            "native_reason":chain.get("reason"),
+            "full_route_quoted":False,**SAFE}
+
+
+def primary_economic_size_plan(fixture,*,amount_in,amounts=None,retain_blocked_prefix=False):
     """Compare three sizes for one route, before any signed simulation.
 
     Only a positive estimated message-fee net can displace the requested
@@ -617,9 +652,12 @@ def primary_economic_size_plan(fixture,*,amount_in,amounts=None):
         elif (status!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
                 or any(v is not None for v in (output,gross,cost,net))):
             raise ValueError("blocked primary size model contains economic results")
+        prefix=source_blocked_prefix_summary(fixture,model,size) if retain_blocked_prefix else None
         samples.append({"amount":size,"status":status,"output":output,
             "gross":gross,"estimated_message_fee":cost,"estimated_net":net,
-            "reason":model.get("reason"),"net_profit_verified":False,**SAFE})
+            "reason":model.get("reason"),
+            **({"blocked_native_prefix":prefix} if prefix is not None else {}),
+            "net_profit_verified":False,**SAFE})
     positive=[row for row in samples if type(row["estimated_net"]) is int
               and row["estimated_net"]>0]
     best=max(positive,key=lambda row:(row["estimated_net"],

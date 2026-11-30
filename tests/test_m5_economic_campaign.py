@@ -253,6 +253,24 @@ class EconomicCampaignTests(unittest.TestCase):
             "reason":"CONTEXTUAL_CLOCK_MODEL_UNAVAILABLE"}],upper=1000),[])
         self.assertEqual(refinement_amounts(samples,upper=100),[])
 
+    def test_all_blocked_prefix_progress_refines_without_promoting_partial_output(self):
+        from arb.m5_economic_campaign import refinement_amounts
+        def sample(amount,completed):
+            return {"amount":amount,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+                "gross":None,"estimated_net":None,"output":None,
+                "reason":"NATIVE_ROUTE_MODEL_BLOCKED",
+                "blocked_native_prefix":{"completed_legs":completed,
+                    "blocked_leg_input":amount,"full_route_quoted":False,**SAFE}}
+        base=[sample(10,0),sample(100,2),sample(1000,1)]
+        refined=refinement_amounts(base,upper=1000)
+        self.assertIn(31,refined)
+        self.assertIn(316,refined)
+        self.assertLessEqual(len(refined),8)
+        self.assertEqual(refinement_amounts([sample(10,0),sample(100,0)],upper=100),[])
+        base[1]["blocked_native_prefix"]["full_route_quoted"]=True
+        with self.assertRaisesRegex(ValueError,"invalid economic blocked"):
+            refinement_amounts(base,upper=1000)
+
     def test_refinement_retains_base_samples_and_ranks_only_costed_net(self):
         from unittest.mock import patch
         from arb.m5_economic_campaign import (economic_size_plan,refinement_amounts,
