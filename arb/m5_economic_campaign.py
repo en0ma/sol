@@ -1898,6 +1898,212 @@ def audit_experimental_pump_flat_controls(source_directory,results_directory,aud
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory):
+    """Replay only archived DLMM-blocked rows, retaining original grid coverage.
+
+    This uses the same fresh grid refinement, source-byte decoder and rank
+    as the live-source research pipeline. Historical result bytes are
+    unchanged; newly observed complete samples are an isolated experiment.
+    """
+    from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
+    originals,report,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    rows=[];recovered=[];blocked_samples=0
+    for old in report["pricing_rows"]:
+        old_plan=old.get("size_plan")
+        blocked=[s for s in (old_plan or {}).get("samples",[])
+            if (s.get("blocked_native_prefix") or {}).get("blocked_venue")=="meteora_dlmm"]
+        if not blocked:
+            continue
+        blocked_samples+=len(blocked)
+        original=originals[old["id"]]
+        f=_fixture(Path(source_directory),original)
+        grid=source_size_grid(f)
+        plan,meta=economic_size_plan(f,grid,optimize_positive=True,capacity_refinement=True)
+        old_by_size={s["amount"]:s for s in old_plan["samples"]}
+        for sample in plan["samples"]:
+            if sample["amount"] in old_by_size and sample!=old_by_size[sample["amount"]]:
+                raise ValueError("DLMM capacity experiment changed original native sample")
+        row={**original,"size_grid":grid,"size_plan":plan,"net_profit_verified":False,
+             **({"size_refinement":meta} if meta is not None else {})}
+        rows.append(row)
+        capacity=(meta or {}).get("dlmm_capacity_refinement") or {}
+        amounts=set(capacity.get("additional_amounts",[]))
+        for sample in plan["samples"]:
+            if sample["amount"] not in amounts:
+                continue
+            if sample["amount"] in old_by_size or sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+                # A measured native chain can still lose a model on repeated
+                # runtime unavailability. Never count that as a recovered sample.
+                continue
+            recovered.append({"id":original["id"],"hops":original["hops"],
+                "start_mint":original["start_mint"],"source_slot":original["source_slot"],
+                "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
+                "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
+                "estimated_net":sample["estimated_net"],"original_route_complete":any(
+                    s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in old_plan["samples"]),
+                "net_profit_verified":False,**SAFE})
+    ranked=rank_positive(rows)
+    eligible={(r["id"],r["amount"]):r for r in recovered}
+    positive=[eligible[(c["id"],c["amount"])] for c in ranked if (c["id"],c["amount"]) in eligible]
+    # Positive candidates are ranked within their own mint by rank_positive.
+    # A nonpositive long-hop control demonstrates coverage, not an opportunity.
+    selected=[];used=set()
+    for item in positive[:3]:
+        selected.append({**item,"control":"positive-"+item["id"],"nonpositive":False})
+        used.add(item["id"])
+    for h in (6,5,4):
+        choices=[r for r in recovered if r["hops"]==h and r["id"] not in used
+            and type(r["estimated_net"]) is int and r["estimated_net"]<=0]
+        if choices:
+            item=min(choices,key=lambda r:(r["original_route_complete"],r["id"],abs(r["amount"]-BASE),r["amount"]))
+            selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
+            used.add(item["id"])
+    return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
+        "policy":DLMM_CAPACITY_REFINEMENT_POLICY,"baseline_run":PUMP_FLAT_329_PINNED_RUN,
+        "baseline_artifact_digests":PUMP_FLAT_329_DIGESTS,"original_packets":sorted(prior),
+        "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
+        "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
+        "previously_unpriced_routes_recovered":len({r["id"] for r in recovered if not r["original_route_complete"]}),
+        "new_positive_ranked_samples":len(positive),"pricing_rows":rows,"recovered":recovered,"selected":selected,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
+
+
+def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
+    originals,_,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    if (plan.get("original_packets")!=sorted(prior)
+            or plan.get("baseline_artifact_digests")!=PUMP_FLAT_329_DIGESTS
+            or any(plan.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))):
+        raise ValueError("DLMM archive control baseline differs")
+    matches=[s for s in plan["selected"] if s["control"]==control]
+    if len(matches)!=1:
+        raise ValueError("DLMM archive control selection differs")
+    selected=matches[0];original=originals[selected["id"]]
+    fixture=_fixture(Path(source_directory),original)
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    model=contextual_economic_model(fixture,amount_in=selected["amount"])
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("source_slot")!=selected["source_slot"]
+            or model.get("manifest_sha256")!=selected["manifest_sha256"]
+            or model.get("output_base_units")!=selected["output"]
+            or model.get("gross_delta")!=selected["gross"]
+            or model.get("estimated_net_delta")!=selected["estimated_net"]
+            or type(selected.get("estimated_net")) is not int
+            or selected["nonpositive"] is not (selected["estimated_net"]<=0)
+            or (selected["nonpositive"] and original["hops"] not in (4,5,6))
+            or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+        raise ValueError("DLMM archive selected model differs")
+    return fixture,original,selected,model,prior
+
+
+def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prior):
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock
+    from arb.m5_source_indicative_route_chain import compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    amount=selected["amount"];seen=set(prior)
+    if receipt.get("status")=="SIGNED_PREFIX_REJECTED_NOT_ATOMIC_ACCEPTANCE":
+        evidence=audit_economic_prefix(receipt,fixture,original,amount)
+        reserve_economic_rejected_signature(evidence,seen,set())
+        return {"status":"SIGNED_PREFIX_REJECTED","rejection":evidence,"new_packets":[evidence["signature"]],**SAFE}
+    if not (receipt.get("signed_atomic_simulation_verified") is True and receipt.get("rollback_failure_case_verified") is True):
+        evidence=audit_economic_rejected_packet(receipt,fixture,original,amount)
+        reserve_economic_rejected_signature(evidence,seen,set())
+        return {"status":"SIGNED_RECEIPT_NOT_ACCEPTED","rejection":evidence,
+            "new_packets":[evidence["signature"]] if evidence is not None else [],**SAFE}
+    core=audit_signed_core(receipt,fixture,original,amount)
+    reserve_receipt_signatures(receipt,seen)
+    if len(seen)!=len(prior)+2:
+        raise ValueError("DLMM archive control packet coverage differs")
+    clock=audit_contextual_replay_clock(fixture,receipt)
+    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    costs=signed_net_economics(receipt,start_mint=original["start_mint"],source_slot=original["source_slot"],
+        fixture=fixture,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"])
+    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
+    return {"status":"INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED","new_packets":sorted(seen-set(prior)),
+        "core":core,"clock":clock,"comparison":comparison,"economics":costs,"priority_sensitivity":sensitivity,
+        "source_terminal_matches":core["positive_post_balances"][-1]==model["output_base_units"],
+        "net_profit_verified":False,**SAFE}
+
+
+def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_directory,plan,output,*,control):
+    import os
+    from arb.pumpswap_local_simulation import local_rpc_only
+    from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+    from arb.atomic_graph_coordinator import SignedPrefixFailure
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("DLMM archive controls require isolated offline fork")
+    fixture,original,selected,model,prior=archived_dlmm_control_binding(
+        source_directory,results_directory,audit_directory,plan,control)
+    root=Path(output);root.mkdir(parents=True,exist_ok=False)
+    _write(root/"source-model.json",model)
+    result={"control":control,"selected":selected,"status":"SIGNED_PREPARATION_BLOCKED",
+        "receipt_sha256":None,"new_packets":[],"fresh_source_capture":False,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    packet=None
+    try:
+        packet=run_four_to_six_venue(rpc,fixture,amount_in=selected["amount"],
+            ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
+    except SignedPrefixFailure as exc:
+        packet=exc.packet
+    except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
+        result.update(error_class=type(exc).__name__,diagnostic=str(exc)[:450])
+    if packet is not None:
+        _write(root/"signed-receipt.json",packet)
+        result["receipt_sha256"]=hashlib.sha256((root/"signed-receipt.json").read_bytes()).hexdigest()
+        result.update(reconcile_archived_dlmm_receipt(fixture,original,selected,model,packet,prior))
+    _write(root/"control-result.json",result)
+    return result
+
+
+def audit_archived_dlmm_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
+    rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory)
+    if rebuilt!=plan:
+        raise ValueError("DLMM archive capacity search differs on independent recomputation")
+    root=Path(controls_directory)
+    expected={s["control"] for s in rebuilt["selected"]}
+    if {p.name for p in root.iterdir() if p.is_dir()}!=expected:
+        raise ValueError("DLMM archive control inventory differs")
+    seen=set(plan["original_packets"]);rows=[]
+    for selected in rebuilt["selected"]:
+        control=selected["control"];folder=root/control
+        fixture,original,chosen,model,prior=archived_dlmm_control_binding(
+            source_directory,results_directory,audit_directory,plan,control)
+        row=json.loads((folder/"control-result.json").read_bytes())
+        if (row.get("control")!=control or row.get("selected")!=chosen
+                or json.loads((folder/"source-model.json").read_bytes())!=model
+                or any(row.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified",
+                    "independent_svm_replay")) or row.get("excluded_from_primary_inventory") is not True
+                or row.get("excluded_from_positive_economic_inventory") is not True):
+            raise ValueError("DLMM archive result source binding differs")
+        path=folder/"signed-receipt.json"
+        if row.get("receipt_sha256") is None:
+            if path.exists() or row.get("status")!="SIGNED_PREPARATION_BLOCKED" or row.get("new_packets")!=[] or not isinstance(row.get("error_class"),str):
+                raise ValueError("DLMM archive preparation rejection differs")
+        else:
+            raw=path.read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=row["receipt_sha256"]:
+                raise ValueError("DLMM archive retained packet digest differs")
+            evidence=reconcile_archived_dlmm_receipt(fixture,original,chosen,model,json.loads(raw),prior)
+            if any(row.get(k)!=v for k,v in evidence.items()) or seen.intersection(evidence["new_packets"]):
+                raise ValueError("DLMM archive independent signed audit differs")
+            seen.update(evidence["new_packets"])
+        rows.append(row)
+    accepted=[r for r in rows if r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
+    matched=[r for r in accepted if r["source_terminal_matches"] and r["comparison"]["all_execution_leg_outputs_match"] is True]
+    return {"status":"ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED",
+        "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
+        "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
+        "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),
+        "positive_estimated_net_with_parity":sum(type(r["economics"]["estimated_net_delta_start_mint_base_units"]) is int
+            and r["economics"]["estimated_net_delta_start_mint_base_units"]>0 for r in matched),
+        "new_packets":sorted(seen-set(plan["original_packets"])),"rows":rows,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     """Select fresh nonpositive coverage only after independent native audit.
 
