@@ -1395,6 +1395,116 @@ PRIMARY_327_REPORT_SHA256="eef9f437b58ba58fc4c4e3613440e982712628819b95ceaf3c28b
 PRIMARY_327_SOURCE_SHA256="2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5"
 
 
+FRESH_COVERAGE_POLICY="INDEPENDENTLY_PRICED_FRESH_NONPOSITIVE_LONG_HOPS_V1"
+
+
+def verified_economic_packet_partition(report,audit):
+    """Return all already audited accepted, rejected and prefix signatures."""
+    if (audit.get("status")!="ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED"
+            or any(audit.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))):
+        raise ValueError("fresh long-hop selection requires independent economic audit")
+    seen=set();groups={}
+    for key in ("packet_signatures","rejected_packet_signatures","rejected_prefix_packet_signatures"):
+        values=audit.get(key)
+        if (not isinstance(values,list) or any(not isinstance(v,str) or not v for v in values)
+                or values!=sorted(set(values)) or values!=report.get(key) or seen.intersection(values)):
+            raise ValueError("fresh long-hop original signature partition differs")
+        seen.update(values);groups[key]=values
+    if (type(audit.get("independently_accepted")) is not int
+            or audit["independently_accepted"]<0
+            or 2*audit["independently_accepted"]!=len(groups["packet_signatures"])
+            or audit["independently_accepted"]!=report.get("independently_accepted")):
+        raise ValueError("fresh long-hop original acceptance count differs")
+    return seen
+
+
+def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
+    """Select fresh nonpositive coverage only after independent native audit.
+
+    Bind all three exact artifact byte streams, original fixture identities,
+    pricing coverage and original signature partition. The primary inventory
+    remains separate. Missing hop classes remain explicit rather than being
+    filled by historical or synthetic controls.
+    """
+    source_raw=(Path(source_directory)/"economic-source-inventory.json").read_bytes()
+    report_raw=(Path(results_directory)/"economic-offline-report.json").read_bytes()
+    audit_raw=(Path(audit_directory)/"economic-independent-audit.json").read_bytes()
+    inventory=json.loads(source_raw);report=json.loads(report_raw);audit=json.loads(audit_raw)
+    source_digest=hashlib.sha256(source_raw).hexdigest()
+    report_digest=hashlib.sha256(report_raw).hexdigest()
+    candidate_digest=inventory["candidate_inventory_sha256"]
+    captured=validate_source_inventory(inventory)
+    verify_capture_journal(Path(source_directory),inventory)
+    if (report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
+            or report.get("historical_source_identity") is not None
+            or audit.get("historical_source_identity") is not None
+            or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or report.get("primary_exclusion_rechecked") is not True
+            or report.get("source_inventory_sha256")!=source_digest
+            or audit.get("source_inventory_sha256")!=source_digest
+            or audit.get("offline_report_sha256")!=report_digest
+            or report.get("candidate_inventory_sha256")!=candidate_digest
+            or audit.get("candidate_inventory_sha256")!=candidate_digest
+            or report.get("source_captured")!=len(captured)
+            or audit.get("captured_fixtures_rechecked")!=len(captured)
+            or report.get("ranked_positive")!=rank_positive(report["pricing_rows"])
+            or audit.get("positive_modeled_candidates")!=len(report["ranked_positive"])):
+        raise ValueError("fresh long-hop source/economic audit binding differs")
+    originals={r["id"]:r for r in captured}
+    if len(originals)!=len(captured):
+        raise ValueError("duplicate fresh coverage source identity")
+    for row in report["pricing_rows"]:
+        original=originals.get(row["id"])
+        if original is None or any(row.get(k)!=v for k,v in original.items()):
+            raise ValueError("fresh coverage pricing row source differs")
+    counts=pricing_coverage(captured,report["pricing_rows"])
+    if any(report.get(k)!=v for k,v in counts.items()):
+        raise ValueError("fresh long-hop original pricing coverage differs")
+    if audit.get("size_plans_recomputed")!=sum(r.get("size_plan") is not None for r in report["pricing_rows"]):
+        raise ValueError("fresh long-hop independently recomputed plan count differs")
+    seen=verified_economic_packet_partition(report,audit)
+    selection=select_nonpositive_coverage_controls(report["pricing_rows"])
+    # Only original source fixtures with the exact recomputed plan and
+    # contextual Clock are eligible. Reopen each selected fixture before
+    # exposing it to the signer, even though the earlier audit did so.
+    by_id={r["id"]:r for r in report["pricing_rows"]}
+    for selected in selection["selected"]:
+        original=originals[selected["id"]]
+        f=pinned_coverage_fixture(source_directory,original,selected)
+        row=by_id[selected["id"]]
+        from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+        clock=contextual_pricing_clock(f)
+        if clock is None or row["size_plan"].get("pricing_clock")!=clock:
+            raise ValueError("fresh coverage selected sample lacks bound source Clock")
+    binding={"status":"FRESH_LONG_HOP_COVERAGE_INPUTS_RECHECKED","policy":FRESH_COVERAGE_POLICY,
+        "source_inventory_sha256":source_digest,"offline_report_sha256":report_digest,
+        "economic_independent_audit_sha256":hashlib.sha256(audit_raw).hexdigest(),
+        "candidate_inventory_sha256":candidate_digest,"source_captured":len(captured),
+        "original_distinct_packets":len(seen),"selection":selection,
+        "primary_exclusion_rechecked":True,"excluded_from_primary_inventory":True,
+        "excluded_from_positive_economic_inventory":True,"net_profit_verified":False,**SAFE}
+    return originals,binding,report,seen
+
+
+def selected_coverage_model(fixture,original,selected):
+    """Recompute the chosen exact sample; never reinterpret a loss as profit."""
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    if (selected["id"]!=original["id"] or selected["hops"]!=original["hops"]
+            or selected.get("positive_economic_candidate") is not False
+            or any(selected.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or type(selected.get("amount")) is not int or not 0<selected["amount"]<2**64
+            or type(selected.get("original_modeled_net")) is not int or selected["original_modeled_net"]>0):
+        raise ValueError("invalid selected fresh long-hop control")
+    model=contextual_economic_model(fixture,amount_in=selected["amount"])
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("output_base_units")!=selected["original_output"]
+            or model.get("estimated_net_delta")!=selected["original_modeled_net"]
+            or model.get("net_profit_verified") is not False
+            or any(model.get(k) is not False for k in SAFE)):
+        raise ValueError("fresh long-hop exact sample changed during native recomputation")
+    return model
+
+
 def pinned_327_coverage_inputs(source_directory,prior_directory):
     """Pin source and original complete economic report before selection."""
     root=Path(source_directory);prior=Path(prior_directory)

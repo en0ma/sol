@@ -772,3 +772,21 @@ class NonpositiveCoverageSelectionTests(unittest.TestCase):
             self.assertEqual(len(result["covered_venues"]),7)
             self.assertFalse(result["cross_mint_net_ranked"])
             self.assertEqual(result,select_nonpositive_coverage_controls(rows[::-1]))
+
+
+class FreshCoverageBindingTests(unittest.TestCase):
+    def test_original_packet_groups_must_be_disjoint(self):
+        from arb.m5_economic_campaign import verified_economic_packet_partition
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        report={"packet_signatures":["a","b"],"rejected_packet_signatures":["c"],
+                "rejected_prefix_packet_signatures":["d"],"independently_accepted":1}
+        audit={**report,"status":"ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+            "net_profit_verified":False,"independent_svm_replay":False,**safe}
+        self.assertEqual(verified_economic_packet_partition(report,audit),{"a","b","c","d"})
+        for bad in ({**audit,"rejected_prefix_packet_signatures":["a"]},
+                    {**audit,"independently_accepted":2},{**audit,"net_profit_verified":True}):
+            with self.assertRaises(ValueError):
+                verified_economic_packet_partition(report,bad)
+        both={**report,"rejected_prefix_packet_signatures":["c"]}
+        with self.assertRaisesRegex(ValueError,"partition differs"):
+            verified_economic_packet_partition(both,{**audit,**both})
