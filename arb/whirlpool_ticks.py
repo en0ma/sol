@@ -184,6 +184,46 @@ def start_tick(index, spacing):
     span = ARRAY_TICKS * spacing
     return (index // span) * span
 
+CANONICAL_SWAP_ARRAY_POLICY="ORCA_PROGRAM_DIRECTIONAL_TICK_ARRAYS_V1"
+
+
+def canonical_swap_array_starts(current_tick, spacing, a_to_b):
+    """Derive the program's directional sequence without invented edge PDAs.
+
+    Orca sparse_swap::get_start_tick_indexes shifts rightward searches when
+    the next initializable tick is in the next array, then removes starts
+    outside Tick::check_is_valid_start_tick. The left edge may straddle MIN.
+    Keep the legacy selector separate for replaying old source inventories.
+    """
+    if (type(current_tick) is not int or not -MAX_TICK<=current_tick<=MAX_TICK
+            or type(spacing) is not int or not 1<=spacing<=65535
+            or type(a_to_b) is not bool):
+        raise ValueError("invalid canonical Whirlpool direction or tick metadata")
+    span=ARRAY_TICKS*spacing
+    first=start_tick(current_tick if a_to_b else current_tick+spacing,spacing)
+    step=-span if a_to_b else span
+    minimum=start_tick(-MAX_TICK,spacing)
+    starts=[first+i*step for i in range(3)]
+    starts=[s for s in starts if minimum<=s<=MAX_TICK]
+    if not starts:
+        raise ValueError("canonical Whirlpool has no directional tick array")
+    return starts
+
+
+def canonical_swap_array_addresses(pool,current_tick,spacing,a_to_b):
+    return addresses(pool,canonical_swap_array_starts(current_tick,spacing,a_to_b))
+
+
+def canonical_instruction_tick_arrays(pool,current_tick,spacing,a_to_b):
+    """Legacy swap has three account positions even at a valid short edge.
+
+    Repeating the last valid PDA supplies no additional array or liquidity.
+    Program sparse sequence selection deduplicates account keys.
+    """
+    keys=canonical_swap_array_addresses(pool,current_tick,spacing,a_to_b)
+    return keys+[keys[-1]]*(3-len(keys))
+
+
 def candidate_starts(index, spacing):
     center = start_tick(index, spacing)
     span = spacing * ARRAY_TICKS
@@ -346,15 +386,23 @@ def contextual_sparse_tick_proof(pool,state,mint_in,aux,accounts,slot):
     direction=mint_in==state["token_mint_a"]
     tick=state["tick_current_index"];spacing=state["tick_spacing"]
     start=start_tick(tick,spacing)
-    if not direction and tick+spacing>=start+88*spacing:
-        raise ValueError("sparse Whirlpool shifted sequence unsupported")
-    expected=select_tick_arrays(pool,tick,spacing,direction)
+    policy=aux.get("orca_tick_array_policy")
+    if policy is None:
+        if not direction and tick+spacing>=start+88*spacing:
+            raise ValueError("sparse Whirlpool shifted sequence unsupported")
+        expected=select_tick_arrays(pool,tick,spacing,direction)
+        starts=[start+i*88*spacing*(-1 if direction else 1) for i in range(3)]
+        if any(s>MAX_TICK or s+88*spacing<=-MAX_TICK for s in starts):
+            raise ValueError("sparse Whirlpool boundary sequence unsupported")
+    elif policy==CANONICAL_SWAP_ARRAY_POLICY:
+        starts=canonical_swap_array_starts(tick,spacing,direction)
+        expected=addresses(pool,starts)
+    else:
+        raise ValueError("unknown Whirlpool tick array policy")
     supplied=aux.get("tick_arrays")
-    if not isinstance(supplied,list) or len(supplied)!=3 or set(supplied)!=set(expected):
+    if (not isinstance(supplied,list) or len(supplied)!=len(expected)
+            or set(supplied)!=set(expected)):
         raise ValueError("sparse Whirlpool canonical array sequence changed")
-    starts=[start+i*88*spacing*(-1 if direction else 1) for i in range(3)]
-    if any(s>MAX_TICK or s+88*spacing<=-MAX_TICK for s in starts):
-        raise ValueError("sparse Whirlpool boundary sequence unsupported")
     present=[];absent=[]
     for address,index in zip(expected,starts):
         if address not in accounts:
@@ -377,6 +425,7 @@ def contextual_sparse_tick_proof(pool,state,mint_in,aux,accounts,slot):
     return {"status":"SOURCE_OBSERVED_SPARSE_WHIRLPOOL_TICK_ARRAYS",
         "pool":pool,"source_slot":slot,"input_mint":mint_in,"a_to_b":direction,
         "ordered_arrays":expected,"present_arrays":present,"absent_arrays":absent,
+        **({"array_policy":policy,"ordered_array_starts":starts} if policy is not None else {}),
         "absence_is_rpc_observation":True,"protocol_exact_verified":False,
         "actionable":False,"broadcast":False,"live_execution_approved":False}
 
@@ -385,6 +434,7 @@ def verify_sparse_tick_fixture(fixture):
     from arb.source_snapshot_manifest import verify
     from arb.fixture_quote_execution_pipeline import extract_pool_states
     if not any(p.get("auxiliary",{}).get("sparse_tick_source") is not None
+               or p.get("auxiliary",{}).get("orca_tick_array_policy") is not None
                for p in fixture.get("leg_evidence_by_index",[])):
         return []
     verify(fixture)
@@ -392,13 +442,16 @@ def verify_sparse_tick_fixture(fixture):
     missing=set()
     for i,(row,proof) in enumerate(zip(rows,fixture["leg_evidence_by_index"])):
         aux=proof["auxiliary"];claim=aux.get("sparse_tick_source")
+        policy=aux.get("orca_tick_array_policy")
         if claim is None:
+            if policy is not None:
+                raise ValueError("canonical Whirlpool contextual array proof missing")
             continue
         if row["venue"]!="orca" or row["address"]!=proof["pool"]:
             raise ValueError("sparse Whirlpool route identity mismatch")
         actual=contextual_sparse_tick_proof(row["address"],row["decoded_pool_state"],
             fixture["route_mints"][i],aux,fixture["accounts"],fixture["state_accounts_observed_slot"])
-        if (actual!=claim or not actual["absent_arrays"]
+        if (actual!=claim or (policy is None and not actual["absent_arrays"])
                 or not set(actual["present_arrays"])<=set(fixture["state_account_addresses"])
                 or set(actual["absent_arrays"])&set(fixture["state_account_addresses"])):
             raise ValueError("sparse Whirlpool proof differs from contextual inventory")

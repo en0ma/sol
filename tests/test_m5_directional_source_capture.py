@@ -223,6 +223,30 @@ class SparseTickSourceTests(unittest.TestCase):
 
 
 class ContextClockTests(unittest.TestCase):
+    def test_canonical_orca_shift_and_short_boundary_sequences(self):
+        from arb.whirlpool_ticks import (canonical_swap_array_starts,
+            canonical_instruction_tick_arrays,CANONICAL_SWAP_ARRAY_POLICY,
+            contextual_sparse_tick_proof)
+        from unittest.mock import patch
+        vectors=[(86,1,False,[0,88,176]),(87,1,False,[88,176,264]),
+            (-1,1,True,[-88,-176,-264]),(-443608,1,True,[-443608,-443696]),
+            (-443635,1,True,[-443696]),(443600,1,False,[443520,443608]),
+            (443608,1,False,[443608]),(5567,64,False,[0,5632,11264]),
+            (5568,64,False,[5632,11264,16896])]
+        for tick,spacing,down,expected in vectors:
+            self.assertEqual(canonical_swap_array_starts(tick,spacing,down),expected)
+        with self.assertRaises(ValueError):canonical_swap_array_starts(0,True,True)
+        with patch("arb.whirlpool_ticks.addresses",side_effect=lambda pool,starts:[str(s) for s in starts]):
+            self.assertEqual(canonical_instruction_tick_arrays("pool",-443635,1,True),
+                ["-443696"]*3)
+            state={"token_mint_a":"A","token_mint_b":"B","tick_current_index":87,"tick_spacing":1}
+            aux={"tick_arrays":["88","176","264"],"orca_tick_array_policy":CANONICAL_SWAP_ARRAY_POLICY}
+            proof=contextual_sparse_tick_proof("pool",state,"B",aux,{},123)
+            self.assertEqual(proof["ordered_array_starts"],[88,176,264])
+            self.assertEqual(proof["absent_arrays"],aux["tick_arrays"])
+            with self.assertRaisesRegex(ValueError,"sequence changed"):
+                contextual_sparse_tick_proof("pool",{**state,"tick_current_index":86},"B",aux,{},123)
+
     def test_context_clock_is_exact_or_explicitly_unavailable(self):
         from arb.next_ten_fork_pool_probe import contextual_route_clock,CLOCK_SYSVAR,SAFETY
         raw=bytearray(40);raw[:8]=(123).to_bytes(8,"little")

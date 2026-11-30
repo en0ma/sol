@@ -145,7 +145,11 @@ def observed_absent_current_interval(state,mint_in,*,pool,fixture):
         raise ValueError("sparse current array absence required")
     spacing=state["tick_spacing"];current=state["tick_current_index"]
     start=start_tick(current,spacing)
-    low=max(-MAX_TICK,start)
+    if proof.get("array_policy") is not None:
+        # The independently checked program sequence may start to the right
+        # of the current tick. No initializable tick exists in that gap.
+        start=proof["ordered_array_starts"][0]
+    low=max(-MAX_TICK,min(start,current))
     high=min(MAX_TICK,start+(ARRAY_TICKS-1)*spacing)
     if not low<high:
         raise ValueError("empty sparse array has no bounded price interval")

@@ -712,7 +712,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
         "full_pool_discovery":{"pool_count_limit":None},
-        "reuse_authenticated_preliminary_headers":True, **SAFE}
+        "reuse_authenticated_preliminary_headers":True,
+        "canonical_orca_tick_arrays":True, **SAFE}
     candidate_rows,candidate_checksum=candidate_manifest(routes)
     report = {"status":"ECONOMIC_SOURCE_RESEARCH_ONLY", "source_pool_count":len(pools),
         "source_runtime_budget_seconds":seconds,"search":search_report,"candidate_count":len(routes),

@@ -66,7 +66,7 @@ def source_oracle(fixture,pool,state):
             **decode_oracle(base64.b64decode(data[0],validate=True),pool)}
 
 def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_unix,
-                               observed_absent_fixture=None,pool=None):
+                               observed_absent_fixture=None,pool=None,canonical_sequence=False):
     """Exact-input source-native Whirlpool adaptive fee/group tick traversal.
 
     Reimplements Orca FeeRateManager's reference decay, volatility accumulator,
@@ -75,7 +75,9 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
     liquidity boundaries fail closed rather than inventing zero-liquidity ticks.
     """
     from arb.orca_tick_math import sqrt_price_from_tick_index
-    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick
+    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts
+    if type(canonical_sequence) is not bool:
+        raise ValueError("explicit adaptive Whirlpool array policy required")
     if (not isinstance(oracle,dict) or oracle.get("oracle_layout_authenticated") is not True
             or any(oracle.get(k)is not False for k in SAFE)
             or type(observed_unix)is not int or observed_unix<0):
@@ -106,7 +108,8 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
     elif not isinstance(arrays,list) or not 1<=len(arrays)<=9:
         raise ValueError("authenticated source Whirlpool arrays required")
     span=ARRAY_TICKS*spacing
-    start=start_tick(current_tick,spacing)
+    start=(canonical_swap_array_starts(current_tick,spacing,down)[0]
+           if canonical_sequence else start_tick(current_tick,spacing))
     by_start={}
     for array in arrays:
         if (not isinstance(array,dict) or
@@ -143,6 +146,8 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
     else:
         extreme=(contiguous[-1]["start_tick"] if down else
                  contiguous[-1]["start_tick"]+span-1)
+    if canonical_sequence:
+        extreme=max(-MAX_TICK,min(MAX_TICK,extreme))
     if not -443636<=extreme<=443636:
         raise ValueError("Whirlpool authenticated source coverage out of bounds")
     end_price=sqrt_price_from_tick_index(extreme)

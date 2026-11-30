@@ -129,7 +129,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12):
 
 
 def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_tick=None,
-                              *, max_crossings=12):
+                              *, max_crossings=12,canonical_sequence=False):
     """Bridge validated tick observations to the indicative multi-tick model.
 
     The price converter is an injected, independently verified tick-math
@@ -137,7 +137,9 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
     and gaps in the array traversal fail closed. No on-chain validation is
     implied by providing a callback, and the result is never executable.
     """
-    from arb.whirlpool_ticks import ARRAY_TICKS, start_tick
+    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts
+    if type(canonical_sequence) is not bool:
+        raise ValueError("explicit Whirlpool quote array policy required")
     if sqrt_price_at_tick is None:
         from arb.orca_tick_math import sqrt_price_from_tick_index
         sqrt_price_at_tick = sqrt_price_from_tick_index
@@ -161,7 +163,8 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
         if start % span or start in indexed:
             raise ValueError("duplicate or unaligned tick array")
         indexed[start] = entry
-    start = start_tick(current, spacing)
+    first=canonical_swap_array_starts(current,spacing,down)[0] if canonical_sequence else start_tick(current,spacing)
+    start=first
     step = -span if down else span
     ticks = []
     covered = 0
@@ -205,11 +208,12 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
         # direction still proves a finite no-crossing price interval. Use its
         # edge only as a STOP boundary, never as a liquidity event. Larger
         # trades must fail closed rather than crossing a fabricated tick.
-        current_array=indexed.get(start_tick(current,spacing))
+        current_array=indexed.get(first)
         if current_array is None or current_array.get("status") not in ("FIXED_VALID","DYNAMIC_VALID"):
             raise ValueError("missing authenticated current tick array")
-        edge=(start_tick(current,spacing) if down else
-              start_tick(current,spacing)+span-spacing)
+        edge=(first if down else first+span-spacing)
+        if canonical_sequence:
+            edge=max(-MAX_TICK,min(MAX_TICK,edge))
         if not (edge<current if down else edge>current):
             raise ValueError("no within-array price interval")
         records=current_array.get("ticks")

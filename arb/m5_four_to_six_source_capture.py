@@ -16,6 +16,8 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 def source_direction_cache_key(graph,leg):
     venue=leg["venue"]
     key=(venue,leg["pool"],leg["input"],leg["output"])
+    if venue=="orca" and graph.get("canonical_orca_tick_arrays") is True:
+        return (*key,"canonical_orca_tick_arrays")
     full=graph.get("full_pool_discovery")
     if (venue=="meteora_dlmm" and isinstance(full,dict)
             and "pool_count_limit" in full and full["pool_count_limit"] is None):
@@ -32,6 +34,7 @@ CACHE_CONTEXT_DRIFT=frozenset((
     "DLMM contextual bin array path diverged from preflight",
     "CLMM contextual directional traversal changed",
     "CLMM contextual extension traversal changed",
+    "sparse Whirlpool canonical array sequence changed",
 ))
 
 
@@ -99,8 +102,11 @@ def source_leg_preflight(rpc,graph,leg):
     options={"directional_only":True}
     if graph.get("reuse_authenticated_preliminary_headers") is True:
         options["reuse_authenticated_header"]=True
-    if len(source_direction_cache_key(graph,leg))==5:
+    key=source_direction_cache_key(graph,leg)
+    if len(key)==5 and venue=="meteora_dlmm":
         options["bitmap_dlmm"]=True
+    if len(key)==5 and venue=="orca":
+        options["canonical_orca_tick_arrays"]=True
     extras,aux=venue_accounts(rpc,venue,pool,mints,**options)
     if not isinstance(aux,dict) or not isinstance(extras,(list,tuple)):
         raise ValueError("invalid source leg preliminary account inventory")
@@ -324,7 +330,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source pool changed mint identity")
         if venue=="orca" and allow_sparse_orca:
             aux=evidence[i]["auxiliary"]
-            if any(a not in accounts for a in aux["tick_arrays"]):
+            if (aux.get("orca_tick_array_policy") is not None
+                    or any(a not in accounts for a in aux["tick_arrays"])):
                 from arb.whirlpool_ticks import contextual_sparse_tick_proof
                 sparse=contextual_sparse_tick_proof(leg["pool"],state,mints[i],aux,accounts,slot)
                 if not set(sparse["absent_arrays"])<=sparse_candidates:

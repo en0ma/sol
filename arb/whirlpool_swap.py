@@ -39,7 +39,8 @@ def select_tick_arrays(pool_address, current_tick, spacing, a_to_b):
 
 def build_swap(pool_address, state, user_authority, user_account_a,
                user_account_b, oracle, amount, min_output, a_to_b=True,
-               sqrt_price_limit=None, amount_specified_is_input=True, oracle_writable=False):
+               sqrt_price_limit=None, amount_specified_is_input=True, oracle_writable=False,
+               canonical_tick_arrays=False):
     """Return solders Instruction; caller must prepare user token accounts."""
     from solders.instruction import AccountMeta, Instruction
     from solders.pubkey import Pubkey
@@ -51,8 +52,15 @@ def build_swap(pool_address, state, user_authority, user_account_a,
     if not (MIN_SQRT <= sqrt_price_limit < current if a_to_b
             else current < sqrt_price_limit <= MAX_SQRT):
         raise ValueError("invalid price limit direction")
-    tick_arrays = select_tick_arrays(pool_address,state["tick_current_index"],
-                                    state["tick_spacing"],a_to_b)
+    if type(canonical_tick_arrays) is not bool:
+        raise ValueError("explicit Whirlpool tick-array policy required")
+    if canonical_tick_arrays:
+        from arb.whirlpool_ticks import canonical_instruction_tick_arrays
+        tick_arrays=canonical_instruction_tick_arrays(pool_address,state["tick_current_index"],
+                                                       state["tick_spacing"],a_to_b)
+    else:
+        tick_arrays=select_tick_arrays(pool_address,state["tick_current_index"],
+                                       state["tick_spacing"],a_to_b)
     def meta(key, writable=False, signer=False):
         return AccountMeta(Pubkey.from_string(key),signer,writable)
     keys = [meta(TOKEN_PROGRAM),meta(user_authority,signer=True),

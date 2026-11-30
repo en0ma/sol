@@ -129,7 +129,7 @@ def authenticate_preliminary_header(rpc,venue,pool,mints):
 
 
 def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False,
-                   reuse_authenticated_header=False):
+                   reuse_authenticated_header=False,canonical_orca_tick_arrays=False):
     from arb.next_ten_fork_pool_probe import snapshot, MINT_KEYS
     from arb.orca_whirlpool import fetch_pool as fetch_orca
     from arb.whirlpool_swap import select_tick_arrays
@@ -140,6 +140,9 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     from arb.meteora_dlmm_bin_preflight import (
         check_active_bin_array,inspect_directional_bin_arrays)
     from arb.pumpswap_pool import decode as decode_pump
+    if (type(canonical_orca_tick_arrays) is not bool
+            or canonical_orca_tick_arrays and (venue!="orca" or not directional_only)):
+        raise ValueError("canonical Whirlpool arrays require an explicit source direction")
     if type(reuse_authenticated_header) is not bool:
         raise ValueError("invalid preliminary header reuse option")
     header_state=None
@@ -166,8 +169,13 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
             # instruction will actually use. An absent *required*
             # directional array remains a hard capture failure.
             a_to_b=mints[0]==state["token_mint_a"]
-            arrays=set(select_tick_arrays(pool,state["tick_current_index"],
-                                          state["tick_spacing"],a_to_b))
+            if canonical_orca_tick_arrays:
+                from arb.whirlpool_ticks import canonical_swap_array_addresses
+                arrays=set(canonical_swap_array_addresses(pool,state["tick_current_index"],
+                                                           state["tick_spacing"],a_to_b))
+            else:
+                arrays=set(select_tick_arrays(pool,state["tick_current_index"],
+                                              state["tick_spacing"],a_to_b))
         else:
             # Paired historical fixtures can exercise both route directions.
             arrays=set()
@@ -181,6 +189,9 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
         if optional is not None:
             extras.append(oracle)
         evidence={"oracle":oracle,"tick_arrays":sorted(arrays)}
+        if canonical_orca_tick_arrays:
+            from arb.whirlpool_ticks import CANONICAL_SWAP_ARRAY_POLICY
+            evidence["orca_tick_array_policy"]=CANONICAL_SWAP_ARRAY_POLICY
     elif venue=="meteora_damm_v2":
         state=header_state if header_state is not None else decode_damm(raw)
         extras += [state["token_a_vault"],state["token_b_vault"]]

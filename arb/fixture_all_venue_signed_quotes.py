@@ -98,6 +98,7 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                 decoded_arrays.append({"start_tick":start,"ticks":records,
                     "status":"FIXED_VALID" if is_fixed else "DYNAMIC_VALID"})
             sparse=None
+            canonical_sequence=False
             for proof in fixture.get("leg_evidence_by_index",[]):
                 if proof.get("pool")==pool and proof.get("auxiliary",{}).get("sparse_tick_source") is not None:
                     from arb.whirlpool_ticks import verify_sparse_tick_fixture,start_tick
@@ -108,10 +109,11 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                     # Only the observed contiguous prefix is usable. Null
                     # PDAs are not interpreted as liquidity or crossed.
                     first=start_tick(tick,spacing);step=88*spacing*(-1 if sparse["a_to_b"] else 1)
+                    canonical_sequence=sparse.get("array_policy") is not None
+                    starts=sparse["ordered_array_starts"] if canonical_sequence else [first+i*step for i in range(3)]
                     by_start={a["start_tick"]:a for a in decoded_arrays}
                     prefix=[]
-                    for i in range(3):
-                        ix=first+i*step
+                    for ix in starts:
                         if ix not in by_start or orca_array_addresses(pool,[ix])[0] not in sparse["present_arrays"]:
                             break
                         prefix.append(by_start[ix])
@@ -131,11 +133,13 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                     from arb.orca_adaptive_fee_source import quote_adaptive_from_arrays
                     native=quote_adaptive_from_arrays(
                         state,leg["input_mint"],amount_in,decoded_arrays,
-                        orca_fee_oracle,observed_unix=observed_unix)
+                        orca_fee_oracle,observed_unix=observed_unix,
+                        **({"canonical_sequence":True} if canonical_sequence else {}))
                 else:
                     native=quote_from_decoded_arrays(
                         state,leg["input_mint"],amount_in,
-                        decoded_arrays,max_crossings=64)
+                        decoded_arrays,max_crossings=64,
+                        **({"canonical_sequence":True} if canonical_sequence else {}))
             else:
                 if orca_fee_oracle is not None:
                     raise ValueError("adaptive Whirlpool must have authenticated tick arrays")

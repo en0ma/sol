@@ -34,15 +34,30 @@ def build_leg(venue,pool,state,evidence,owner,src,dst,
         if (mint_in,mint_out) not in ((a,b),(b,a)):
             raise ValueError("Orca pair mismatch")
         oracle=evidence["oracle"]
-        arrays=select_tick_arrays(pool,state["tick_current_index"],
-                                  state["tick_spacing"],mint_in==a)
+        policy=evidence.get("orca_tick_array_policy")
+        if policy is not None:
+            from arb.whirlpool_ticks import (CANONICAL_SWAP_ARRAY_POLICY,
+                canonical_swap_array_addresses)
+            if policy!=CANONICAL_SWAP_ARRAY_POLICY:
+                raise ValueError("unknown Whirlpool tick array policy")
+            arrays=canonical_swap_array_addresses(pool,state["tick_current_index"],
+                                                   state["tick_spacing"],mint_in==a)
+            proof=evidence.get("sparse_tick_source")
+            if (not isinstance(proof,dict) or proof.get("ordered_arrays")!=arrays
+                    or proof.get("input_mint")!=mint_in or proof.get("array_policy")!=policy
+                    or set(arrays)!=set(evidence["tick_arrays"])):
+                raise ValueError("canonical Whirlpool contextual account proof differs")
+        else:
+            arrays=select_tick_arrays(pool,state["tick_current_index"],
+                                      state["tick_spacing"],mint_in==a)
         if not set(arrays).issubset(set(evidence["tick_arrays"])):
             raise ValueError("unauthenticated Orca tick array")
         # Orca accounts are always A/B order, regardless of input direction.
         user_a,user_b=(src,dst) if mint_in==a else (dst,src)
         return build_swap(pool,state,owner,user_a,user_b,oracle,amount,floor,
                           a_to_b=mint_in==a,amount_specified_is_input=True,
-                          oracle_writable=state["tick_spacing"]!=state["fee_tier_index_seed"])
+                          oracle_writable=state["tick_spacing"]!=state["fee_tier_index_seed"],
+                          **({"canonical_tick_arrays":True} if policy is not None else {}))
     if venue=="meteora_dlmm":
         from arb.meteora_dlmm_swap import build_swap
         x,y=state["token_x_mint"],state["token_y_mint"]
