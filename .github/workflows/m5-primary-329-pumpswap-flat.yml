@@ -8,6 +8,9 @@ on:
       - "arb/pumpswap_source_fee_envelope.py"
       - "arb/m5_source_indicative_route_chain.py"
       - "arb/m5_economic_campaign.py"
+      - "arb/m5_signed_start_mint_economics.py"
+      - "arb/next_ten_pair_fixture_export.py"
+      - "arb/next_ten_signed_atomic_offline.py"
   workflow_dispatch:
 permissions:
   contents: read
@@ -217,4 +220,125 @@ jobs:
         with:
           name: pump-flat-experimental-independent-audit
           path: ${{ runner.temp }}/experimental-independent-audit.json
+          if-no-files-found: error
+
+  archived-cost-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Start disconnected simulator and pinned native SDK
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise SystemExit("offline simulator unavailable")
+          PY
+      - name: Reprice actual gross-positive EC-00090 and attempt isolated short control
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import (archived_pump_flat_inputs,_fixture,
+              economic_size_plan,source_size_grid,rank_positive,experimental_pump_flat_sample,
+              reconcile_experimental_pump_flat_receipt)
+          from arb.m5_source_indicative_route_chain import (campaign_contextual_economic_model,
+              contextual_economic_model,FRESH_PUMP_FLAT_NATIVE_POLICY)
+          from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+          from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+          from arb.atomic_graph_coordinator import SignedPrefixFailure
+          root=Path(os.environ["RUNNER_TEMP"])
+          originals,report,prior=archived_pump_flat_inputs(root/"source",root/"prior",root/"audit")
+          original=originals["EC-00090"]
+          assert original["fixture_sha256"]=="a24f0537ad48b07244ba8d17443d9ffdc0582788176332a2177ad5b00108ef9d"
+          f=_fixture(root/"source",original)
+          assert f["state_accounts_observed_slot"]==475914756
+          row=next(r for r in report["pricing_rows"] if r["id"]==original["id"])
+          sample=next(s for s in row["size_plan"]["samples"] if s["amount"]==30000000)
+          selected=experimental_pump_flat_sample(f,original,sample)
+          assert selected["complete"] and selected["gross"]==468450 and selected["estimated_net"] is None
+          model=campaign_contextual_economic_model(f,amount_in=selected["amount"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+          assert model["output_base_units"]==30468450 and model["campaign_native_pricing_policy"]==FRESH_PUMP_FLAT_NATIVE_POLICY
+          grid=source_size_grid(f)
+          plan,refinement=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+          ranked=rank_positive([{**original,"size_grid":grid,"size_plan":plan,
+              **({"size_refinement":refinement} if refinement is not None else {}),"net_profit_verified":False}])
+          result={"status":"ARCHIVED_GROSS_POSITIVE_CONTROL_REPRICED","selected":selected,"model":model,
+              "grid":grid,"size_plan":plan,"refinement":refinement,"modeled_rank":ranked,
+              "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+              "net_profit_verified":False,"broadcast":False,"actionable":False,"live_execution_approved":False}
+          (root/"short-control-result.json").write_text(json.dumps(result,indent=2)+"\n")
+          packet=None
+          try:
+              packet=run_four_to_six_venue("http://127.0.0.1:8899",f,amount_in=selected["amount"],
+                  ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
+          except SignedPrefixFailure as exc:
+              packet=exc.packet
+          except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
+              result.update(status="SIGNED_PREPARATION_BLOCKED",diagnostic=str(exc)[:450],error_class=type(exc).__name__)
+          if packet is not None:
+              path=root/"short-control-receipt.json"
+              path.write_text(json.dumps(packet,indent=2)+"\n")
+              legacy=contextual_economic_model(f,amount_in=selected["amount"],allow_non_wsol_flat_pumpswap=True)
+              audit=reconcile_experimental_pump_flat_receipt(f,original,selected,legacy,packet,prior_signatures=prior)
+              result.update(status=audit["status"],receipt_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),recorded_audit=audit)
+              if audit["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED":
+                  core=audit["core"]
+                  result["expanded_signed_economics"]=signed_net_economics(packet,start_mint=original["start_mint"],
+                      source_slot=original["source_slot"],fixture=f,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"],
+                      native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+                  result["expanded_priority_sensitivity"]=signed_priority_fee_sensitivity(f,packet,core,
+                      native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+          (root/"short-control-result.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({"status":result["status"],"gross":model["gross_delta"],
+              "expanded_fee":model["estimated_message_fee_base_units"],"expanded_net":model["estimated_net_delta"],
+              "ranked_samples":len(ranked),"signed_audit":result.get("recorded_audit",{}).get("all_leg_parity")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pump-flat-archived-short-cost-control
+          path: |
+            ${{ runner.temp }}/short-control-result.json
+            ${{ runner.temp }}/short-control-receipt.json
           if-no-files-found: error
