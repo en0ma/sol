@@ -273,6 +273,25 @@ class EconomicCampaignTests(unittest.TestCase):
             "reason":"CONTEXTUAL_CLOCK_MODEL_UNAVAILABLE"}],upper=1000),[])
         self.assertEqual(refinement_amounts(samples,upper=100),[])
 
+    def test_positive_peak_refinement_selects_only_unsampled_neighbor_sizes(self):
+        from arb.m5_economic_campaign import positive_peak_proposal
+        def sample(a,n):
+            return {"amount":a,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                    "estimated_net":n}
+        s=[sample(100,1),sample(200,20),sample(300,-1)]
+        q=positive_peak_proposal(s,300)
+        self.assertEqual(q["best_observed_amount"],200)
+        self.assertEqual(q["additional_amounts"],[125,150,175,225,250,275])
+        self.assertIsNone(positive_peak_proposal(s,150))
+        self.assertIsNone(positive_peak_proposal([sample(1,-1)],10))
+        next_s=sorted(s+[sample(a,30 if a==225 else 0) for a in q["additional_amounts"]],
+            key=lambda s:s["amount"])
+        q2=positive_peak_proposal(next_s,300)
+        self.assertEqual(q2["best_observed_amount"],225)
+        self.assertTrue(set(q2["additional_amounts"]).isdisjoint(x["amount"] for x in next_s))
+        self.assertTrue(all(200<a<250 for a in q2["additional_amounts"]))
+        self.assertFalse(q2["interpolated_prices_used"])
+
     def test_all_blocked_prefix_progress_refines_without_promoting_partial_output(self):
         from arb.m5_economic_campaign import refinement_amounts
         def sample(amount,completed):

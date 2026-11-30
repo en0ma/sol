@@ -262,39 +262,100 @@ def refinement_metadata(base_samples,upper):
         "liquidity_bound_verified":False,**SAFE}
 
 
-def economic_size_plan(fixture,grid):
+PEAK_REFINEMENT_POLICY="TWO_ROUND_NATIVE_POSITIVE_NET_NEIGHBORHOOD_V1"
+PEAK_REFINEMENT_ROUNDS=2
+
+
+def best_positive_sample(samples):
+    positive=[s for s in samples if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+              and type(s["estimated_net"]) is int and s["estimated_net"]>0]
+    return max(positive,key=lambda s:(s["estimated_net"],s["amount"]==BASE,-s["amount"])) if positive else None
+
+
+def positive_peak_proposal(samples,upper):
+    """Probe neighbors of the best already priced positive integer input.
+
+    No unimodality assumption, price interpolation or cross-mint ranking.
+    """
+    amounts=[s["amount"] for s in samples]
+    if (type(upper) is not int or not 0<=upper<2**64 or not amounts
+            or len(amounts)>40 or amounts!=sorted(set(amounts))
+            or any(type(a) is not int or not 0<a<2**64 for a in amounts)):
+        raise ValueError("invalid positive economic neighborhood")
+    best=best_positive_sample(samples)
+    if best is None or best["amount"]>upper:
+        return None
+    amount=best["amount"]
+    i=amounts.index(amount)
+    lo=amounts[i-1] if i else max(1,amount//2)
+    hi=min(upper,amounts[i+1] if i+1<len(amounts) else amount*2)
+    proposals=set()
+    for a,b in ((lo,amount),(amount,hi)):
+        if a>=b:
+            continue
+        for numerator in (1,2,3):
+            n=a+(b-a)*numerator//4
+            if a<n<b and n not in amounts:
+                proposals.add(n)
+    if not proposals:
+        return None
+    return {"policy":PEAK_REFINEMENT_POLICY,"best_observed_amount":amount,
+        "best_observed_net":best["estimated_net"],"lower_neighbor":lo,"upper_neighbor":hi,
+        "additional_amounts":sorted(proposals),"interpolated_prices_used":False,**SAFE}
+
+
+def merge_economic_sample_plans(base,refined):
+    if any(refined.get(k)!=base.get(k) for k in ("source_slot","manifest_sha256","start_mint",
+            "pricing_clock","requested_input","status",*SAFE)):
+        raise ValueError("refined economic plan source identity differs")
+    old={s["amount"]:s for s in base["samples"]}
+    new={s["amount"]:s for s in refined["samples"]}
+    if len(new)!=len(refined["samples"]) or BASE not in new or BASE not in old:
+        raise ValueError("refined economic control coverage differs")
+    if any(new[a]!=old[a] for a in old.keys()&new.keys()):
+        raise ValueError("refined economic control differs on repricing")
+    samples=[s for _,s in sorted({**old,**new}.items())]
+    positive=[s for s in samples if type(s["estimated_net"]) is int and s["estimated_net"]>0]
+    best=best_positive_sample(samples)
+    return {**base,"grid":[s["amount"] for s in samples],"samples":samples,
+        "positive_estimated_net_samples":len(positive),
+        "initial_signed_input":best["amount"] if best else BASE,
+        "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
+
+
+def economic_size_plan(fixture,grid,*,optimize_positive=False):
     """Reuse only decoded source rows; all amounts still use native models."""
+    if type(optimize_positive) is not bool:
+        raise ValueError("explicit economic peak refinement policy required")
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
     with fixture_decode_scope(fixture):
-        return _economic_size_plan(fixture,grid)
+        return _economic_size_plan(fixture,grid,optimize_positive=optimize_positive)
 
 
-def _economic_size_plan(fixture,grid):
+def _economic_size_plan(fixture,grid,*,optimize_positive=False):
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
     base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"],
         retain_blocked_prefix=True)
     meta=refinement_metadata(base["samples"],grid["additional_size_bound_base_units"])
     extras=meta["additional_amounts"]
-    if not extras:
-        return base,None
-    refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}),
-        retain_blocked_prefix=True)
-    if any(refined.get(k)!=base.get(k) for k in ("source_slot","manifest_sha256","start_mint",
-            "pricing_clock","requested_input","status",*SAFE)):
-        raise ValueError("refined economic plan source identity differs")
-    base_control=next(s for s in base["samples"] if s["amount"]==BASE)
-    new_control=next(s for s in refined["samples"] if s["amount"]==BASE)
-    if base_control!=new_control:
-        raise ValueError("refined economic control differs on repricing")
-    samples=sorted([*base["samples"],*(s for s in refined["samples"] if s["amount"]!=BASE)],
-                   key=lambda s:s["amount"])
-    positive=[s for s in samples if type(s["estimated_net"]) is int and s["estimated_net"]>0]
-    best=max(positive,key=lambda s:(s["estimated_net"],s["amount"]==BASE,-s["amount"])) if positive else None
-    plan={**base,"grid":[s["amount"] for s in samples],"samples":samples,
-        "positive_estimated_net_samples":len(positive),
-        "initial_signed_input":best["amount"] if best else BASE,
-        "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
-    return plan,meta
+    plan=base
+    if extras:
+        refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}),
+            retain_blocked_prefix=True)
+        plan=merge_economic_sample_plans(plan,refined)
+    rounds=[]
+    if optimize_positive:
+        for _ in range(PEAK_REFINEMENT_ROUNDS):
+            proposal=positive_peak_proposal(plan["samples"],grid["additional_size_bound_base_units"])
+            if proposal is None:
+                break
+            refined=primary_economic_size_plan(fixture,amount_in=BASE,
+                amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True)
+            plan=merge_economic_sample_plans(plan,refined)
+            rounds.append(proposal)
+    if rounds:
+        meta["positive_peak_rounds"]=rounds
+    return plan,meta if extras or rounds else None
 
 
 def economic_fee_acquisition_research(fixture,plan):
@@ -362,9 +423,21 @@ def validate_refined_grid(row,base_grid):
     if [s["amount"] for s in original]!=base_grid:
         raise ValueError("refined plan lacks original grid coverage")
     expected=refinement_metadata(original,row["size_grid"]["additional_size_bound_base_units"])
-    if meta!=expected or not expected["additional_amounts"]:
+    rounds=meta.get("positive_peak_rounds",[])
+    if not isinstance(rounds,list) or len(rounds)>PEAK_REFINEMENT_ROUNDS:
+        raise ValueError("invalid positive economic refinement rounds")
+    known=set(base_grid)|set(expected["additional_amounts"])
+    for proposal in rounds:
+        prior=[s for s in samples if s["amount"] in known]
+        if (not isinstance(proposal,dict) or len(prior)!=len(known)
+                or proposal!=positive_peak_proposal(prior,row["size_grid"]["additional_size_bound_base_units"])):
+            raise ValueError("economic positive peak refinement differs")
+        known.update(proposal["additional_amounts"])
+    if rounds:
+        expected["positive_peak_rounds"]=rounds
+    if meta!=expected or (not expected["additional_amounts"] and not rounds):
         raise ValueError("economic refinement selection differs")
-    return sorted([*base_grid,*expected["additional_amounts"]])
+    return sorted(known)
 
 
 def identity(legs):
@@ -1186,7 +1259,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
         try:
             row["size_grid"]=source_size_grid(f)
-            row["size_plan"],refinement=economic_size_plan(f,row["size_grid"])
+            row["size_plan"],refinement=economic_size_plan(f,row["size_grid"],
+                optimize_positive=historical is None)
             if refinement is not None:
                 row["size_refinement"]=refinement
         except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
@@ -1207,6 +1281,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         report["capture_journal_audit"]=capture_journal
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
+        report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if historical is not None:
         report["historical_source_identity"]=historical
@@ -1226,7 +1301,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if grid!=priced["size_grid"]:
             raise ValueError("economic source size grid differs on independent recomputation")
         recorded=priced["size_plan"]
-        plan,refinement=economic_size_plan(f,grid)
+        plan,refinement=economic_size_plan(f,grid,optimize_positive=historical is None)
         if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic size plan differs on independent recomputation")
         amount = candidate["amount"]
@@ -1384,7 +1459,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         grid=source_size_grid(f)
         if grid!=priced.get("size_grid"):
             raise ValueError("economic independently derived size grid differs")
-        plan,refinement=economic_size_plan(f,grid)
+        plan,refinement=economic_size_plan(f,grid,
+            optimize_positive=report.get("positive_peak_policy")==PEAK_REFINEMENT_POLICY)
         if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic independently recomputed native size plan differs")
         scenario=economic_fee_acquisition_research(f,plan)
