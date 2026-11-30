@@ -1,0 +1,145 @@
+name: M5 Primary 327 Positive Economic Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-primary-327-positive-economic.yml"
+      - "arb/dlmm_offline_clock.py"
+      - "arb/next_ten_signed_atomic_offline.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/m5_signed_start_mint_economics.py"
+      - "arb/m5_economic_campaign.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-clock-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - name: Install pinned simulator and native SDK
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_m5_dlmm_offline_clock.py
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline fork unavailable")
+          PY
+      - name: Recheck original positive receipt and replay at retained source Clock
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+          from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+          from arb.dlmm_offline_clock import audit_contextual_replay_clock
+          from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity,signed_net_economics
+          from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+          from arb.m5_economic_campaign import economic_size_plan,source_size_grid,rank_positive
+          root=Path(os.environ["RUNNER_TEMP"])
+          def pinned(path,digest):
+              raw=path.read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==digest
+              return json.loads(raw)
+          f=pinned(root/"source/economic-source-00131.json",
+              "2c76b53b44512468f9a96268c7bb5434e6bbbe18ada6d91d78806d13a9e9e6")
+          old=pinned(root/"prior/receipt-EC-00131.json",
+              "547d634a84abc58971e2807fe36c88e954e0f0a6b831474425e92b54b809cfc4")
+          report=pinned(root/"prior/economic-offline-report.json",
+              "eef9f437b58ba58fc4c4e3613440e982712628819b95ceaf3c28bec12166821b")
+          inventory=pinned(root/"source/economic-source-inventory.json",
+              "2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5")
+          verify(f)
+          row=next(r for r in inventory["routes"] if r["id"]=="EC-00131")
+          assert row["fixture_sha256"]=="2c76b53b44512468f9a96268c7bb5434e6bbbe18ada6d91d78806d13a9e9e6"
+          assert row["manifest_sha256"]==f["state_account_manifest_sha256"]
+          assert report["ranked_positive"]==rank_positive(report["pricing_rows"])
+          candidate=report["ranked_positive"][0]
+          assert len(report["ranked_positive"])==1 and candidate["id"]==row["id"]
+          amount=candidate["amount"]
+          assert amount==10000000 and candidate["modeled_net"]==37079
+          old_core=audit_signed_core(old,f,row,amount)
+          assert old_core["positive_post_balances"][-1]==10037424
+          old_sensitivity=signed_priority_fee_sensitivity(f,old,old_core)
+          (root/"original-sensitivity.json").write_text(json.dumps(old_sensitivity,indent=2)+"\n")
+          plan,refinement=economic_size_plan(f,source_size_grid(f))
+          model=contextual_economic_model(f,amount_in=amount)
+          assert model["output_base_units"]==10037424
+          assert model["estimated_net_delta"]==37079
+          (root/"source-model.json").write_text(json.dumps({"model":model,"plan":plan,"refinement":refinement},indent=2)+"\n")
+          receipt=run_four_to_six_venue("http://127.0.0.1:8899",f,amount_in=amount,
+              ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
+          (root/"signed-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+          core=audit_signed_core(receipt,f,row,amount)
+          clock=audit_contextual_replay_clock(f,receipt)
+          seen=set()
+          reserve_receipt_signatures(old,seen)
+          reserve_receipt_signatures(receipt,seen)
+          comparison=compare_signed_time_models(f,receipt,core,model)
+          sensitivity=signed_priority_fee_sensitivity(f,receipt,core)
+          economics=signed_net_economics(receipt,start_mint=row["start_mint"],source_slot=row["source_slot"],
+              fixture=f,observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
+          audit={"status":"PINNED_POSITIVE_ECONOMIC_CONTEXTUAL_REPLAY_RECHECKED",
+              "id":row["id"],"source_slot":row["source_slot"],"source_fixture_sha256":row["fixture_sha256"],
+              "baseline_run":46428596952,"clock_audit":clock,"comparison":comparison,
+              "economics":economics,"priority_fee_sensitivity":sensitivity,"original_priority_fee_sensitivity":old_sensitivity,
+              "original_and_replay_distinct_packets":len(seen),"excluded_from_primary_inventory":True,
+              "fresh_source_capture":False,"net_profit_verified":False,
+              "actionable":False,"broadcast":False,"live_execution_approved":False}
+          (root/"positive-replay-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+          print(json.dumps(audit))
+          assert core["positive_post_balances"][-1]==10037424
+          assert comparison["all_execution_leg_outputs_match"] is True
+          assert economics["estimated_net_delta_start_mint_base_units"]==37079
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-primary-327-positive-economic-replay
+          path: |
+            ${{ runner.temp }}/original-sensitivity.json
+            ${{ runner.temp }}/source-model.json
+            ${{ runner.temp }}/signed-receipt.json
+            ${{ runner.temp }}/positive-replay-audit.json
+            ${{ runner.temp }}/offline.log
+          if-no-files-found: error
