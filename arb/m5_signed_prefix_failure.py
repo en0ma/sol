@@ -67,7 +67,8 @@ def audit_prefix_failure(packet,fixture,amount):
         aux=fixture["leg_evidence_by_index"][i]["auxiliary"]
         if venues[i]=="orca" and aux.get("orca_tick_array_policy") is not None:
             from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction
-            audit_canonical_whirlpool_instruction(fixture,i,metas)
+            audit_canonical_whirlpool_instruction(fixture,i,metas,
+                authority=owner,user_input=accounts[i],user_output=accounts[i+1])
         if venues[i]=="meteora_dlmm":
             from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,audit_initialized_bitmap_instruction
             directional=aux.get("directional_bin_source")

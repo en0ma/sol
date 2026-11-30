@@ -461,7 +461,8 @@ def verify_sparse_tick_fixture(fixture):
     return sorted(missing)
 
 
-def audit_canonical_whirlpool_instruction(fixture,leg_index,ordered_metas):
+def audit_canonical_whirlpool_instruction(fixture,leg_index,ordered_metas,*,
+                                          authority,user_input,user_output):
     """Re-derive source account sequence and bind every tick slot in the wire.
 
     Legacy fixture evidence retains its original audit rules. New canonical
@@ -475,13 +476,41 @@ def audit_canonical_whirlpool_instruction(fixture,leg_index,ordered_metas):
         raise ValueError("unknown signed Whirlpool tick array policy")
     verify_sparse_tick_fixture(fixture)
     claim=aux["sparse_tick_source"]
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.token_vaults import TOKEN_PROGRAM
+    from arb.whirlpool_preflight import oracle_address
+    row=extract_pool_states(fixture)[leg_index]
+    state=row["decoded_pool_state"]
+    mints=fixture["route_mints"]
+    pool=proof["pool"]
+    a,b=state["token_mint_a"],state["token_mint_b"]
+    direction=(mints[leg_index],mints[leg_index+1])
+    if (row["venue"]!="orca" or row["address"]!=pool
+            or direction not in ((a,b),(b,a))
+            or claim["input_mint"]!=direction[0]
+            or claim["a_to_b"] is not (direction==(a,b))
+            or aux["oracle"]!=oracle_address(pool)):
+        raise ValueError("signed canonical Whirlpool pool, oracle or direction differs")
     keys=claim["ordered_arrays"]
     expected=keys+[keys[-1]]*(3-len(keys))
-    if (not isinstance(ordered_metas,list) or len(ordered_metas)!=11
-            or ordered_metas[2]!=proof["pool"] or ordered_metas[7:10]!=expected
-            or ordered_metas[10]!=aux["oracle"]):
-        raise ValueError("signed canonical Whirlpool tick array order differs")
+    vault_a,vault_b=state["token_vault_a"],state["token_vault_b"]
+    required={pool,a,b,vault_a,vault_b}
+    if state["tick_spacing"]!=state["fee_tier_index_seed"]:
+        required.add(aux["oracle"])
+    if not required<=set(fixture["state_account_addresses"]):
+        raise ValueError("signed canonical Whirlpool source account roles absent")
+    if (any(not isinstance(k,str) or not k for k in (authority,user_input,user_output))
+            or len({authority,user_input,user_output})!=3
+            or {authority,user_input,user_output}&(required|set(keys)|{aux["oracle"],TOKEN_PROGRAM})):
+        raise ValueError("signed canonical Whirlpool user account roles alias source")
+    user_a,user_b=(user_input,user_output) if direction==(a,b) else (user_output,user_input)
+    expected_metas=[TOKEN_PROGRAM,authority,pool,user_a,vault_a,user_b,vault_b,
+                    *expected,aux["oracle"]]
+    if ordered_metas!=expected_metas:
+        raise ValueError("signed canonical Whirlpool tick array order differs or account roles differ")
     return {"leg_index":leg_index,"ordered_tick_arrays":expected,
+        "ordered_account_roles_verified":True,"input_mint":direction[0],
+        "output_mint":direction[1],"vault_a":vault_a,"vault_b":vault_b,
         "source_slot":fixture["state_accounts_observed_slot"],
         "source_manifest_sha256":fixture["state_account_manifest_sha256"],
         "actionable":False,"broadcast":False,"live_execution_approved":False}

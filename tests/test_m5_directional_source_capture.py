@@ -250,16 +250,26 @@ class ContextClockTests(unittest.TestCase):
     def test_canonical_whirlpool_signed_binding_requires_order_and_padded_positions(self):
         from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction,CANONICAL_SWAP_ARRAY_POLICY
         from unittest.mock import patch
+        from arb.token_vaults import TOKEN_PROGRAM
         fixture={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"a"*64,
-            "leg_evidence_by_index":[{"pool":"pool","auxiliary":{
+            "state_account_addresses":["pool","A","B","vaultA","vaultB"],
+            "route_mints":["A","B"],"leg_evidence_by_index":[{"pool":"pool","auxiliary":{
                 "orca_tick_array_policy":CANONICAL_SWAP_ARRAY_POLICY,"oracle":"oracle",
-                "sparse_tick_source":{"ordered_arrays":["x","y"]}}}]}
-        metas=["token","authority","pool","userA","vaultA","userB","vaultB","x","y","y","oracle"]
-        with patch("arb.whirlpool_ticks.verify_sparse_tick_fixture",return_value=["x"]):
-            self.assertEqual(audit_canonical_whirlpool_instruction(fixture,0,metas)["ordered_tick_arrays"],["x","y","y"])
-            for wrong in ([*metas[:7],"y","x","y","oracle"],[*metas[:7],"x","y","z","oracle"],metas[:-1]):
+                "sparse_tick_source":{"ordered_arrays":["x","y"],"input_mint":"A","a_to_b":True}}}]}
+        rows=[{"venue":"orca","address":"pool","decoded_pool_state":{
+            "token_mint_a":"A","token_mint_b":"B","token_vault_a":"vaultA",
+            "token_vault_b":"vaultB","tick_spacing":1,"fee_tier_index_seed":1}}]
+        metas=[TOKEN_PROGRAM,"authority","pool","userA","vaultA","userB","vaultB","x","y","y","oracle"]
+        args=dict(authority="authority",user_input="userA",user_output="userB")
+        with patch("arb.whirlpool_ticks.verify_sparse_tick_fixture",return_value=["x"]),patch(
+                "arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+                "arb.whirlpool_preflight.oracle_address",return_value="oracle"):
+            self.assertEqual(audit_canonical_whirlpool_instruction(fixture,0,metas,**args)["ordered_tick_arrays"],["x","y","y"])
+            for wrong in ([*metas[:7],"y","x","y","oracle"],[*metas[:7],"x","y","z","oracle"],metas[:-1],
+                    [*metas[:3],"userB","vaultA","userA",*metas[6:]],
+                    [*metas[:4],"vaultB",metas[5],"vaultA",*metas[7:]]):
                 with self.assertRaisesRegex(ValueError,"order differs"):
-                    audit_canonical_whirlpool_instruction(fixture,0,wrong)
+                    audit_canonical_whirlpool_instruction(fixture,0,wrong,**args)
 
     def test_context_clock_is_exact_or_explicitly_unavailable(self):
         from arb.next_ten_fork_pool_probe import contextual_route_clock,CLOCK_SYSVAR,SAFETY
