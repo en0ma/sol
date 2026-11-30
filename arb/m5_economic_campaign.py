@@ -1390,6 +1390,78 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+def audit_contextual_positive_replay(fixture,original,old_receipt,replay_receipt,recorded,*,amount):
+    """Re-open two retained receipts in a source-disconnected audit job.
+
+    Independent recorded-evidence audit only, not another SVM execution.
+    Reconstruct the source model, both packet identities, native amounts,
+    source/actual execution Clock comparison and message-fee scenarios.
+    Never count an archived replay as a new economic candidate.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock,contextual_replay_target
+    from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    verify(fixture)
+    if (type(amount) is not int or not 0<amount<2**64
+            or not isinstance(recorded,dict) or recorded.get("amount")!=amount
+            or recorded.get("status")!="CONTEXTUAL_SIGNED_ECONOMIC_REPLAY_RECHECKED"
+            or recorded.get("id")!=original["id"]
+            or recorded.get("source_fixture_sha256")!=original["fixture_sha256"]
+            or any(recorded.get(k) is not False for k in (*SAFE,"net_profit_verified",
+                "independent_svm_replay","fresh_source_capture","nonpositive_coverage_control"))
+            or recorded.get("excluded_from_primary_inventory") is not True):
+        raise ValueError("invalid positive replay recorded evidence identity")
+    clock=contextual_replay_target(fixture)
+    model=contextual_economic_model(fixture,amount_in=amount)
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("pricing_clock")!=clock
+            or type(model.get("estimated_net_delta")) is not int or model["estimated_net_delta"]<=0
+            or model.get("source_slot")!=original["source_slot"]
+            or model.get("manifest_sha256")!=original["manifest_sha256"]
+            or model.get("start_mint")!=original["start_mint"]
+            or model!=recorded.get("source_model")):
+        raise ValueError("positive replay source model differs")
+    cores=[];comparisons=[];economics=[];sensitivities=[]
+    seen=set()
+    for receipt in (old_receipt,replay_receipt):
+        core=audit_signed_core(receipt,fixture,original,amount)
+        reserve_receipt_signatures(receipt,seen)
+        comparison=compare_signed_time_models(fixture,receipt,core,model)
+        econ=signed_net_economics(receipt,start_mint=original["start_mint"],
+            source_slot=original["source_slot"],fixture=fixture,
+            observed_unix=clock["clock"]["unix_timestamp"])
+        sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
+        if (core["positive_post_balances"][-1]!=model["output_base_units"]
+                or comparison.get("all_execution_leg_outputs_match") is not True
+                or econ.get("estimated_net_delta_start_mint_base_units")!=model["estimated_net_delta"]):
+            raise ValueError("positive replay signed amount or cost differs")
+        cores.append(core);comparisons.append(comparison);economics.append(econ);sensitivities.append(sensitivity)
+    replay_clock=audit_contextual_replay_clock(fixture,replay_receipt)
+    if (len(seen)!=4 or recorded.get("distinct_prior_and_replay_packets")!=4
+            or recorded.get("packet_signatures")!=sorted(seen)
+            or recorded.get("signed_core")!=cores[1]
+            or recorded.get("clock_audit")!=replay_clock
+            or recorded.get("source_execution_time_comparison")!=comparisons[1]
+            or recorded.get("signed_economics")!=economics[1]
+            or recorded.get("priority_fee_sensitivity")!=sensitivities[1]
+            or recorded.get("original_priority_fee_sensitivity")!=sensitivities[0]
+            or recorded.get("source_terminal_matches") is not True):
+        raise ValueError("positive replay recorded independent reconciliation differs")
+    return {"status":"ARCHIVED_POSITIVE_REPLAY_INDEPENDENTLY_RECHECKED",
+        "id":original["id"],"source_slot":original["source_slot"],
+        "manifest_sha256":original["manifest_sha256"],"amount":amount,
+        "terminal":model["output_base_units"],"estimated_net":model["estimated_net_delta"],
+        "distinct_audited_packets":len(seen),"packet_signatures":sorted(seen),
+        "original_signed_core":cores[0],"replay_signed_core":cores[1],
+        "original_comparison":comparisons[0],"replay_comparison":comparisons[1],
+        "replay_clock":replay_clock,"fee_sensitivities":sensitivities,
+        "excluded_from_primary_inventory":True,"new_economic_candidate":False,
+        "fresh_source_capture":False,"independent_svm_replay":False,
+        "net_profit_verified":False,**SAFE}
+
+
 PRIMARY_327_COVERAGE_BASELINE=46428596952
 PRIMARY_327_REPORT_SHA256="eef9f437b58ba58fc4c4e3613440e982712628819b95ceaf3c28bec12166821b"
 PRIMARY_327_SOURCE_SHA256="2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5"

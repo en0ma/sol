@@ -157,3 +157,72 @@ jobs:
             ${{ runner.temp }}/positive-replay-audit.json
             ${{ runner.temp }}/offline.log
           if-no-files-found: error
+
+  independent-positive-replay-audit:
+    needs: exact-clock-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46501401372
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-329-positive-economic-replay-original
+          path: ${{ runner.temp }}/replay
+      - name: Independently re-open original and replay packets without simulator or source RPC
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_contextual_positive_replay,rank_positive
+          root=Path(os.environ["RUNNER_TEMP"])
+          def pinned(path,digest):
+              raw=path.read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==digest, str(path)
+              return json.loads(raw)
+          f=pinned(root/"source/economic-source-00105.json",
+              "fee9d49b5677dfd6e970aee9ac71cc2b049e86008c0a416b3e5001f215909df3")
+          old=pinned(root/"prior/receipt-EC-00105.json",
+              "66175e6146757c8c4b98e1501fded8babac9e0a4ca63c256c357f77facd696aa")
+          report=pinned(root/"prior/economic-offline-report.json",
+              "3a25cdc7e15e8eea478d6db6d9ad233faa630ff185c11ead65c613b99e277d67")
+          inventory=pinned(root/"source/economic-source-inventory.json",
+              "3bd81d493365464f76c3d40d122147475fa40faacb3c1757b03d48cb8fbcf012")
+          row=next(r for r in inventory["routes"] if r["id"]=="EC-00105")
+          assert row["fixture_sha256"]=="fee9d49b5677dfd6e970aee9ac71cc2b049e86008c0a416b3e5001f215909df3"
+          ranked=rank_positive(report["pricing_rows"])
+          assert ranked==report["ranked_positive"] and len(ranked)==1
+          assert ranked[0]["id"]==row["id"] and ranked[0]["amount"]==995312500
+          read=lambda name:json.loads((root/"replay"/name).read_bytes())
+          result=audit_contextual_positive_replay(f,row,old,read("signed-receipt.json"),
+              read("positive-replay-audit.json"),amount=995312500)
+          assert result["terminal"]==1007148618 and result["estimated_net"]==11345370
+          (root/"positive-replay-independent-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:result[k] for k in ("status","amount","terminal","estimated_net","distinct_audited_packets")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-primary-329-positive-replay-independent-audit
+          path: ${{ runner.temp }}/positive-replay-independent-audit.json
+          if-no-files-found: error
