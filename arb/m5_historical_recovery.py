@@ -49,6 +49,22 @@ PRIMARY_325_METRIC_SHA256=(
     "85940c456d7ae7dccdec3abb222de131e4f03fc3ab02fa072c40ec81d3d96b27")
 
 
+PRIMARY_326_RUN=46364564103
+PRIMARY_326_SHA="78019245f4dac19f9e471bfad6b4f65bf1ef7aa6"
+PRIMARY_326_ORIGINAL_SHA256="c6253f09ff82d305508a6173a0ba1102c887f6f6ec5361a0c42ef1694f4d89e8"
+PRIMARY_326_METRIC_SHA256=(
+    "77e283325eae75149e3358b6ed66525829c8c806903f5367f29635e920192882",
+    "8fe5f7deb44297700ec94fb960db47d5286bb3e8c5d38b816f451ea6962bb918",
+    "918c3489fce17ce4cee8770a7010b79fb4cfb522bb0143449e0cd0e61eee325c",
+    "54dc893af9e282415e658180411a26c8006ac2619a73af0e93fae0b8b36fa21c",
+    "727f4a9832ff3afaabb7c67e4f639ff2bf7a4f4a6a851091080572c91554f192",
+    "f51ac85de44a36739f0f993eb77f07920fb6b3bc548e4099d4c440f5a68ede5f",
+    "e7d07b44521484e2ca4d7bb91051e7c15942656d87fe75052e50d885dda3f3eb",
+    "6992823f525cb0ac5d3cd516149f757f78405b0084b92434c7af3f72f3aa5a53",
+    "fbf63049e2da7c119d57b6f2be937975dba543b94fce27f1ea10f5a38183d30d",
+    "2011ea79d4ec4aadc0f056834d5aef2cb54d67da6335bead0584e5c29b44d1ff")
+
+
 def baseline_spec(run):
     if type(run) is not int:
         raise ValueError("invalid historical baseline run")
@@ -58,6 +74,8 @@ def baseline_spec(run):
         return RECENT_BASELINE_SHA,117
     if run==PRIMARY_325_RUN:
         return PRIMARY_325_SHA,132
+    if run==PRIMARY_326_RUN:
+        return PRIMARY_326_SHA,133
     raise ValueError("historical baseline run not pinned")
 
 
@@ -75,6 +93,10 @@ def baseline_artifacts(original_path,metrics_directory,run):
         expected={"m5-three-hop-metrics-%d"%i:sha for i,sha in enumerate(PRIMARY_325_METRIC_SHA256)}
         if identity["original_sha256"]!=PRIMARY_325_ORIGINAL_SHA256 or identity["metrics_sha256"]!=expected:
             raise ValueError("pinned primary 325 baseline artifact digest differs")
+    if run==PRIMARY_326_RUN:
+        expected={"m5-three-hop-metrics-%d"%i:sha for i,sha in enumerate(PRIMARY_326_METRIC_SHA256)}
+        if identity["original_sha256"]!=PRIMARY_326_ORIGINAL_SHA256 or identity["metrics_sha256"]!=expected:
+            raise ValueError("pinned primary 326 baseline artifact digest differs")
     return paths,identity
 
 
@@ -414,7 +436,7 @@ def main():
     p.add_argument("--source",required=True);p.add_argument("--original",required=True)
     p.add_argument("--metrics",required=True);p.add_argument("--output",required=True)
     p.add_argument("--shard",type=int,required=True)
-    p.add_argument("--baseline-run",type=int,choices=(BASELINE_RUN,RECENT_BASELINE_RUN,PRIMARY_325_RUN),default=BASELINE_RUN)
+    p.add_argument("--baseline-run",type=int,choices=(BASELINE_RUN,RECENT_BASELINE_RUN,PRIMARY_325_RUN,PRIMARY_326_RUN),default=BASELINE_RUN)
     a=p.parse_args()
     result=replay("http://127.0.0.1:8899",a.source,a.original,a.metrics,a.output,
         shard=a.shard,baseline_run=a.baseline_run)
