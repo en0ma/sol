@@ -108,9 +108,58 @@ def fee_bounds_from_fixture(fixture, *, pool, observed_unix):
                   observed_unix=observed_unix),
             "pool":pool,"source_slot":fixture["state_accounts_observed_slot"],**SAFE}
 
+def validate_source_bitmap_fee_walk(raw, *, active_bin_id, visited_bin_ids,
+                                    swap_x_for_y, verified_empty_arrays, extension_raw):
+    """Authenticate every skipped array against the actual source bitmap.
+
+    SDK quote_exact_in updates references before shift_active_bin_if_empty_gap.
+    Initial shift and later array jumps are legal only to the first directional
+    edge of an initialized array, with every intervening bitmap bit clear.
+    This function never assigns liquidity or price to an absent array.
+    """
+    from arb.meteora_dlmm_source_bin_decoder import bitmap_initialized
+    if (type(raw) is not bytes or len(raw)!=SIZE or raw[:8]!=DISC
+            or int.from_bytes(raw[76:80],"little",signed=True)!=active_bin_id):
+        raise ValueError("DLMM bitmap walk active bin differs from source")
+    step=-1 if swap_x_for_y else 1
+    center=active_bin_id//70
+    first=visited_bin_ids[0]
+    first_array=first//70
+    entry=69 if swap_x_for_y else 0
+    exit=0 if swap_x_for_y else 69
+    if not -6656<=center<6656 or any(not -6656<=b//70<6656 for b in visited_bin_ids):
+        raise ValueError("DLMM bitmap walk outside supported array range")
+    if (first-active_bin_id)*step<0:
+        raise ValueError("DLMM bitmap initial shift direction differs")
+    skipped=[]
+    if first!=active_bin_id:
+        if first_array==center or first%70!=entry:
+            raise ValueError("DLMM bitmap initial shift must enter next array edge")
+        skipped.extend(range(center,first_array,step))
+    for previous,current in zip(visited_bin_ids,visited_bin_ids[1:]):
+        distance=(current-previous)*step
+        if distance==1:
+            continue
+        if (distance<=1 or previous%70!=exit or current%70!=entry
+                or (current//70-previous//70)*step<=1):
+            raise ValueError("DLMM bitmap walk skips part of initialized array")
+        skipped.extend(range(previous//70+step,current//70,step))
+    if skipped!=list(verified_empty_arrays):
+        raise ValueError("DLMM bitmap walk clear-array evidence differs")
+    for array in set(b//70 for b in visited_bin_ids):
+        if bitmap_initialized(raw,array,extension_raw=extension_raw) is not True:
+            raise ValueError("DLMM bitmap visited array not initialized")
+    for array in skipped:
+        if bitmap_initialized(raw,array,extension_raw=extension_raw) is not False:
+            raise ValueError("DLMM bitmap gap contains initialized or unknown array")
+    return {"initial_shift":first!=active_bin_id,"first_priced_bin_id":first,
+            "source_active_bin_id":active_bin_id,"verified_empty_arrays":skipped}
+
+
 def dynamic_fee_rate_by_bin(raw, *, bin_step, observed_unix, active_bin_id,
                             visited_bin_ids, swap_x_for_y, allow_output_fee=False,
-                            verified_empty_arrays=()):
+                            verified_empty_arrays=(),authenticate_bitmap_gaps=False,
+                            extension_raw=None):
     """Reproduce integer volatility references and bin-crossing fee numerators.
 
     Based on Meteora DLMM LbPair update_references,
@@ -120,23 +169,32 @@ def dynamic_fee_rate_by_bin(raw, *, bin_step, observed_unix, active_bin_id,
     """
     if (type(active_bin_id)is not int or type(swap_x_for_y)is not bool
             or not isinstance(visited_bin_ids,list) or not 1<=len(visited_bin_ids)<=560
-            or visited_bin_ids[0]!=active_bin_id
+            or type(authenticate_bitmap_gaps) is not bool
+            or (not authenticate_bitmap_gaps and visited_bin_ids[0]!=active_bin_id)
             or any(type(i)is not int for i in visited_bin_ids)
             or not isinstance(verified_empty_arrays,(tuple,list))
-            or len(verified_empty_arrays)>7
+            or len(verified_empty_arrays)>(13311 if authenticate_bitmap_gaps else 7)
             or any(type(i) is not int for i in verified_empty_arrays)
             or len(set(verified_empty_arrays))!=len(verified_empty_arrays)):
         raise ValueError("invalid contiguous DLMM source bin traversal")
-    step=-1 if swap_x_for_y else 1
-    for previous,current in zip(visited_bin_ids,visited_bin_ids[1:]):
-        distance=(current-previous)*step
-        if distance==1:
-            continue
-        if (not 1<distance<=491 or previous%70!=(0 if swap_x_for_y else 69)
-                or current%70!=(69 if swap_x_for_y else 0)
-                or any(i not in verified_empty_arrays for i in
-                       range(previous//70+step,current//70,step))):
-            raise ValueError("invalid contiguous DLMM source bin traversal")
+    gap_evidence=None
+    if authenticate_bitmap_gaps:
+        gap_evidence=validate_source_bitmap_fee_walk(raw,active_bin_id=active_bin_id,
+            visited_bin_ids=visited_bin_ids,swap_x_for_y=swap_x_for_y,
+            verified_empty_arrays=verified_empty_arrays,extension_raw=extension_raw)
+    else:
+        if extension_raw is not None:
+            raise ValueError("explicit DLMM bitmap authentication required")
+        step=-1 if swap_x_for_y else 1
+        for previous,current in zip(visited_bin_ids,visited_bin_ids[1:]):
+            distance=(current-previous)*step
+            if distance==1:
+                continue
+            if (not 1<distance<=491 or previous%70!=(0 if swap_x_for_y else 69)
+                    or current%70!=(69 if swap_x_for_y else 0)
+                    or any(i not in verified_empty_arrays for i in
+                           range(previous//70+step,current//70,step))):
+                raise ValueError("invalid contiguous DLMM source bin traversal")
     state=source_fee_bounds(raw,bin_step=bin_step,observed_unix=observed_unix)
     static=state["static"];variable=state["variable"]
     mode=static["collect_fee_mode"]
@@ -176,4 +234,5 @@ def dynamic_fee_rate_by_bin(raw, *, bin_step, observed_unix, active_bin_id,
             "observed_unix":observed_unix,
             "fee_collect_mode":mode,"fee_on_input":fee_on_input,
             "integer_fee_schedule_derived":True,
+            **({"authenticated_bitmap_gap_walk":gap_evidence} if gap_evidence is not None else {}),
             "protocol_exact_verified":False,**SAFE}

@@ -110,10 +110,12 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
     effective=None
     if bins:
         try:
+            from arb.meteora_dlmm_source_bin_decoder import bitmap_gap_fee_options
             schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
                 observed_unix=observed_unix,active_bin_id=active,
                 visited_bin_ids=[b["bin_id"] for b in bins],
-                swap_x_for_y=direction,allow_output_fee=True,verified_empty_arrays=skipped)
+                swap_x_for_y=direction,allow_output_fee=True,verified_empty_arrays=skipped,
+                **bitmap_gap_fee_options(fixture,pool,bins,active,skipped))
             if schedule["fee_on_input"] is not fee_on_input:
                 raise ValueError("source fee denomination mismatch")
             enriched=[{**b,"effective_fee_rate":rate["effective_fee_rate"]}
@@ -131,6 +133,8 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
                 "bins_consumed":native["bins_traversed"],
                 "bin_fee_rates":schedule["rates"],
                 "source_clock":schedule["observed_unix"],
+                **({"authenticated_bitmap_gap_walk":schedule["authenticated_bitmap_gap_walk"]}
+                   if "authenticated_bitmap_gap_walk" in schedule else {}),
                 "protocol_exact_verified":False,**SAFE}
         except ValueError as exc:
             effective={"status":"SOURCE_VOLATILITY_DYNAMIC_FEE_NOT_SUPPORTED",

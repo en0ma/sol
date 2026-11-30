@@ -92,6 +92,32 @@ class SourceBinDecoderTests(unittest.TestCase):
         result=dynamic_fee_rate_by_bin(bytes(raw),verified_empty_arrays=[-3,-2,-1],**kwargs)
         self.assertEqual([x["bin_id"] for x in result["rates"]],[-211,0])
         self.assertFalse(result["protocol_exact_verified"])
+    def test_initial_and_long_bitmap_gaps_reauthenticate_actual_mask(self):
+        from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
+        from arb.meteora_dlmm import DISC,SIZE
+        raw=bytearray(SIZE);raw[:8]=DISC
+        active=-5*70+12
+        raw[76:80]=active.to_bytes(4,"little",signed=True)
+        raw[584:712]=sum(1<<(i+512) for i in (-20,-50)).to_bytes(128,"little")
+        ids=list(range(-20*70+69,-20*70-1,-1))+[-50*70+69]
+        gaps=list(range(-5,-20,-1))+list(range(-21,-50,-1))
+        kw=dict(bin_step=25,observed_unix=123,active_bin_id=active,
+            visited_bin_ids=ids,swap_x_for_y=True,verified_empty_arrays=gaps,
+            authenticate_bitmap_gaps=True)
+        result=dynamic_fee_rate_by_bin(bytes(raw),**kw)
+        self.assertEqual(result["reference_bin_id"],active)
+        self.assertEqual(result["rates"][0]["bin_id"],ids[0])
+        self.assertTrue(result["authenticated_bitmap_gap_walk"]["initial_shift"])
+        self.assertFalse(result["protocol_exact_verified"])
+        for change in ({"verified_empty_arrays":gaps[:-1]},
+                       {"visited_bin_ids":[ids[0]-1,*ids[2:]]},
+                       {"active_bin_id":active+1}):
+            with self.assertRaises(ValueError):
+                dynamic_fee_rate_by_bin(bytes(raw),**{**kw,**change})
+        raw[584:712]=sum(1<<(i+512) for i in (-10,-20,-50)).to_bytes(128,"little")
+        with self.assertRaisesRegex(ValueError,"initialized or unknown"):
+            dynamic_fee_rate_by_bin(bytes(raw),**kw)
+
 class DirectionalCapacitySizingTests(unittest.TestCase):
     @staticmethod
     def bin(idx,x,y,price=1<<64,opened=0,side=1):

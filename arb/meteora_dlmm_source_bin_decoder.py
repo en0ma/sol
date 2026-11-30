@@ -155,11 +155,13 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
     from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE
     bitmap_path=source.get("mode")==BITMAP_PATH_MODE
     if bitmap_path and source["initialized_indexes"][0]!=center:
-        return {"bins":[],"arrays":[],"missing_arrays":[{"array_index":center,
-                    "reason":"INITIAL_ACTIVE_ARRAY_SHIFT_MODEL_UNVERIFIED"}],
-                "verified_empty_arrays":[],"coverage_status":"INITIAL_ACTIVE_ARRAY_SHIFT_MODEL_UNVERIFIED",
-                "source_slot":fixture["state_accounts_observed_slot"],"source_bitmap_verified":True,
-                "protocol_exact_verified":False,**SAFE}
+        first=source["initialized_indexes"][0]
+        if (first-center)*step<=0:
+            raise ValueError("DLMM initial bitmap shift direction differs")
+        for gap in range(center,first,step):
+            if bitmap_initialized(raw,gap,extension_raw=ext_raw) is not False:
+                raise ValueError("DLMM initial shift skipped unknown or initialized array")
+            skipped.append(gap)
     previous=None
     for observation in source["observations"][:maximum_arrays]:
         index=observation["index"]
@@ -205,6 +207,28 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
             "verified_empty_arrays":skipped,"coverage_status":stop,
             "source_slot":fixture["state_accounts_observed_slot"],"source_bitmap_verified":True,
             "protocol_exact_verified":False,**SAFE}
+
+
+def bitmap_gap_fee_options(fixture,pool,bins,active_id,skipped):
+    """Supply original extension bytes only for the extended bitmap walk.
+
+    Ordinary legacy fee schedules retain their representation. Long/initial
+    gaps require a second bitmap authentication inside the fee decoder, not
+    just a caller-provided list of purported clear arrays.
+    """
+    if not bins or (bins[0]["bin_id"]==active_id and len(skipped)<=7):
+        return {}
+    from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,verified_bitmap_extension_address
+    matches=[p for p in fixture["leg_evidence_by_index"] if p.get("pool")==pool
+             and p.get("venue")=="meteora_dlmm"]
+    if len(matches)!=1:
+        raise ValueError("DLMM extended fee walk source identity differs")
+    proof=matches[0]["auxiliary"]
+    if proof.get("directional_bin_source",{}).get("mode")!=BITMAP_PATH_MODE:
+        raise ValueError("DLMM extended fee walk requires initialized bitmap path")
+    extension=verified_bitmap_extension_address(pool,proof,fixture)
+    raw=base64.b64decode(fixture["accounts"][extension]["data"][0],validate=True) if extension else None
+    return {"authenticate_bitmap_gaps":True,"extension_raw":raw}
 
 
 def bounded_active_bin_input_candidates(bin_record,*,amount_in,x_to_y,fee_on_input,limit_order_support):
@@ -513,7 +537,9 @@ def source_single_output_boundary(fixture,evidence,bins,*,amount_in):
     schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
         observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
         visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=direction,
-        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"])
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"],
+        **bitmap_gap_fee_options(fixture,evidence["pool"],bins,state["active_id"],
+                                 evidence["verified_empty_arrays"]))
     if schedule["fee_on_input"] is not evidence["fee_on_input"]:
         raise ValueError("DLMM singleton source fee denomination differs")
     model=single_output_boundary_input(bins,schedule["rates"],amount_in=amount_in,
@@ -599,7 +625,9 @@ def source_contextual_mm_prefix_candidates(fixture,evidence,bins,*,amount_in):
     schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
         observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
         visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=evidence["input_is_x"],
-        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"])
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"],
+        **bitmap_gap_fee_options(fixture,evidence["pool"],bins,state["active_id"],
+                                 evidence["verified_empty_arrays"]))
     if schedule["fee_on_input"] is not evidence["fee_on_input"]:
         raise ValueError("contextual MM prefix source fee denomination differs")
     candidates=contextual_mm_prefix_candidates(bins,schedule["rates"],amount_in=amount_in,
