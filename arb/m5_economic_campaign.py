@@ -1751,6 +1751,127 @@ def audit_fresh_coverage_results(source_directory,results_directory,audit_direct
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+PRIMARY_328_POSITIVE_PINS={
+    "source_inventory":"a46e9abf9722937e7057d41842fac616cdf0f18aa6998f83669e5a784306afaf",
+    "offline_report":"2b0bb1422203f346124d5e07be9ad7e432c650f8923e91c212e735f3ff98ae98",
+    "independent_audit":"235da07653b28ac067c36b9d8613d539f8f4157154a889ba475f486a955ca22f",
+    "receipts":{"EC-00066":"3113a603c824cc99ec451c40a041cc130c009f2100b3f08d041bbbba14502757",
+                "EC-00127":"9a1157400f4dd01b14006f80fca2d9dbc43a8c38eabe3dc3ed13ebb33c8c0d6b"}}
+
+
+def pinned_positive_replay_inputs(source_directory,prior_directory,audit_directory,rid):
+    """Reopen the two independently accepted fresh #328 positive controls."""
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    from arb.m5_signed_start_mint_economics import signed_net_economics
+    root=Path(source_directory);prior=Path(prior_directory);audit_root=Path(audit_directory)
+    if rid not in PRIMARY_328_POSITIVE_PINS["receipts"]:
+        raise ValueError("unknown pinned positive candidate")
+    def read(path,digest):
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=digest:
+            raise ValueError("pinned positive replay artifact digest differs: "+path.name)
+        return json.loads(raw)
+    source=read(root/"economic-source-inventory.json",PRIMARY_328_POSITIVE_PINS["source_inventory"])
+    report=read(prior/"economic-offline-report.json",PRIMARY_328_POSITIVE_PINS["offline_report"])
+    independent=read(audit_root/"economic-independent-audit.json",PRIMARY_328_POSITIVE_PINS["independent_audit"])
+    captured=validate_source_inventory(source)
+    verify_capture_journal(root,source)
+    ranked=rank_positive(report["pricing_rows"])
+    if (report["ranked_positive"]!=ranked or len(ranked)!=2
+            or {c["id"] for c in ranked}!=set(PRIMARY_328_POSITIVE_PINS["receipts"])
+            or independent["source_inventory_sha256"]!=PRIMARY_328_POSITIVE_PINS["source_inventory"]
+            or independent["offline_report_sha256"]!=PRIMARY_328_POSITIVE_PINS["offline_report"]
+            or independent["candidate_inventory_sha256"]!=source["candidate_inventory_sha256"]
+            or independent["captured_fixtures_rechecked"]!=len(captured)
+            or independent["independently_accepted"]!=2
+            or independent["positive_estimated_net_accepted"]!=2):
+        raise ValueError("pinned positive source or original acceptance differs")
+    seen=verified_economic_packet_partition(report,independent)
+    original=next(r for r in captured if r["id"]==rid)
+    candidate=next(c for c in ranked if c["id"]==rid)
+    row=next(r for r in report["pricing_rows"] if r["id"]==rid)
+    if any(row.get(k)!=v for k,v in original.items()):
+        raise ValueError("pinned positive source identity differs")
+    f=pinned_coverage_fixture(root,original,original)
+    old=read(prior/("receipt-"+rid+".json"),PRIMARY_328_POSITIVE_PINS["receipts"][rid])
+    amount=candidate["amount"]
+    old_core=audit_signed_core(old,f,original,amount)
+    signatures=set()
+    reserve_receipt_signatures(old,signatures)
+    if len(signatures)!=2 or not signatures<=seen:
+        raise ValueError("pinned original positive signature partition differs")
+    old_attempt=next(a for a in report["attempts"] if a["id"]==rid)
+    old_accepted=next(a for a in independent["accepted"] if a["id"]==rid)
+    if (old_attempt["status"]!="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"
+            or old_attempt["receipt_sha256"]!=PRIMARY_328_POSITIVE_PINS["receipts"][rid]
+            or old_accepted["receipt_sha256"]!=old_attempt["receipt_sha256"]
+            or old_attempt["economics"]!=old_accepted["economics"]
+            or old_attempt["audit"]!=old_core):
+        raise ValueError("pinned original positive receipt audit differs")
+    model=contextual_economic_model(f,amount_in=amount)
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("estimated_net_delta")!=candidate["modeled_net"]
+            or model.get("output_base_units")!=old_core["positive_post_balances"][-1]
+            or model.get("estimated_net_delta")<=0):
+        raise ValueError("pinned positive current native model differs")
+    return f,original,candidate,model,seen
+
+
+def audit_pinned_328_positive_replays(source_directory,prior_directory,audit_directory,replay_directory):
+    """Independent cross-job raw receipt verification at each original Clock."""
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock
+    from arb.m5_source_indicative_route_chain import compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
+    root=Path(replay_directory);seen=None;rows=[]
+    for rid in sorted(PRIMARY_328_POSITIVE_PINS["receipts"]):
+        f,original,candidate,model,prior=pinned_positive_replay_inputs(
+            source_directory,prior_directory,audit_directory,rid)
+        if seen is None:
+            seen=set(prior)
+        amount=candidate["amount"]
+        directory=root/("positive-"+rid)
+        if json.loads((directory/"source-model.json").read_text())!=model:
+            raise ValueError("pinned positive replay source model differs")
+        raw=(directory/"signed-receipt.json").read_bytes()
+        receipt=json.loads(raw)
+        recorded=json.loads((directory/"positive-replay-audit.json").read_text())
+        core=audit_signed_core(receipt,f,original,amount)
+        clock=audit_contextual_replay_clock(f,receipt)
+        comparison=compare_signed_time_models(f,receipt,core,model)
+        economics=signed_net_economics(receipt,start_mint=original["start_mint"],
+            source_slot=original["source_slot"],fixture=f,
+            observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
+        sensitivity=signed_priority_fee_sensitivity(f,receipt,core)
+        if (core["positive_post_balances"][-1]!=model["output_base_units"]
+                or comparison["all_execution_leg_outputs_match"] is not True
+                or economics["estimated_net_delta_start_mint_base_units"]!=model["estimated_net_delta"]
+                or any(recorded.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+            raise ValueError("pinned positive exact-clock native signed parity differs")
+        for key,value in (("source_model",model),("signed_core",core),("clock_audit",clock),
+                ("source_execution_time_comparison",comparison),("signed_economics",economics),
+                ("priority_fee_sensitivity",sensitivity),("source_terminal_matches",True)):
+            if recorded.get(key)!=value:
+                raise ValueError("pinned positive independent replay audit differs: "+key)
+        pair=set()
+        reserve_receipt_signatures(receipt,pair)
+        if len(pair)!=2 or pair&seen or recorded["packet_signatures"]!=sorted(prior|pair):
+            raise ValueError("pinned positive cross-job packet partition differs")
+        seen.update(pair)
+        rows.append({"id":rid,"hops":original["hops"],"source_slot":original["source_slot"],
+            "start_mint":original["start_mint"],"amount":amount,"signed_terminal":model["output_base_units"],
+            "signed_economics":economics,"clock_audit":clock,
+            "priority_fee_sensitivity":sensitivity,"receipt_sha256":hashlib.sha256(raw).hexdigest(),**SAFE})
+    if len(seen)!=8:
+        raise ValueError("pinned positive expected original plus replay signature count differs")
+    return {"status":"PINNED_328_POSITIVE_REPLAYS_INDEPENDENTLY_RECHECKED",
+        "baseline_run":46463513632,"rows":rows,"independently_accepted":len(rows),
+        "distinct_original_and_replay_packets":len(seen),"fresh_source_capture":False,
+        "new_opportunity_count":0,"aggregate_profit_computed":False,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def pinned_327_coverage_inputs(source_directory,prior_directory):
     """Pin source and original complete economic report before selection."""
     root=Path(source_directory);prior=Path(prior_directory)
