@@ -786,6 +786,16 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
                 "EPHEMERAL_SOURCE_ONLY_NOT_PERSISTENTLY_PROMOTED"
                 if ephemeral_source_registry is True else "PERSISTENT_REGISTERED_POOLS")
             receipt["registered_coordinator_signed_economics"]=wrapped.get("observed_signed_economics")
+        if (retain_audit_evidence and receipt.get("signed_atomic_simulation_verified") is True
+                and receipt.get("rollback_failure_case_verified") is True):
+            from arb.hydrated_fork_state_audit import capture_post_simulation_source_state
+            try:
+                receipt["post_simulation_source_state"]=capture_post_simulation_source_state(rpc,fixture,receipt)
+            except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
+                # Retain the signed packet for diagnosis; independent core
+                # acceptance must reject an explicitly blocked readback.
+                receipt["post_simulation_source_state"]={"status":"POST_SIMULATION_SOURCE_STATE_BLOCKED",
+                    "error_class":type(exc).__name__,"reason":str(exc)[:300],**SAFETY}
         if "orca" in venues:
             try:
                 orca_clock_after=fork_clock(rpc)

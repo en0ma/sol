@@ -42,6 +42,7 @@ jobs:
             test_raydium_clmm_cross_tick_quote.py \
             test_raydium_clmm_tick_decode.py \
             test_damm_v2_native_fee_modes.py \
+            test_m5_persistent_source_state.py \
             test_pool_registry.py \
             test_m5_start_mint_expansion.py \
             test_raydium_cpmm_pda_bridge.py \

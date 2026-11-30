@@ -773,8 +773,13 @@ def audit_signed_core(receipt,fixture,row,amount):
         rollback_balances=evidence["persistent_after_negative"],later_instruction_failed=True)
     if balances["status"]!="N_LEG_BALANCES_AND_ROLLBACK_RECONCILED":
         raise ValueError("recorded rollback reconciliation failed")
+    persistence=None
+    if "post_simulation_source_state" in receipt:
+        from arb.hydrated_fork_state_audit import audit_post_simulation_source_state
+        persistence=audit_post_simulation_source_state(fixture,receipt)
     return {"status":"N_LEG_PACKET_AND_RECORDED_RESPONSE_RECHECKED",
             "receipt_metadata":metadata,"cpi":cpi,"balances":balances,
+            **({"post_simulation_source_state_audit":persistence} if persistence is not None else {}),
             "signed_message_fee_estimate_audit":fee_audit,
             "exact_input_payload_audits":payload_audits,
             "dlmm_bitmap_account_audits":bitmap_account_audits,
