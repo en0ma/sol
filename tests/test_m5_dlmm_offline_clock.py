@@ -77,5 +77,44 @@ class OfflineClockTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"alignment failed"):
             align_permissioned_dlmm_clock("http://127.0.0.1:8899",fixture())
 
+class ExplicitContextualClockReplayTests(unittest.TestCase):
+    def test_contextual_clock_replay_binds_exact_slot_and_millisecond_request(self):
+        from arb.dlmm_offline_clock import align_contextual_replay_clock,audit_contextual_replay_clock
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        f=fixture(source_slot=200)
+        f["state_account_manifest_sha256"]="a"*64
+        clock={"slot":201,"unix_timestamp":1796024292}
+        pricing={"clock":clock,"source_slot":200,"same_slot_attested":False,**safe}
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
+                "arb.dlmm_offline_clock.contextual_replay_target",return_value=pricing),patch(
+                "arb.dlmm_offline_clock.source_clock",side_effect=[
+                    {"slot":2,"unix_timestamp":1796026200},clock]),patch(
+                "arb.dlmm_offline_clock.call") as rpc:
+            claim=align_contextual_replay_clock("http://127.0.0.1:8899",f)
+            rpc.assert_called_once_with("http://127.0.0.1:8899","surfnet_timeTravel",
+                [{"absoluteSlotAt":{"slot":201,"timestamp":1796024292000}}])
+            receipt={"contextual_clock_replay":claim,"recorded_n_leg_audit_evidence":{
+                "positive_execution_clock_before":clock,"positive_execution_clock_after":clock}}
+            audit=audit_contextual_replay_clock(f,receipt)
+            self.assertFalse(audit["source_bank_reproduced"])
+            receipt["recorded_n_leg_audit_evidence"]["positive_execution_clock_after"]={**clock,"slot":202}
+            with self.assertRaisesRegex(ValueError,"not stable"):
+                audit_contextual_replay_clock(f,receipt)
+    def test_contextual_clock_replay_blocks_rewind_and_failed_readback(self):
+        from arb.dlmm_offline_clock import align_contextual_replay_clock
+        f=fixture(source_slot=200)
+        f["state_account_manifest_sha256"]="a"*64
+        clock={"slot":201,"unix_timestamp":100}
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":""}),patch(
+                "arb.dlmm_offline_clock.contextual_replay_target",return_value={"clock":clock}),patch(
+                "arb.dlmm_offline_clock.source_clock",return_value={"slot":202,"unix_timestamp":100}),patch(
+                "arb.dlmm_offline_clock.call") as rpc:
+            with self.assertRaisesRegex(ValueError,"rewind"):
+                align_contextual_replay_clock("http://127.0.0.1:8899",f)
+            rpc.assert_not_called()
+        with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1","SURFPOOL_DATASOURCE_RPC_URL":"remote"}):
+            with self.assertRaisesRegex(ValueError,"source-disconnected"):
+                align_contextual_replay_clock("http://127.0.0.1:8899",f)
+
 if __name__=="__main__":
     unittest.main()

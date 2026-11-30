@@ -286,7 +286,7 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertTrue(extra)
         self.assertLessEqual(len(extra),8)
         self.assertTrue(all(a<=150000 and a not in GRID for a in extra))
-        def price(fixture,*,amount_in,amounts):
+        def price(fixture,*,amount_in,amounts,retain_blocked_prefix=False):
             if amounts==list(GRID):
                 return deepcopy(orig)
             p=deepcopy(orig)

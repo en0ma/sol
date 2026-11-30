@@ -583,7 +583,8 @@ def run_three_venue(rpc,fixture,*,amount_in=100_000_000,program_cache=None):
 
 
 def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
-                          ephemeral_source_registry=False,retain_audit_evidence=False):
+                          ephemeral_source_registry=False,retain_audit_evidence=False,
+                          contextual_clock_replay=False):
     """Actually hydrate, construct, sign and simulate an authenticated 2–6-hop route.
 
     Reuse the existing 2–6-hop adaptive signer and independent CPI/rollback
@@ -591,6 +592,11 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
     An unsupported venue builder returns a concrete failure receipt.
     """
     from arb.atomic_graph_coordinator import simulate_adaptive_n_leg_offline,SignedPrefixFailure
+    if type(contextual_clock_replay) is not bool or (contextual_clock_replay and not retain_audit_evidence):
+        raise ValueError("contextual Clock replay requires retained signed audit evidence")
+    if contextual_clock_replay:
+        from arb.dlmm_offline_clock import contextual_replay_target
+        contextual_replay_target(fixture)
     from arb.venue_swap_adapter import build_leg
     from arb.source_snapshot_manifest import verify
     local_rpc_only(rpc)
@@ -724,9 +730,14 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
     # the isolated signed positive and rollback negative packets are executed.
     # This is Surfpool's documented surfnet_pauseClock cheatcode, NOT a stubbed
     # account or a fabricated timestamp.
-    if "orca" in venues:
+    freeze_clock="orca" in venues or contextual_clock_replay
+    clock_replay=None
+    if freeze_clock:
         call(rpc,"surfnet_pauseClock",[])
     try:
+        if contextual_clock_replay:
+            from arb.dlmm_offline_clock import align_contextual_replay_clock
+            clock_replay=align_contextual_replay_clock(rpc,fixture)
         # Capture the actual fork Clock across the genuine signed CPI/SPL
         # operation. Wall-clock time is not the source of truth for adaptive fees.
         orca_clock_before=orca_clock_after=None
@@ -794,8 +805,13 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
             execution_environment="ISOLATED_SURFPOOL_OFFLINE")
         raise
     finally:
-        if "orca" in venues:
+        if freeze_clock:
             call(rpc,"surfnet_resumeClock",[])
+    if clock_replay is not None:
+        receipt["contextual_clock_replay"]=clock_replay
+        if receipt.get("signed_atomic_simulation_verified") is True:
+            from arb.dlmm_offline_clock import audit_contextual_replay_clock
+            audit_contextual_replay_clock(fixture,receipt)
     receipt.update(route_venues=venues,route_pool_addresses=pools,route_mints=mints,
         fixture_kind=fixture["fixture_kind"],
         source_snapshot_slot=None,

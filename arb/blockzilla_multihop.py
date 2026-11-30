@@ -669,6 +669,9 @@ def audit_signed_core(receipt,fixture,row,amount):
             or receipt["route_pool_addresses"]!=fixture["route_pool_addresses"]):
         raise ValueError("unaccepted or mismatched source receipt")
     evidence=receipt["recorded_n_leg_audit_evidence"]
+    if "contextual_clock_replay" in receipt:
+        from arb.dlmm_offline_clock import audit_contextual_replay_clock
+        audit_contextual_replay_clock(fixture,receipt)
     positive,lookup,keys=decode_packet(receipt["signed_transaction_wire_base64"],
         receipt["signed_transaction_sha256"],receipt["signed_transaction_signature"],evidence["isolated_lookup_account"])
     negative,_,bad_keys=decode_packet(receipt["negative_signed_transaction_wire_base64"],

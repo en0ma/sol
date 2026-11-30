@@ -61,3 +61,86 @@ def align_permissioned_dlmm_clock(rpc,fixture):
             "source_slot":target,"offline_before":before,"offline_after":after,
             "permissioned_pools":pools,
             "source_clock_timestamp_parity_claimed":False}
+
+
+CLOCK_REPLAY_POLICY="EXPLICIT_CONTEXTUAL_SLOT_AND_TIMESTAMP_OFFLINE_REPLAY_V1"
+SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
+def contextual_replay_target(fixture):
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    verify(fixture)
+    _,pools=permissioned_dlmm_slot_requirement(fixture)
+    pricing=contextual_pricing_clock(fixture)
+    if pricing is None:
+        raise ValueError("contextual replay requires retained usable source Clock")
+    clock=pricing["clock"]
+    if (type(clock.get("slot")) is not int or not 0<clock["slot"]<2**64
+            or type(clock.get("unix_timestamp")) is not int
+            or not 0<clock["unix_timestamp"]<=(2**64-1)//1000
+            or any(clock["slot"]<p["activation_point"] for p in pools)):
+        raise ValueError("contextual replay Clock target invalid")
+    return pricing
+
+
+def align_contextual_replay_clock(rpc,fixture):
+    """Explicit experiment on a paused, source-disconnected local simulator.
+
+    Surfpool absoluteSlotAt accepts a slot and UNIX milliseconds. Never
+    hydrate or alter the source Clock account. The selected local time
+    scenario may move time backward, but not the slot. No historical bank
+    or consensus-state claim follows from these matching readbacks.
+    """
+    import os
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("contextual Clock replay requires source-disconnected offline fork")
+    pricing=contextual_replay_target(fixture)
+    target=pricing["clock"]
+    before=source_clock(rpc)
+    if before["slot"]>target["slot"]:
+        raise ValueError("contextual replay cannot rewind offline slot")
+    request={"absoluteSlotAt":{"slot":target["slot"],
+                              "timestamp":target["unix_timestamp"]*1000}}
+    if before!=target:
+        call(rpc,"surfnet_timeTravel",[request])
+    after=source_clock(rpc)
+    if after!=target:
+        raise ValueError("contextual replay Clock readback differs")
+    return {"policy":CLOCK_REPLAY_POLICY,"source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "source_pricing_clock":pricing,"before":before,"after":after,
+        "requested_time_travel":request if before!=target else None,
+        "source_bank_reproduced":False,"consensus_state_attested":False,**SAFE}
+
+
+def audit_contextual_replay_clock(fixture,receipt):
+    """Verify original Clock provenance and actual signed readbacks, not RPC authenticity."""
+    from arb.meteora_dlmm_signed_event_audit import stable_execution_clock
+    claim=receipt.get("contextual_clock_replay")
+    if not isinstance(claim,dict) or claim.get("policy")!=CLOCK_REPLAY_POLICY:
+        raise ValueError("contextual replay Clock receipt missing")
+    pricing=contextual_replay_target(fixture)
+    target=pricing["clock"]
+    before=claim.get("before")
+    if (not isinstance(before,dict) or type(before.get("slot")) is not int
+            or type(before.get("unix_timestamp")) is not int
+            or not 0<=before["slot"]<=target["slot"] or before["unix_timestamp"]<0
+            or claim.get("source_pricing_clock")!=pricing or claim.get("after")!=target
+            or claim.get("source_slot")!=fixture["state_accounts_observed_slot"]
+            or claim.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or any(claim.get(k) is not False for k in (*SAFE,"source_bank_reproduced",
+                "consensus_state_attested"))):
+        raise ValueError("contextual replay Clock identity differs")
+    expected={"absoluteSlotAt":{"slot":target["slot"],"timestamp":target["unix_timestamp"]*1000}}
+    if claim.get("requested_time_travel")!=(expected if before!=target else None):
+        raise ValueError("contextual replay Clock request differs")
+    actual=stable_execution_clock(receipt["recorded_n_leg_audit_evidence"])
+    if actual!=target:
+        raise ValueError("signed contextual replay Clock was not stable at target")
+    return {"status":"CONTEXTUAL_REPLAY_CLOCK_READBACK_RECHECKED",
+        "source_slot":claim["source_slot"],"source_pricing_clock":pricing,
+        "signed_execution_clock":actual,"source_bank_reproduced":False,
+        "rpc_response_cryptographically_attested":False,
+        "independent_svm_replay":False,**SAFE}
