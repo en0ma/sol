@@ -338,6 +338,52 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None,
         "estimated_net_delta":output-amount_in-fee if fee is not None else None}
 
 
+FRESH_PUMP_FLAT_NATIVE_POLICY="SOURCE_AUTHENTICATED_NON_WSOL_FLAT_RESEARCH_V1"
+
+
+def campaign_contextual_economic_model(fixture,*,amount_in,native_pricing_policy=None,_fee_scenario=None):
+    """Preserve archived models; permit the empirically sampled flat mode in fresh research.
+
+    Use the existing model first. Only a PumpSwap native-chain blocker can
+    invoke the wider source-selected model. Unknown costs remain unknown,
+    and a complete model still needs genuine signed acceptance.
+    """
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
+        raise ValueError("unknown campaign native pricing policy")
+    options={} if _fee_scenario is None else {"_fee_scenario":_fee_scenario}
+    original=contextual_economic_model(fixture,amount_in=amount_in,**options)
+    if (native_pricing_policy is None
+            or original.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+            or original.get("blocked_venue")!="pumpswap"):
+        return original
+    alternate=contextual_economic_model(fixture,amount_in=amount_in,
+        allow_non_wsol_flat_pumpswap=True,**options)
+    trace=(alternate.get("native_chain") or {}).get("quoted_legs",[])
+    if (alternate.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or not any(isinstance(l.get("experimental_non_wsol_flat_model"),dict) for l in trace)):
+        return original
+    if (any(alternate.get(k)!=original.get(k) for k in ("source_slot","manifest_sha256","start_mint",
+                "input_base_units","pricing_clock"))
+            or any(alternate.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or alternate.get("ordinary_economic_ranking_allowed") is not False):
+        raise ValueError("extended campaign source model identity differs")
+    return {**alternate,"campaign_native_pricing_policy":native_pricing_policy,
+        "ordinary_economic_ranking_allowed":True,
+        "sample_parity_evidence_run":46530746687,"protocol_exact_verified":False}
+
+
+def compare_campaign_signed_time_models(fixture,receipt,core,model):
+    """Bind the same opt-in source policy in signed amount comparison."""
+    if model.get("campaign_native_pricing_policy") is None:
+        return compare_signed_time_models(fixture,receipt,core,model)
+    if (model.get("campaign_native_pricing_policy")!=FRESH_PUMP_FLAT_NATIVE_POLICY
+            or model.get("experimental_non_wsol_flat_pumpswap") is not True
+            or model.get("ordinary_economic_ranking_allowed") is not True):
+        raise ValueError("invalid extended signed native model policy")
+    return compare_signed_time_models(fixture,receipt,core,model,
+        allow_non_wsol_flat_pumpswap=True)
+
+
 def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
     """Search larger, source-denominated amounts for a confirmed dust failure.
 
@@ -712,7 +758,8 @@ def source_blocked_prefix_summary(fixture,model,amount):
             "full_route_quoted":False,**SAFE}
 
 
-def primary_economic_size_plan(fixture,*,amount_in,amounts=None,retain_blocked_prefix=False):
+def primary_economic_size_plan(fixture,*,amount_in,amounts=None,retain_blocked_prefix=False,
+                               native_pricing_policy=None):
     """Compare three sizes for one route, before any signed simulation.
 
     Only a positive estimated message-fee net can displace the requested
@@ -735,13 +782,16 @@ def primary_economic_size_plan(fixture,*,amount_in,amounts=None,retain_blocked_p
                 or len(set(amounts))!=len(amounts) or amount_in not in amounts):
             raise ValueError("invalid explicit contextual research grid")
         grid=sorted(amounts)
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
+        raise ValueError("unknown source size plan native pricing policy")
     samples=[]
     clock=None
     clock_bound=False
     fee_scenario=_GridFeeScenario(fixture)
     for size in grid:
         try:
-            model=contextual_economic_model(fixture,amount_in=size,_fee_scenario=fee_scenario)
+            model=campaign_contextual_economic_model(fixture,amount_in=size,
+                _fee_scenario=fee_scenario,native_pricing_policy=native_pricing_policy)
         except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
             if size==amount_in:
                 raise
@@ -784,12 +834,15 @@ def primary_economic_size_plan(fixture,*,amount_in,amounts=None,retain_blocked_p
             "gross":gross,"estimated_message_fee":cost,"estimated_net":net,
             "reason":model.get("reason"),
             **({"blocked_native_prefix":prefix} if prefix is not None else {}),
+            **({"campaign_native_pricing_policy":model["campaign_native_pricing_policy"]}
+               if model.get("campaign_native_pricing_policy") is not None else {}),
             "net_profit_verified":False,**SAFE})
     positive=[row for row in samples if type(row["estimated_net"]) is int
               and row["estimated_net"]>0]
     best=max(positive,key=lambda row:(row["estimated_net"],
              row["amount"]==amount_in,-row["amount"])) if positive else None
     return {"status":"PRIMARY_CONTEXTUAL_SIZE_RESEARCH_ONLY",
+        **({"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}),
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],
         "start_mint":mints[0],"pricing_clock":clock,

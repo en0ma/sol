@@ -26,6 +26,29 @@ def row(rid, mint, net, *, amount=BASE):
 
 
 class EconomicCampaignTests(unittest.TestCase):
+
+    def test_fresh_flat_model_only_widens_a_source_bound_pump_blocker(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import (
+            campaign_contextual_economic_model,FRESH_PUMP_FLAT_NATIVE_POLICY)
+        bind={"source_slot":42,"manifest_sha256":"a"*64,"start_mint":"A","input_base_units":10,
+              "pricing_clock":{"clock":{"slot":42}},"net_profit_verified":False,**SAFE}
+        original={**bind,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE","blocked_venue":"pumpswap"}
+        alternate={**bind,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+            "native_chain":{"quoted_legs":[{"experimental_non_wsol_flat_model":{"pool":"p"}}]},
+            "ordinary_economic_ranking_allowed":False,"experimental_non_wsol_flat_pumpswap":True}
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",side_effect=[original,alternate]) as q:
+            model=campaign_contextual_economic_model({},amount_in=10,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+            self.assertEqual(q.call_count,2)
+            self.assertEqual(model["campaign_native_pricing_policy"],FRESH_PUMP_FLAT_NATIVE_POLICY)
+            self.assertFalse(model["protocol_exact_verified"])
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",return_value=original) as q:
+            self.assertEqual(campaign_contextual_economic_model({},amount_in=10),original)
+            q.assert_called_once()
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",return_value={**original,"blocked_venue":"orca"}) as q:
+            campaign_contextual_economic_model({},amount_in=10,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+            q.assert_called_once()
+
     def test_experimental_pumpswap_control_selection_covers_directions_without_net_ranking(self):
         from arb.m5_economic_campaign import select_experimental_pump_flat_controls
         def candidate(rid,hops,side,net,amount=10):

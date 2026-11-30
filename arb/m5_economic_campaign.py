@@ -306,7 +306,7 @@ def positive_peak_proposal(samples,upper):
 
 def merge_economic_sample_plans(base,refined):
     if any(refined.get(k)!=base.get(k) for k in ("source_slot","manifest_sha256","start_mint",
-            "pricing_clock","requested_input","status",*SAFE)):
+            "pricing_clock","requested_input","status","native_pricing_policy",*SAFE)):
         raise ValueError("refined economic plan source identity differs")
     old={s["amount"]:s for s in base["samples"]}
     new={s["amount"]:s for s in refined["samples"]}
@@ -323,25 +323,29 @@ def merge_economic_sample_plans(base,refined):
         "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
 
 
-def economic_size_plan(fixture,grid,*,optimize_positive=False):
+def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None):
     """Reuse only decoded source rows; all amounts still use native models."""
     if type(optimize_positive) is not bool:
         raise ValueError("explicit economic peak refinement policy required")
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
     with fixture_decode_scope(fixture):
-        return _economic_size_plan(fixture,grid,optimize_positive=optimize_positive)
+        return _economic_size_plan(fixture,grid,optimize_positive=optimize_positive,
+            native_pricing_policy=native_pricing_policy)
 
 
-def _economic_size_plan(fixture,grid,*,optimize_positive=False):
-    from arb.m5_source_indicative_route_chain import primary_economic_size_plan
+def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None):
+    from arb.m5_source_indicative_route_chain import primary_economic_size_plan,FRESH_PUMP_FLAT_NATIVE_POLICY
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
+        raise ValueError("unknown economic native pricing policy")
+    options={"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}
     base=primary_economic_size_plan(fixture,amount_in=BASE,amounts=grid["amounts"],
-        retain_blocked_prefix=True)
+        retain_blocked_prefix=True,**options)
     meta=refinement_metadata(base["samples"],grid["additional_size_bound_base_units"])
     extras=meta["additional_amounts"]
     plan=base
     if extras:
         refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}),
-            retain_blocked_prefix=True)
+            retain_blocked_prefix=True,**options)
         plan=merge_economic_sample_plans(plan,refined)
     rounds=[]
     if optimize_positive:
@@ -350,7 +354,7 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False):
             if proposal is None:
                 break
             refined=primary_economic_size_plan(fixture,amount_in=BASE,
-                amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True)
+                amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
             rounds.append(proposal)
     if rounds:
@@ -626,6 +630,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
 
 def rank_positive(rows):
     """Rank within each mint only; round-robin incomparable mint groups."""
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     groups = defaultdict(list)
     seen = set()
     for r in rows:
@@ -637,6 +642,9 @@ def rank_positive(rows):
         if plan is None:
             continue
         expected_grid=validate_refined_grid(r,expected_size_grid(r))
+        policy=plan.get("native_pricing_policy")
+        if policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
+            raise ValueError("invalid persisted economic pricing policy")
         if (plan.get("status") != "PRIMARY_CONTEXTUAL_SIZE_RESEARCH_ONLY"
                 or any(plan.get(k) is not False for k in SAFE)
                 or any(plan.get(k) is not False for k in ("signed_results_used",
@@ -651,6 +659,10 @@ def rank_positive(rows):
         for sample in plan["samples"]:
             if any(sample.get(k) is not False for k in SAFE) or sample.get("net_profit_verified") is not False:
                 raise ValueError("unsafe economic size sample")
+            sample_policy=sample.get("campaign_native_pricing_policy")
+            if sample_policy is not None and (sample_policy!=policy or
+                    sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"):
+                raise ValueError("economic sample native policy differs")
             amount, output, gross, cost, net = (sample[k] for k in
                 ("amount", "output", "gross", "estimated_message_fee", "estimated_net"))
             if sample["status"] == "PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE":
@@ -674,7 +686,9 @@ def rank_positive(rows):
             if not isinstance(plan.get("pricing_clock"),dict):
                 raise ValueError("positive economic plan lacks source clock")
             groups[r["start_mint"]].append({"id":r["id"], "start_mint":r["start_mint"],
-                "amount":best["amount"], "modeled_net":best["estimated_net"], **SAFE})
+                "amount":best["amount"], "modeled_net":best["estimated_net"],
+                **({"campaign_native_pricing_policy":best["campaign_native_pricing_policy"]}
+                   if best.get("campaign_native_pricing_policy") is not None else {}),**SAFE})
     for g in groups.values():
         g.sort(key=lambda x:(-x["modeled_net"],x["id"]))
     ordered = []
@@ -723,6 +737,8 @@ def select_nonpositive_coverage_controls(rows):
             "fixture_sha256":row["fixture_sha256"],"manifest_sha256":row["manifest_sha256"],
             "start_mint":row["start_mint"],"amount":sample["amount"],
             "original_output":sample["output"],"original_modeled_net":sample["estimated_net"],
+            **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
+               if sample.get("campaign_native_pricing_policy") is not None else {}),
             "venues":sorted({l["venue"] for l in legs}),"pools":sorted(l["pool"] for l in legs),
             "positive_economic_candidate":False,"net_profit_verified":False,**SAFE})
     orders=[]
@@ -1241,7 +1257,7 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
     successful simulation can still lose money and is never proof of a
     paid network fee, live execution or a profitable strategy.
     """
-    from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model,compare_campaign_signed_time_models
     amount=candidate["amount"]
     samples=[s for s in plan["samples"] if s["amount"]==amount]
     if len(samples)!=1:
@@ -1256,7 +1272,11 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
             or core["planned_inputs"][0]!=amount
             or any(any(r.get(k) is not False for k in SAFE) for r in (fixture,receipt,core,candidate,plan,sample))):
         raise ValueError("economic signed sample binding differs")
-    model=contextual_economic_model(fixture,amount_in=amount)
+    model=campaign_contextual_economic_model(fixture,amount_in=amount,
+        native_pricing_policy=plan.get("native_pricing_policy"))
+    if (model.get("campaign_native_pricing_policy")!=sample.get("campaign_native_pricing_policy")
+            or candidate.get("campaign_native_pricing_policy")!=sample.get("campaign_native_pricing_policy")):
+        raise ValueError("economic selected native mode differs")
     for field,key in (("output_base_units","output"),("gross_delta","gross"),
                       ("estimated_message_fee_base_units","estimated_message_fee"),("estimated_net_delta","estimated_net")):
         if model.get(field)!=sample.get(key):
@@ -1270,8 +1290,10 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
     observed=core["positive_post_balances"][-1]
     if type(observed) is not int or not 0<observed<2**64:
         raise ValueError("economic signed terminal amount invalid")
-    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    comparison=compare_campaign_signed_time_models(fixture,receipt,core,model)
     return {"status":"SIGNED_ECONOMIC_MODEL_RECONCILED_RESEARCH_ONLY",
+        **({"campaign_native_pricing_policy":model["campaign_native_pricing_policy"]}
+           if model.get("campaign_native_pricing_policy") is not None else {}),
         "source_slot":plan["source_slot"],"manifest_sha256":plan["manifest_sha256"],
         "start_mint":plan["start_mint"],"input":amount,"modeled_terminal":sample["output"],
         "signed_terminal":observed,"signed_gross":observed-amount,
@@ -1349,7 +1371,9 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
             or original["manifest_sha256"]!=manifest or original["start_mint"]!=mints[0]
             or original["hops"]!=len(pools) or any(original.get(k) is not False for k in SAFE)):
         raise ValueError("contextual economic replay original source identity differs")
-    recomputed=contextual_economic_model(fixture,amount_in=amount)
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model,compare_campaign_signed_time_models
+    recomputed=campaign_contextual_economic_model(fixture,amount_in=amount,
+        native_pricing_policy=model.get("campaign_native_pricing_policy"))
     if model!=recomputed:
         raise ValueError("contextual economic replay native model differs on recomputation")
     target=contextual_replay_target(fixture)
@@ -1373,7 +1397,7 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     reserve_receipt_signatures(receipt,seen)
     if len(seen)!=len(prior_signatures)+2:
         raise ValueError("contextual economic replay signature coverage differs")
-    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    comparison=compare_campaign_signed_time_models(fixture,receipt,core,model)
     economics=signed_net_economics(receipt,start_mint=mints[0],source_slot=slot,
         fixture=fixture,observed_unix=target["clock"]["unix_timestamp"])
     sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
@@ -1860,6 +1884,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     if (report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
             or report.get("historical_source_identity") is not None
             or audit.get("historical_source_identity") is not None
+            or audit.get("native_pricing_policy")!=report.get("native_pricing_policy")
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or report.get("primary_exclusion_rechecked") is not True
             or report.get("source_inventory_sha256")!=source_digest
@@ -1910,15 +1935,17 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
 
 def selected_coverage_model(fixture,original,selected):
     """Recompute the chosen exact sample; never reinterpret a loss as profit."""
-    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
     if (selected["id"]!=original["id"] or selected["hops"]!=original["hops"]
             or selected.get("positive_economic_candidate") is not False
             or any(selected.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or type(selected.get("amount")) is not int or not 0<selected["amount"]<2**64
             or type(selected.get("original_modeled_net")) is not int or selected["original_modeled_net"]>0):
         raise ValueError("invalid selected fresh long-hop control")
-    model=contextual_economic_model(fixture,amount_in=selected["amount"])
+    model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
+        native_pricing_policy=selected.get("campaign_native_pricing_policy"))
     if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("campaign_native_pricing_policy")!=selected.get("campaign_native_pricing_policy")
             or model.get("output_base_units")!=selected["original_output"]
             or model.get("estimated_net_delta")!=selected["original_modeled_net"]
             or model.get("net_profit_verified") is not False
@@ -2047,7 +2074,8 @@ def audit_fresh_coverage_results(source_directory,results_directory,audit_direct
         elif status=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED":
             core=audit_signed_core(packet,fixture,original,item["amount"])
             clock=audit_contextual_replay_clock(fixture,packet)
-            comparison=compare_signed_time_models(fixture,packet,core,model)
+            from arb.m5_source_indicative_route_chain import compare_campaign_signed_time_models
+            comparison=compare_campaign_signed_time_models(fixture,packet,core,model)
             economics=signed_net_economics(packet,start_mint=original["start_mint"],
                 source_slot=original["source_slot"],fixture=fixture,
                 observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
@@ -2193,8 +2221,12 @@ def audit_pinned_327_coverage(source_directory,prior_directory,results_directory
 
 
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
-            historical_baseline=False):
+            historical_baseline=False,native_pricing_policy=None):
     import os
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY) or (
+            historical_baseline and native_pricing_policy is not None):
+        raise ValueError("invalid fresh economic pricing policy")
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
     from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
@@ -2226,7 +2258,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         try:
             row["size_grid"]=source_size_grid(f)
             row["size_plan"],refinement=economic_size_plan(f,row["size_grid"],
-                optimize_positive=historical is None)
+                optimize_positive=historical is None,native_pricing_policy=native_pricing_policy)
             if refinement is not None:
                 row["size_refinement"]=refinement
         except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
@@ -2248,6 +2280,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
         report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
+        if native_pricing_policy is not None:
+            report["native_pricing_policy"]=native_pricing_policy
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if historical is not None:
         report["historical_source_identity"]=historical
@@ -2267,7 +2301,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if grid!=priced["size_grid"]:
             raise ValueError("economic source size grid differs on independent recomputation")
         recorded=priced["size_plan"]
-        plan,refinement=economic_size_plan(f,grid,optimize_positive=historical is None)
+        plan,refinement=economic_size_plan(f,grid,optimize_positive=historical is None,
+            native_pricing_policy=native_pricing_policy)
         if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic size plan differs on independent recomputation")
         amount = candidate["amount"]
@@ -2375,7 +2410,14 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             or not isinstance(report.get("pricing_rows"),list)
             or not isinstance(report.get("attempts"),list)):
         raise ValueError("invalid persisted economic campaign identity")
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    native_pricing_policy=report.get("native_pricing_policy")
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY) or (
+            historical is not None and native_pricing_policy is not None):
+        raise ValueError("invalid audited economic native pricing policy")
     rows=report["pricing_rows"]; attempts=report["attempts"]
+    if any(r.get("size_plan") is not None and r["size_plan"].get("native_pricing_policy")!=native_pricing_policy for r in rows):
+        raise ValueError("economic grid pricing policy differs from campaign")
     if historical is not None and len(rows)!=len(captured):
         raise ValueError("historical economic replay pricing coverage incomplete")
     def load_fixture(row):
@@ -2424,7 +2466,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if grid!=priced.get("size_grid"):
             raise ValueError("economic independently derived size grid differs")
         plan,refinement=economic_size_plan(f,grid,
-            optimize_positive=report.get("positive_peak_policy")==PEAK_REFINEMENT_POLICY)
+            optimize_positive=report.get("positive_peak_policy")==PEAK_REFINEMENT_POLICY,
+            native_pricing_policy=native_pricing_policy)
         if plan!=recorded or refinement!=priced.get("size_refinement"):
             raise ValueError("economic independently recomputed native size plan differs")
         scenario=economic_fee_acquisition_research(f,plan)
@@ -2552,6 +2595,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
     if capture_journal is not None:
         result["capture_journal_audit"]=capture_journal
+    if native_pricing_policy is not None:
+        result["native_pricing_policy"]=native_pricing_policy
     if historical is not None:
         result["historical_source_identity"]=historical
     _write(results/"economic-independent-audit.json",result)
