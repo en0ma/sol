@@ -39,7 +39,8 @@ def source_fee_acquisition_scenario(fixture,*,start_mint,source_slot,fee_lamport
     samples=[]
     for amount in amounts:
         try:
-            q=quote_leg(fixture,leg_index=0,amount_in=amount,observed_unix=observed_unix)
+            q=quote_leg(fixture,leg_index=0,amount_in=amount,observed_unix=observed_unix,
+                        **fee_conversion_clock_options(fixture,row["venue"],observed_unix))
         except (RuntimeError,OSError) as exc:
             samples.append({"amount":amount,"status":"NATIVE_RUNTIME_UNAVAILABLE",
                 "error_class":type(exc).__name__,"output_lamports":None})
@@ -71,6 +72,22 @@ def source_fee_acquisition_scenario(fixture,*,start_mint,source_slot,fee_lamport
                 "conversion_is_guaranteed_upper_bound":False,
                 "protocol_exact_verified":False,"paid_fee_verified":False,**SAFE}
     return None
+
+
+def fee_conversion_clock_options(parent,venue,observed_unix):
+    """Use retained Clock.slot for the DAMM reference, including fee-only paths.
+
+    Historical fixtures lacking contextual Clock retain their old scenario.
+    A present divergent or different-timestamp observation never becomes
+    a claimed slot-attested fee valuation.
+    """
+    if venue!="meteora_damm_v2" or parent.get("contextual_source_clock") is None:
+        return {}
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    clock=contextual_pricing_clock(parent)
+    if clock is None or clock["clock"]["unix_timestamp"]!=observed_unix:
+        raise ValueError("DAMM fee valuation requires matching retained Clock")
+    return {"pricing_clock_slot":clock["clock"]["slot"]}
 
 
 def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix,
@@ -121,7 +138,8 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
     def quote_conversion_leg(index,amount):
         try:
             quote=quote_leg(fixture,leg_index=index,amount_in=amount,
-                            observed_unix=observed_unix)
+                            observed_unix=observed_unix,
+                            **fee_conversion_clock_options(fixture,rows[index]["venue"],observed_unix))
         except (RuntimeError,OSError) as exc:
             # Native SDK/process/transport unavailable is not a zero fee.
             # Identity and malformed model ValueErrors remain fail-closed.
@@ -192,7 +210,8 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
         for i,row in enumerate(fee_rows):
             try:
                 q=quote_leg(fee_fixture,leg_index=i,amount_in=current,
-                            observed_unix=observed_unix)
+                            observed_unix=observed_unix,
+                            **fee_conversion_clock_options(fixture,row["venue"],observed_unix))
             except (RuntimeError,OSError) as exc:
                 unavailable_legs.append((i,type(exc).__name__))
                 break

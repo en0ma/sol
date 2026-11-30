@@ -333,7 +333,7 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
         from arb.m5_economic_campaign import GRID,WSOL
         fixture=self.fixture()
         fixture["route_mints"]=["A",WSOL,"C","A"]
-        clock={"clock":{"unix_timestamp":100}}
+        clock={"clock":{"slot":43,"unix_timestamp":100}}
         def chain(fixture,*,amount_in,**kwargs):
             return {"status":"SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED",
                 "input_base_units":amount_in,"output_base_units":amount_in+600,
@@ -350,6 +350,19 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
             second=primary_economic_size_plan(fixture,amount_in=100000,amounts=GRID)
             self.assertEqual(first,second)
             self.assertEqual(fee.call_count,2)
+
+    def test_damm_fee_conversion_clock_uses_parent_context_not_fee_fixture_slot(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import fee_conversion_clock_options
+        f={"contextual_source_clock":{"status":"retained"}}
+        clock={"clock":{"slot":43,"unix_timestamp":100}}
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock):
+            self.assertEqual(fee_conversion_clock_options(f,"meteora_damm_v2",100),
+                {"pricing_clock_slot":43})
+            self.assertEqual(fee_conversion_clock_options(f,"orca",100),{})
+            with self.assertRaisesRegex(ValueError,"matching retained Clock"):
+                fee_conversion_clock_options(f,"meteora_damm_v2",101)
+        self.assertEqual(fee_conversion_clock_options({},"meteora_damm_v2",100),{})
 
     def test_fee_scenario_rejects_cross_fixture_and_clock_reuse(self):
         from unittest.mock import patch
