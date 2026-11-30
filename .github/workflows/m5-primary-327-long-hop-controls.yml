@@ -50,6 +50,12 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-separate-economic-campaign
           path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/prior-audit
       - name: Install pinned simulator and native SDK
         run: |
           test -z "$SURFPOOL_DATASOURCE_RPC_URL"
@@ -72,42 +78,29 @@ jobs:
                   time.sleep(1)
           else: raise SystemExit("offline fork unavailable")
           PY
-      - name: Replay selected nonpositive long-hop control at retained Clock
+      - name: Rehearse fresh campaign coverage interface against pinned archived source
         run: |
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.m5_economic_campaign import pinned_327_coverage_inputs,pinned_coverage_fixture,signed_contextual_economic_replay
-          from arb.m5_source_indicative_route_chain import contextual_economic_model
+          from arb.m5_economic_campaign import pinned_327_coverage_inputs,fresh_coverage_inputs,run_fresh_coverage_control
           root=Path(os.environ["RUNNER_TEMP"])
-          originals,selection,report=pinned_327_coverage_inputs(root/"source",root/"prior")
-          (root/"selection.json").write_text(json.dumps(selection,indent=2)+"\n")
-          assert selection["covered_venues"]==sorted(["orca","raydium_cpmm","raydium_clmm","raydium_amm_v4","meteora_dlmm","meteora_damm_v2","pumpswap"])
-          selected=next(r for r in selection["selected"] if r["hops"]==int(os.environ["COVERAGE_HOPS"]))
-          row=originals[selected["id"]]
-          fixture=pinned_coverage_fixture(root/"source",row,selected)
-          model=contextual_economic_model(fixture,amount_in=selected["amount"])
-          (root/"source-model.json").write_text(json.dumps(model,indent=2)+"\n")
-          def retain(receipt):
-              (root/"signed-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
-          audit=signed_contextual_economic_replay("http://127.0.0.1:8899",fixture,row,selected["amount"],
-              model=model,retain_receipt=retain,prior_signatures=report["packet_signatures"],
-              nonpositive_coverage_control=True)
-          (root/"coverage-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
-          print(json.dumps({"status":audit["status"],"id":row["id"],"hops":row["hops"],
-              "amount":selected["amount"],"source_terminal_matches":audit["source_terminal_matches"],
-              "signed_terminal":audit["signed_core"]["positive_post_balances"][-1]}))
+          _,pinned,_=pinned_327_coverage_inputs(root/"source",root/"prior")
+          _,binding,_,_=fresh_coverage_inputs(root/"source",root/"prior",root/"prior-audit")
+          assert binding["selection"]==pinned
+          assert pinned["covered_venues"]==sorted(["orca","raydium_cpmm","raydium_clmm","raydium_amm_v4","meteora_dlmm","meteora_damm_v2","pumpswap"])
+          result=run_fresh_coverage_control("http://127.0.0.1:8899",root/"source",root/"prior",
+              root/"prior-audit",root/"rehearsal",hops=int(os.environ["COVERAGE_HOPS"]))
+          print(json.dumps({k:v for k,v in result.items() if k!="replay"}))
+          assert result["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"
+          assert result["replay"]["source_terminal_matches"] is True
+          assert result["replay"]["source_execution_time_comparison"]["all_execution_leg_outputs_match"] is True
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: coverage-${{ matrix.hops }}
-          path: |
-            ${{ runner.temp }}/selection.json
-            ${{ runner.temp }}/source-model.json
-            ${{ runner.temp }}/signed-receipt.json
-            ${{ runner.temp }}/coverage-audit.json
-            ${{ runner.temp }}/offline.log
+          name: fresh-coverage-${{ matrix.hops }}
+          path: ${{ runner.temp }}/rehearsal/
           if-no-files-found: error
   independent-cross-job-audit:
     needs: exact-clock-replay
@@ -117,7 +110,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: coverage-*
+          pattern: fresh-coverage-*
           path: ${{ runner.temp }}/coverage
       - uses: actions/download-artifact@v4
         with:
@@ -135,6 +128,12 @@ jobs:
         with:
           run-id: 46428596952
           github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/prior-audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
           name: m5-primary-native-sdk
           path: ${{ runner.temp }}/sdk
       - name: Independently verify all source models, signed packets and rollback
@@ -146,9 +145,10 @@ jobs:
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.m5_economic_campaign import audit_pinned_327_coverage
+          from arb.m5_economic_campaign import audit_fresh_coverage_results
           root=Path(os.environ["RUNNER_TEMP"])
-          audit=audit_pinned_327_coverage(root/"source",root/"prior",root/"coverage")
+          audit=audit_fresh_coverage_results(root/"source",root/"prior",root/"prior-audit",root/"coverage")
+          audit.update(archive_rehearsal=True,baseline_run=46428596952,fresh_source_capture=False)
           (root/"coverage-independent-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
           print(json.dumps({"status":audit["status"],"independently_accepted":audit["independently_accepted"],
               "distinct_new_packets":audit["distinct_new_packets"],"source_terminal_matches":audit["source_terminal_matches"]}))
@@ -157,6 +157,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: coverage-independent-audit
+          name: coverage-archived-rehearsal-independent-audit
           path: ${{ runner.temp }}/coverage-independent-audit.json
           if-no-files-found: error
