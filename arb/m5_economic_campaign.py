@@ -685,6 +685,40 @@ def rank_positive(rows):
     return ordered
 
 
+PRESIGN_PRIORITY_POLICY="SOURCE_NATIVE_TOTAL_FEE_STRESS_BEFORE_SIGNING_V1"
+
+
+def positive_presign_sensitivity(root,originals,rows,ranked):
+    """Reopen each selected exact sample and independently price fee scenarios.
+
+    Preserve original mint-specific rank and selection. An unavailable
+    conversion in any higher-cost scenario stays unknown, not zero.
+    """
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    from arb.m5_signed_start_mint_economics import source_priority_fee_sensitivity
+    by_id={row["id"]:row for row in rows}
+    result=[]
+    for candidate in ranked:
+        rid=candidate["id"];original=originals[rid];row=by_id[rid]
+        fixture=_fixture(root,original)
+        sample=next(s for s in row["size_plan"]["samples"] if s["amount"]==candidate["amount"])
+        model=contextual_economic_model(fixture,amount_in=candidate["amount"])
+        if (model.get("output_base_units")!=sample["output"]
+                or model.get("gross_delta")!=sample["gross"]
+                or model.get("estimated_message_fee_base_units")!=sample["estimated_message_fee"]
+                or model.get("estimated_net_delta")!=candidate["modeled_net"]
+                or model.get("pricing_clock")!=row["size_plan"]["pricing_clock"]
+                or model.get("start_mint")!=candidate["start_mint"]):
+            raise ValueError("positive pre-sign sensitivity selected source model differs")
+        sensitivity=source_priority_fee_sensitivity(fixture,model)
+        result.append({"id":rid,"fixture_sha256":original["fixture_sha256"],**sensitivity})
+    return {"policy":PRESIGN_PRIORITY_POLICY,"rows":result,
+        "selected_candidates":len(ranked),
+        "all_stress_scenarios_positive":sum(r["positive_scenarios"]==len(r["scenarios"]) for r in result),
+        "candidates_with_unknown_stress_cost":sum(r["unknown_cost_scenarios"]>0 for r in result),
+        "cross_mint_profit_ranked":False,"rank_changed":False,"net_profit_verified":False,**SAFE}
+
+
 ECONOMIC_SIGNING_ORDER_POLICY="RANK_WINDOWS_OF_FOUR_ASCENDING_CONTEXTUAL_CLOCK_V1"
 
 
@@ -2055,6 +2089,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         schedule=positive_execution_schedule(rows,ranked)
         report["positive_execution_schedule"]=schedule
         report["positive_pool_overlap"]=positive_pool_overlap_groups(rows,ranked)
+        report["positive_presign_priority_sensitivity"]=positive_presign_sensitivity(root,originals,rows,ranked)
         lookup={c["id"]:c for c in ranked}
         execution_order=[lookup[r["id"]] for r in schedule["rows"]]
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
@@ -2217,6 +2252,13 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         execution_order=[lookup[r["id"]] for r in schedule["rows"]]
     elif "positive_pool_overlap" in report:
         raise ValueError("economic overlap claim lacks execution policy")
+    presign=None
+    if "positive_presign_priority_sensitivity" in report:
+        if historical is not None:
+            raise ValueError("historical campaign cannot claim fresh pre-sign sensitivity")
+        presign=positive_presign_sensitivity(root,originals,rows,ranked)
+        if presign!=report["positive_presign_priority_sensitivity"]:
+            raise ValueError("economic independent pre-sign priority sensitivity differs")
     for row,original in zip(rows,captured):
         if any(row.get(k)!=v for k,v in original.items()):
             raise ValueError("economic pricing row differs from captured source")
@@ -2374,6 +2416,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "rejected_prefix_packet_evidence":prefix_evidence,
         "signed_prefix_rejections":len(prefix_evidence),
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    if presign is not None:
+        result["positive_presign_priority_sensitivity"]=presign
     if "positive_execution_schedule" in report:
         result["positive_execution_schedule"]=report["positive_execution_schedule"]
         result["positive_pool_overlap"]=report["positive_pool_overlap"]

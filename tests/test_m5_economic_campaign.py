@@ -877,3 +877,31 @@ class SharedDirectionalPreflightTests(unittest.TestCase):
         self.assertEqual((s["authenticated_loads"],s["expired_entries"],s["evicted_entries"],s["retained_entries"]),(3,1,1,1))
         self.assertFalse(cache.available(a))
         self.assertFalse(s["contextual_account_reads_reused"])
+
+
+class PreSignPrioritySensitivityTests(unittest.TestCase):
+    def test_wsol_default_limit_and_unknown_fee_not_zero(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import source_priority_fee_sensitivity,native_priority_fee_scenarios
+        clock={"clock":{"slot":43,"unix_timestamp":100},"source_slot":42}
+        fixture={"route_mints":[WSOL,"B","C",WSOL],"route_pool_addresses":["p","q","r"],
+                 "state_accounts_observed_slot":42,"state_account_manifest_sha256":"a"*64,**SAFE}
+        model={"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","pricing_clock":clock,
+            "start_mint":WSOL,"source_slot":42,"manifest_sha256":"a"*64,"input_base_units":100000,
+            "output_base_units":130000,"gross_delta":30000,"estimated_message_fee_base_units":5000,
+            "estimated_net_delta":25000,"message_fee_scenario_lamports":5000,
+            "net_profit_verified":False,"priority_cost_included":False,"account_funding_included":False,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock):
+            s=source_priority_fee_sensitivity(fixture,model)
+        self.assertEqual(s["hypothetical_compute_limit"],600000)
+        self.assertEqual(s["scenarios"][0]["modeled_net"],25000)
+        self.assertEqual(s["scenarios"][-1]["modeled_net"],-575000)
+        self.assertEqual(s["positive_scenarios"],3)
+        self.assertFalse(s["rank_changed"])
+        self.assertIsNone(s["observed_compute_units"])
+        fixture["route_mints"][0]="A"
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",return_value=(None,None,"missing")) as convert:
+            rows=native_priority_fee_scenarios(fixture,mint="A",slot=42,clock=clock,base=5000,gross=30000,limit=600000)
+        self.assertEqual(convert.call_count,5)
+        self.assertTrue(all(r["modeled_net"] is None for r in rows))

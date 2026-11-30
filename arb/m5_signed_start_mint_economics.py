@@ -419,6 +419,90 @@ def signed_net_economics(receipt, *, start_mint, source_slot,
 PRIORITY_SENSITIVITY_MICROLAMPORTS=(0,1000,10000,100000,1000000)
 
 
+def native_priority_fee_scenarios(fixture,*,mint,slot,clock,base,gross,limit):
+    """Reprice each total fee at one source Clock, never extrapolate FX."""
+    if (type(base) is not int or not 0<base<2**64
+            or type(gross) is not int or type(limit) is not int or not 0<limit<=1400000
+            or slot!=fixture.get("state_accounts_observed_slot")
+            or mint!=fixture.get("route_mints",[None])[0]
+            or any(fixture.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid priority fee scenario inputs")
+    scenarios=[]
+    for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS:
+        priority=(limit*rate+999999)//1000000
+        total=base+priority
+        cost=conversion=None
+        reason="no authenticated fee conversion"
+        if total>=2**64:
+            reason="hypothetical total fee exceeds u64"
+        elif mint==WSOL:
+            cost=total
+            reason="native WSOL valuation"
+        elif clock is not None:
+            cost,conversion,reason=source_native_fee_conversion(fixture,start_mint=mint,
+                source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"])
+        if cost is not None and (type(cost) is not int or not 0<cost<2**64):
+            raise ValueError("invalid priority sensitivity native fee valuation")
+        if cost is not None and mint!=WSOL and (not isinstance(conversion,dict)
+                or conversion.get("source_fee_lamports")!=total
+                or conversion.get("modeled_start_mint_fee_units")!=cost
+                or conversion.get("source_slot")!=slot
+                or any(conversion.get(k) is not False for k in SAFE)):
+            raise ValueError("priority sensitivity fee conversion identity differs")
+        scenarios.append({"micro_lamports_per_cu":rate,
+            "hypothetical_priority_fee_lamports":priority,"total_estimated_fee_lamports":total,
+            "modeled_fee_start_mint":cost,"modeled_net":gross-cost if cost is not None else None,
+            "conversion":conversion,"cost_reason":reason,**SAFE})
+    return scenarios
+
+
+def source_priority_fee_sensitivity(fixture,model):
+    """Before signing, stress exact source-native economics at explicit CU limits.
+
+    Use the normal per-instruction default allocation (capped by the
+    transaction maximum) as a hypothetical requested compute limit, not
+    an observation or recommendation for live execution. Preserve unknown
+    conversion costs and do not change the original candidate selection.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+    verify(fixture)
+    mints=fixture["route_mints"];hops=len(fixture["route_pool_addresses"])
+    slot=fixture["state_accounts_observed_slot"]
+    clock=contextual_pricing_clock(fixture)
+    mint=mints[0]
+    amount=model.get("input_base_units");output=model.get("output_base_units")
+    gross=model.get("gross_delta");cost=model.get("estimated_message_fee_base_units")
+    net=model.get("estimated_net_delta")
+    if (not 2<=hops<=6 or len(mints)!=hops+1 or mints[0]!=mints[-1] or clock is None
+            or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("pricing_clock")!=clock or model.get("start_mint")!=mint
+            or model.get("source_slot")!=slot or model.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or model.get("message_fee_scenario_lamports")!=MESSAGE_FEE_SCENARIO
+            or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified","priority_cost_included","account_funding_included"))
+            or any(type(v) is not int or not 0<v<2**64 for v in (amount,output,cost))
+            or type(gross) is not int or gross!=output-amount
+            or type(net) is not int or net!=gross-cost or net<=0):
+        raise ValueError("invalid pre-sign positive priority sensitivity model")
+    limit=min(1400000,200000*hops)
+    scenarios=native_priority_fee_scenarios(fixture,mint=mint,slot=slot,clock=clock,
+        base=MESSAGE_FEE_SCENARIO,gross=gross,limit=limit)
+    if scenarios[0]["modeled_fee_start_mint"]!=cost or scenarios[0]["modeled_net"]!=net:
+        raise ValueError("pre-sign zero-priority scenario differs from selected economic model")
+    positive=sum(type(s["modeled_net"]) is int and s["modeled_net"]>0 for s in scenarios)
+    unknown=sum(s["modeled_net"] is None for s in scenarios)
+    return {"status":"PRESIGN_NATIVE_PRIORITY_FEE_SENSITIVITY_RESEARCH_ONLY",
+        "source_slot":slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":mint,"input_base_units":amount,"modeled_terminal":output,
+        "modeled_gross":gross,"pricing_clock":clock,"base_message_scenario_lamports":MESSAGE_FEE_SCENARIO,
+        "hypothetical_compute_limit":limit,"compute_limit_policy":"DEFAULT_200K_PER_ROUTE_INSTRUCTION_CAPPED_1_4M",
+        "observed_compute_units":None,"scenarios":scenarios,"positive_scenarios":positive,
+        "unknown_cost_scenarios":unknown,"nonpositive_costed_scenarios":len(scenarios)-positive-unknown,
+        "rank_changed":False,"priority_cost_paid_verified":False,"account_funding_included":False,
+        "fee_acquisition_cost_verified":False,"net_profit_verified":False,**SAFE}
+
+
 def signed_priority_fee_sensitivity(fixture,receipt,core):
     """Reprice actual signed gross under explicit hypothetical priority fees.
 
@@ -470,31 +554,8 @@ def signed_priority_fee_sensitivity(fixture,receipt,core):
     result["hypothetical_compute_limit"]=limit
     clock=contextual_pricing_clock(fixture)
     result["pricing_clock"]=clock
-    for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS:
-        priority=(limit*rate+999999)//1000000
-        total=base+priority
-        cost=conversion=None
-        reason="no authenticated fee conversion"
-        if total>=2**64:
-            reason="hypothetical total fee exceeds u64"
-        elif mint==WSOL:
-            cost=total
-            reason="native WSOL valuation"
-        elif clock is not None:
-            cost,conversion,reason=source_native_fee_conversion(fixture,start_mint=mint,
-                source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"])
-        if cost is not None and (type(cost) is not int or not 0<cost<2**64):
-            raise ValueError("invalid priority sensitivity native fee valuation")
-        if cost is not None and mint!=WSOL and (not isinstance(conversion,dict)
-                or conversion.get("source_fee_lamports")!=total
-                or conversion.get("modeled_start_mint_fee_units")!=cost
-                or conversion.get("source_slot")!=slot
-                or any(conversion.get(k) is not False for k in SAFE)):
-            raise ValueError("priority sensitivity fee conversion identity differs")
-        result["scenarios"].append({"micro_lamports_per_cu":rate,
-            "hypothetical_priority_fee_lamports":priority,"total_estimated_fee_lamports":total,
-            "modeled_fee_start_mint":cost,"modeled_net":gross-cost if cost is not None else None,
-            "conversion":conversion,"cost_reason":reason,**SAFE})
+    result["scenarios"]=native_priority_fee_scenarios(fixture,mint=mint,slot=slot,clock=clock,
+        base=base,gross=gross,limit=limit)
     return result
 
 
