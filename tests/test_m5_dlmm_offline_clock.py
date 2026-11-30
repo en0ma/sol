@@ -149,5 +149,33 @@ class SigningClockSelectionTests(unittest.TestCase):
             self.assertEqual(attempt["clock_selection"]["reason"],"FORWARD_REACHABLE")
             align.assert_not_called()
 
+
+class TimestampActivationReplayTests(unittest.TestCase):
+    def test_timestamp_pool_requires_source_and_actual_clock(self):
+        from arb.dlmm_offline_clock import contextual_replay_target,contextual_dlmm_activation_requirements,verify_dlmm_activation_readback
+        f=fixture(pair_type=2,activation_type=1,activation_point=1787586095,source_slot=475915367)
+        pricing={"clock":{"slot":475915368,"unix_timestamp":1796075519}}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=pricing):
+            self.assertEqual(contextual_replay_target(f),pricing)
+            req=contextual_dlmm_activation_requirements(f,pricing)
+            self.assertEqual(req,[{"pool":POOL,"activation_type":1,"activation_point":1787586095}])
+            self.assertTrue(verify_dlmm_activation_readback(req,pricing["clock"]))
+            with self.assertRaisesRegex(ValueError,"predates activation"):
+                verify_dlmm_activation_readback(req,{"slot":475915369,"unix_timestamp":1787586094})
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",
+                return_value={"clock":{"slot":475915368,"unix_timestamp":1787586094}}):
+            with self.assertRaisesRegex(ValueError,"predates"):
+                contextual_replay_target(f)
+    def test_timestamp_activation_does_not_bypass_disabled_status(self):
+        from arb.dlmm_offline_clock import contextual_dlmm_activation_requirements
+        f=fixture(pair_type=2,activation_type=1,activation_point=100)
+        raw=bytearray(base64.b64decode(f["accounts"][POOL]["data"][0]))
+        raw[82]=1
+        f["accounts"][POOL]["data"][0]=base64.b64encode(raw).decode()
+        with self.assertRaisesRegex(ValueError,"disabled"):
+            contextual_dlmm_activation_requirements(f,{"clock":{"slot":201,"unix_timestamp":200}})
+
 if __name__=="__main__":
     unittest.main()

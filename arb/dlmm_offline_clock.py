@@ -1,7 +1,7 @@
 """Fail-closed offline Clock alignment for authenticated permissioned DLMM swaps.
 
 Never alters source pool data, never broadcasts, and never uses wall-clock time.
-Supports slot-activated permissioned and customizable permissionless LbPairs.
+Supports slot and timestamp activation with retained contextual Clock; legacy slot-only alignment stays strict.
 """
 import base64
 from arb.meteora_dlmm import decode,PROGRAM
@@ -9,7 +9,7 @@ from arb.next_ten_fork_pool_probe import source_clock
 from arb.pumpswap_local_simulation import local_rpc_only
 from arb.rpc import call
 
-def permissioned_dlmm_slot_requirement(fixture):
+def _restricted_dlmm_states(fixture):
     if (not isinstance(fixture,dict) or
             fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL" or
             fixture.get("fixture_kind")!="AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE" or
@@ -35,12 +35,63 @@ def permissioned_dlmm_slot_requirement(fixture):
         state=decode(raw)
         if state["pair_type"] not in (1,2):
             continue
+        restricted.append((pool,state))
+    return source_slot,restricted
+
+
+def permissioned_dlmm_slot_requirement(fixture):
+    """Legacy slot-only entry point; cannot establish timestamp eligibility."""
+    source_slot,states=_restricted_dlmm_states(fixture)
+    restricted=[]
+    for pool,state in states:
         if state["status"]!=0 or state["activation_type"]!=0:
             raise ValueError("permissioned/customizable DLMM pool disabled or non-slot activation unsupported")
         if source_slot<state["activation_point"]:
             raise ValueError("source snapshot predates permissioned DLMM activation")
         restricted.append({"pool":pool,"activation_point":state["activation_point"]})
     return source_slot,restricted
+
+
+def contextual_dlmm_activation_requirements(fixture,pricing):
+    """Validate both clock dimensions against source pool bytes.
+
+    A timestamp pool must already be active at the authenticated retained
+    time. Never use wall clock or an ephemeral signer's preactivation rights.
+    Slot pools also retain the original conservative source-slot check.
+    """
+    from arb.meteora_dlmm import swap_activation_evidence
+    source_slot,states=_restricted_dlmm_states(fixture)
+    if not isinstance(pricing,dict) or not isinstance(pricing.get("clock"),dict):
+        raise ValueError("contextual activation requires retained source Clock")
+    clock=pricing["clock"]
+    if (type(clock.get("slot")) is not int or not 0<clock["slot"]<2**64
+            or type(clock.get("unix_timestamp")) is not int
+            or not 0<clock["unix_timestamp"]<=(2**64-1)//1000):
+        raise ValueError("contextual replay Clock target invalid")
+    requirements=[]
+    for pool,state in states:
+        if state["activation_type"] not in (0,1) or state["status"]!=0:
+            raise ValueError("permissioned/customizable DLMM pool disabled or unknown activation type")
+        if state["activation_type"]==0 and source_slot<state["activation_point"]:
+            raise ValueError("source snapshot predates permissioned DLMM activation")
+        ev=swap_activation_evidence(state,slot=clock["slot"],unix_timestamp=clock["unix_timestamp"])
+        if ev["swap_eligible"] is not True or ev["reason"]!="ACTIVATION_POINT_REACHED":
+            raise ValueError("retained source Clock predates DLMM activation")
+        requirements.append({"pool":pool,"activation_type":state["activation_type"],
+            "activation_point":state["activation_point"]})
+    return requirements
+
+
+def verify_dlmm_activation_readback(requirements,clock):
+    if (not isinstance(clock,dict) or type(clock.get("slot")) is not int
+            or type(clock.get("unix_timestamp")) is not int
+            or clock["slot"]<0 or clock["unix_timestamp"]<0):
+        raise ValueError("invalid DLMM execution Clock readback")
+    for item in requirements:
+        key="slot" if item["activation_type"]==0 else "unix_timestamp"
+        if clock[key]<item["activation_point"]:
+            raise ValueError("DLMM execution Clock predates activation")
+    return True
 
 def align_permissioned_dlmm_clock(rpc,fixture):
     """Read back real SVM Clock after forward-only travel; reject failed parity."""
@@ -71,16 +122,10 @@ def contextual_replay_target(fixture):
     from arb.source_snapshot_manifest import verify
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     verify(fixture)
-    _,pools=permissioned_dlmm_slot_requirement(fixture)
     pricing=contextual_pricing_clock(fixture)
     if pricing is None:
         raise ValueError("contextual replay requires retained usable source Clock")
-    clock=pricing["clock"]
-    if (type(clock.get("slot")) is not int or not 0<clock["slot"]<2**64
-            or type(clock.get("unix_timestamp")) is not int
-            or not 0<clock["unix_timestamp"]<=(2**64-1)//1000
-            or any(clock["slot"]<p["activation_point"] for p in pools)):
-        raise ValueError("contextual replay Clock target invalid")
+    contextual_dlmm_activation_requirements(fixture,pricing)
     return pricing
 
 
@@ -137,7 +182,20 @@ def select_contextual_signing_clock(rpc,fixture,attempt,selector):
         raise ValueError("contextual signing selection not bound to actual Clock")
     attempt["clock_selection"]=selection
     if not selection["use_contextual_replay"]:
-        attempt["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
+        # If the fork has advanced past the retained slot, do not rewind it
+        # or force a fabricated timestamp. For timestamp pools only, verify
+        # both the original activation and actual paused execution Clock.
+        _,states=_restricted_dlmm_states(fixture)
+        if any(state["activation_type"]==1 for _,state in states):
+            pricing=contextual_replay_target(fixture)
+            requirements=contextual_dlmm_activation_requirements(fixture,pricing)
+            verify_dlmm_activation_readback(requirements,before)
+            attempt["offline_clock_alignment"]={
+                "status":"TIMESTAMP_ACTIVATED_DLMM_ACTUAL_CLOCK_RECHECKED",
+                "source_pricing_clock":pricing,"offline_before":before,"offline_after":before,
+                "requirements":requirements,"source_clock_timestamp_parity_claimed":False,**SAFE}
+        else:
+            attempt["offline_clock_alignment"]=align_permissioned_dlmm_clock(rpc,fixture)
     return selection["use_contextual_replay"]
 
 
