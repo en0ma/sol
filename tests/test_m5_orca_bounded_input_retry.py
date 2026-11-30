@@ -810,6 +810,45 @@ class BoundedOfflineOrcaInputTests(unittest.TestCase):
             self.assertEqual(result["candidate_amounts"],[])
             self.assertEqual(result["singleton_micro_input_grid"],[])
 
+    def test_dlmm_later_leg_control_can_reprice_prefix_without_claiming_full_economics(self):
+        from arb.m5_source_indicative_route_chain import source_range_route_size_plan
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        f={"route_venues":["orca","meteora_dlmm","raydium_cpmm"],
+            "route_pool_addresses":["p","q","r"],"route_mints":["A","B","C","A"],
+            "state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,**safe}
+        cap={"pool":"q","source_slot":42,"manifest_sha256":"x"*64,"input_mint":"B",
+            "funded_bins":1,"matching_orders_blocked":False,"zero_fee_input_capacity":"1",
+            "gross_output_capacity":"1939",**safe}
+        def chain(fixture,*,amount_in,**kw):
+            if amount_in!=3:
+                return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED","blocked_leg_index":1,
+                        "blocked_venue":"meteora_dlmm",**safe}
+            return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED","blocked_leg_index":2,
+                "blocked_venue":"raydium_cpmm","full_route_quoted":False,
+                "signed_simulation_verified":False,"net_profit_verified":False,
+                "quoted_legs":[dict(index=0,venue="orca",pool="p",source_slot=42,
+                    input_base_units=3,output_base_units=2),
+                    dict(index=1,venue="meteora_dlmm",pool="q",source_slot=42,
+                    input_base_units=2,output_base_units=1939)],**safe}
+        kw=dict(amount_in=100000,failed_leg=1,failed_venue="meteora_dlmm")
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"unix_timestamp":100}}),patch(
+                "arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",return_value=(cap,[])),patch(
+                "arb.m5_source_indicative_route_chain.research_chain",side_effect=chain) as quote:
+            result=source_range_route_size_plan(f,**kw)
+            self.assertEqual(result["candidate_amounts"],[3])
+            prefix=result["signed_control_prefix_candidates"][0]
+            self.assertEqual(prefix["failed_leg_output"],1939)
+            self.assertFalse(prefix["eligible_for_economic_signing"])
+            self.assertFalse(prefix["full_route_quoted"])
+            def forged(fixture,*,amount_in,**kw):
+                result=chain(fixture,amount_in=amount_in,**kw)
+                if amount_in==3:result["quoted_legs"][1]["input_base_units"]=4
+                return result
+            quote.side_effect=forged
+            with self.assertRaisesRegex(ValueError,"continuity"):
+                source_range_route_size_plan(f,**kw)
+
     def test_source_dlmm_active_capacity_sizing(self):
         from arb.meteora_dlmm_source_bin_decoder import bounded_active_bin_input_candidates
         # Primary #310 source-35, active -904: five output units, no orders.

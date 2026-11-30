@@ -374,12 +374,52 @@ def source_dust_route_size_plan(fixture,*,amount_in,failed_leg,excluded):
         "candidate_amounts":eligible[:3],"net_profit_verified":False,**SAFE}
 
 
+def source_control_prefix_after_capacity_failure(fixture,chain,*,amount,failed_leg):
+    """Bind a native prefix that prices past the originally rejected leg.
+
+    This is a bounded signed CONTROL retry, never a full-route model or a
+    positive economics candidate. A downstream model blocker is retained;
+    actual subsequent signed prefix/CPI/rollback checks remain mandatory.
+    """
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    blocked=chain.get("blocked_leg_index")
+    if (chain.get("status")!="NATIVE_ROUTE_INDICATIVE_BLOCKED"
+            or type(blocked) is not int or not failed_leg<blocked<len(venues)):
+        return None
+    trace=chain.get("quoted_legs")
+    if (not isinstance(trace,list) or len(trace)!=blocked
+            or chain.get("blocked_venue")!=venues[blocked]
+            or any(chain.get(k) is not False for k in (*SAFE,"signed_simulation_verified",
+                "net_profit_verified","full_route_quoted"))):
+        raise ValueError("capacity retry prefix model identity differs")
+    current=amount
+    for i,leg in enumerate(trace):
+        if not isinstance(leg,dict):
+            raise ValueError("capacity retry prefix native trace malformed")
+        out=leg.get("output_base_units")
+        if (leg.get("index")!=i or leg.get("venue")!=venues[i]
+                or leg.get("pool")!=pools[i]
+                or leg.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                or leg.get("input_base_units")!=current
+                or type(out) is not int or not 0<out<2**64):
+            raise ValueError("capacity retry prefix native amount continuity differs")
+        current=out
+    return {"amount":amount,"source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "failed_leg_index":failed_leg,"failed_leg_input":trace[failed_leg]["input_base_units"],
+        "failed_leg_output":trace[failed_leg]["output_base_units"],
+        "downstream_blocked_leg":blocked,"downstream_blocked_venue":venues[blocked],
+        "native_prefix":trace,"full_route_quoted":False,"eligible_for_economic_signing":False,
+        "signed_simulation_verified":False,"net_profit_verified":False,**SAFE}
+
+
 def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="meteora_damm_v2"):
     """Reprice the whole closed route for a later-leg native capacity rejection.
 
-    A smaller starting amount is only a candidate when exact-input chaining
-    through every earlier and later source-native adapter succeeds. It is
-    not a liquidity guarantee or an estimate of paid fees.
+    Prefer complete native chains. For a DLMM control whose failed leg
+    now prices but a later native model blocks, retain a bounded prefix-only
+    fallback for genuine isolated signed verification. It cannot enter
+    economic ranking and is never a liquidity guarantee or paid fee.
     """
     from arb.source_snapshot_manifest import verify
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
@@ -395,7 +435,7 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
     if clock is None:
         raise ValueError("later-leg native range sizing requires source Clock")
     timestamp=clock["clock"]["unix_timestamp"]
-    samples=[];candidates=[]
+    samples=[];candidates=[];prefix_candidates=[]
     capacity=None
     divisors=(10,100,1000,10000)
     if failed_venue=="meteora_dlmm":
@@ -441,6 +481,11 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
             samples.append({"amount":amount,"status":"NATIVE_ROUTE_MODEL_BLOCKED",
                 "blocked_leg":chain.get("blocked_leg_index"),"blocked_venue":chain.get("blocked_venue"),
                 "output":None,"failed_leg_input":None})
+            if capacity is not None and divisors:
+                prefix=source_control_prefix_after_capacity_failure(fixture,chain,
+                    amount=amount,failed_leg=failed_leg)
+                if prefix is not None:
+                    prefix_candidates.append(prefix)
             continue
         trace=chain.get("quoted_legs")
         if (not isinstance(trace,list) or len(trace)!=len(venues)
@@ -461,6 +506,12 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         samples.append({"amount":amount,"status":"COMPLETE_SOURCE_NATIVE_MODEL_ONLY",
             "output":current,"failed_leg_input":trace[failed_leg]["input_base_units"]})
         candidates.append(amount)
+    # Never replace a complete route candidate with a prefix. Prefer the
+    # longest authenticated prefix, then smallest failing-leg input and
+    # starting amount to avoid repeating the original capacity exhaustion.
+    prefix_candidates.sort(key=lambda r:(-r["downstream_blocked_leg"],
+        r["failed_leg_input"],r["amount"]))
+    selected_prefix=prefix_candidates[:2] if not candidates else []
     return {"status":"SOURCE_DAMM_LATER_LEG_RANGE_SIZE_HINT_ONLY" if failed_venue=="meteora_damm_v2"
                      else "SOURCE_DLMM_LATER_LEG_CAPACITY_SIZE_HINT_ONLY",
         **({"directional_capacity":capacity,"singleton_micro_input_grid":micro_probes}
@@ -469,7 +520,10 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],
         "input_mint":fixture["route_mints"][0],"input_base_units":amount_in,
-        "pricing_clock":clock,"samples":samples,"candidate_amounts":candidates[:3],
+        "pricing_clock":clock,"samples":samples,
+        "candidate_amounts":candidates[:3] if candidates else [r["amount"] for r in selected_prefix],
+        **({"signed_control_prefix_candidates":selected_prefix,
+            "prefix_candidates_are_not_economic_models":True} if selected_prefix else {}),
         "protocol_exact_verified":False,"net_profit_verified":False,**SAFE}
 
 
