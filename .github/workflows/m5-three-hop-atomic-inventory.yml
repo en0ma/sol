@@ -51,7 +51,7 @@ on:
         type: string
       economic_source_seconds:
         description: "Separate economic source-capture budget in seconds (60–1800)"
-        default: "1200"
+        default: "1800"
         type: string
 permissions:
   contents: read
@@ -82,7 +82,7 @@ jobs:
       RAYDIUM_INDEX_PAGES: ${{ inputs.raydium_index_pages || '10' }}
       METEORA_INDEX_PAGES: ${{ inputs.meteora_index_pages || '8' }}
       CROSS_VENUE_INDEX_MINUTES: ${{ inputs.cross_venue_index_minutes || '20' }}
-      ECONOMIC_SOURCE_SECONDS: ${{ inputs.economic_source_seconds || '1200' }}
+      ECONOMIC_SOURCE_SECONDS: ${{ inputs.economic_source_seconds || '1800' }}
       SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
       # Optional independent GPA-capable endpoint; candidate addresses must
       # still be reauthenticated against the locally source-backed fork.
