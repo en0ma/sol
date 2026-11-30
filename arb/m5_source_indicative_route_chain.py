@@ -107,6 +107,16 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
             trace[-1]["orca_directional_coverage"]=result["orca_directional_coverage"]
         if row["venue"]=="orca" and "orca_sparse_source_coverage" in result:
             trace[-1]["orca_sparse_source_coverage"]=result["orca_sparse_source_coverage"]
+        if row["venue"]=="meteora_damm_v2":
+            accounting=result.get("native_fee_envelope",{}).get("native_fee_accounting")
+            if accounting is not None:
+                if (accounting.get("gross_input_base_units")!=current
+                        or accounting.get("net_output_base_units")!=next_amount
+                        or accounting.get("fee_split_reconciled") is not True
+                        or any(accounting.get(k) is not False for k in SAFE)):
+                    raise ValueError("DAMM route fee accounting differs")
+                trace[-1]["damm_native_fee_accounting"]={**accounting,
+                    "fee_mint":mints[index] if accounting["fee_on_input"] else mints[index+1]}
         if row["venue"]=="raydium_clmm":
             for key in ("clmm_native_order_matches","clmm_dynamic_fee_walk"):
                 if key in result:

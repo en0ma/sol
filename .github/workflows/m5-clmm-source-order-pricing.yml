@@ -8,6 +8,8 @@ on:
       - "arb/raydium_clmm_cross_tick_quote.py"
       - "arb/raydium_clmm_tick_decode.py"
       - "arb/fixture_all_venue_signed_quotes.py"
+      - "tests/test_raydium_clmm_cross_tick_quote.py"
+      - "arb/meteora_damm_v2_native_quote.py"
   workflow_dispatch:
 permissions:
   contents: read
