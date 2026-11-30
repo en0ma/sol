@@ -1490,6 +1490,182 @@ def verified_economic_packet_partition(report,audit):
     return seen
 
 
+PUMP_FLAT_329_PINNED_RUN=46501401372
+PUMP_FLAT_329_DIGESTS={
+    "economic-source-inventory.json":"3bd81d493365464f76c3d40d122147475fa40faacb3c1757b03d48cb8fbcf012",
+    "economic-offline-report.json":"3a25cdc7e15e8eea478d6db6d9ad233faa630ff185c11ead65c613b99e277d67",
+    "economic-independent-audit.json":"1133b81e124f823e8067ea365de25fc091d9eef41f116ef242911a1bd73a8933"}
+PUMP_FLAT_CONTROL_POLICY="ARCHIVED_NON_WSOL_CREATOR_FREE_FLAT_FEE_CONTROL_V1"
+
+
+def archived_pump_flat_inputs(source_directory,results_directory,audit_directory):
+    """Pin the original independently audited #329 campaign, not new prices."""
+    roots=(Path(source_directory),Path(results_directory),Path(audit_directory))
+    payloads=[]
+    for root,(name,digest) in zip(roots,PUMP_FLAT_329_DIGESTS.items()):
+        raw=(root/name).read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=digest:
+            raise ValueError("archived PumpSwap campaign digest differs: "+name)
+        payloads.append(json.loads(raw))
+    inventory,report,audit=payloads
+    captured=validate_source_inventory(inventory)
+    validate_candidate_manifest(inventory)
+    journal=verify_capture_journal(roots[0],inventory)
+    if (journal!=report.get("capture_journal_audit") or len(captured)!=147
+            or audit.get("captured_fixtures_rechecked")!=len(captured)
+            or audit.get("size_plans_recomputed")!=147
+            or report.get("source_inventory_sha256")!=PUMP_FLAT_329_DIGESTS["economic-source-inventory.json"]
+            or audit.get("offline_report_sha256")!=PUMP_FLAT_329_DIGESTS["economic-offline-report.json"]
+            or audit.get("source_inventory_sha256")!=report["source_inventory_sha256"]
+            or any(a.get("candidate_inventory_sha256")!=inventory["candidate_inventory_sha256"]
+                   for a in (report,audit))
+            or report.get("primary_exclusion_rechecked") is not True
+            or report.get("ranked_positive")!=rank_positive(report["pricing_rows"])):
+        raise ValueError("archived PumpSwap campaign independent binding differs")
+    counts=pricing_coverage(captured,report["pricing_rows"])
+    if any(report.get(k)!=v for k,v in counts.items()):
+        raise ValueError("archived PumpSwap campaign pricing partition differs")
+    originals={r["id"]:r for r in captured}
+    for row in report["pricing_rows"]:
+        original=originals[row["id"]]
+        if any(row.get(k)!=v for k,v in original.items()):
+            raise ValueError("archived PumpSwap priced route differs from captured source")
+    seen=verified_economic_packet_partition(report,audit)
+    return originals,report,seen
+
+
+def experimental_pump_flat_sample(fixture,original,sample):
+    """Reprice a formerly blocked sample only under explicit alternate mode.
+
+    Never copy an inferred output from the archived report. A full model
+    may exist but is excluded from the ordinary economic ranking until
+    independently measured signed parity supports the new fee-mode scope.
+    """
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    prefix=sample.get("blocked_native_prefix")
+    if (sample.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+            or not isinstance(prefix,dict) or prefix.get("blocked_venue")!="pumpswap"):
+        return None
+    i=prefix.get("completed_legs");amount=sample.get("amount")
+    if (type(i) is not int or not 0<=i<original["hops"]
+            or original["legs"][i]["venue"]!="pumpswap"
+            or prefix.get("blocked_pool")!=original["legs"][i]["pool"]
+            or prefix.get("blocked_leg_input_mint")!=original["legs"][i]["input"]
+            or type(amount) is not int or not 0<amount<2**64):
+        raise ValueError("archived blocked PumpSwap sample identity differs")
+    model=contextual_economic_model(fixture,amount_in=amount,allow_non_wsol_flat_pumpswap=True)
+    chain=model.get("native_chain") or {}
+    trace=chain.get("quoted_legs") or []
+    if len(trace)<=i or not isinstance(trace[i].get("experimental_non_wsol_flat_model"),dict):
+        return None
+    if (model.get("source_slot")!=original["source_slot"]
+            or model.get("manifest_sha256")!=original["manifest_sha256"]
+            or model.get("start_mint")!=original["start_mint"]
+            or model.get("ordinary_economic_ranking_allowed") is not False
+            or model.get("experimental_non_wsol_flat_pumpswap") is not True
+            or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+        raise ValueError("experimental PumpSwap model source or policy differs")
+    current=amount;modeled=[]
+    for j,leg in enumerate(trace):
+        expected=original["legs"][j];out=leg.get("output_base_units")
+        if (leg.get("index")!=j or leg.get("pool")!=expected["pool"]
+                or leg.get("venue")!=expected["venue"] or leg.get("input_base_units")!=current
+                or leg.get("source_slot")!=original["source_slot"]
+                or type(out) is not int or not 0<out<2**64):
+            raise ValueError("experimental PumpSwap native route amount continuity differs")
+        chosen=leg.get("experimental_non_wsol_flat_model")
+        if chosen is not None:
+            if (chosen.get("pool")!=expected["pool"] or chosen.get("input_mint")!=expected["input"]
+                    or chosen.get("output_mint")!=expected["output"] or chosen.get("amount_in")!=current
+                    or chosen.get("amount_out")!=out or chosen.get("source_slot")!=original["source_slot"]
+                    or chosen.get("ordinary_economic_ranking_allowed") is not False
+                    or chosen.get("experimental_non_wsol_flat_model") is not True
+                    or any(chosen.get(k) is not False for k in (*SAFE,"protocol_exact_verified","effective_fee_verified"))):
+                raise ValueError("experimental selected PumpSwap leg differs")
+            modeled.append({"index":j,"pool":expected["pool"],"scenario":chosen["scenario"],
+                "input":current,"output":out,"input_mint":expected["input"],"output_mint":expected["output"]})
+        current=out
+    complete=model.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+    if complete:
+        if len(trace)!=original["hops"] or current!=model["output_base_units"] or model["gross_delta"]!=current-amount:
+            raise ValueError("experimental full native model terminal differs")
+    elif model.get("output_base_units") is not None:
+        raise ValueError("incomplete experimental model contains terminal")
+    return {"id":original["id"],"hops":original["hops"],"start_mint":original["start_mint"],
+        "source_slot":original["source_slot"],"manifest_sha256":original["manifest_sha256"],
+        "fixture_sha256":original["fixture_sha256"],"amount":amount,"complete":complete,
+        "experimental_legs":modeled,"completed_legs":len(trace),
+        "output":model["output_base_units"],"gross":model["gross_delta"],
+        "estimated_message_fee":model["estimated_message_fee_base_units"],
+        "estimated_net":model["estimated_net_delta"],"ordinary_economic_ranking_allowed":False,
+        "net_profit_verified":False,**SAFE}
+
+
+def select_experimental_pump_flat_controls(samples):
+    """Cover direction and short/long route classes without net rankings.
+
+    Prefer distinct route/pool identities and complete source models.
+    Deterministic selection is reproducible independently; no price
+    interpolation or comparing raw net across starting denominations.
+    """
+    if not isinstance(samples,list):
+        raise ValueError("invalid experimental PumpSwap sample inventory")
+    seen=set();choices=[];used_routes=set();used_pools=set()
+    for sample in samples:
+        key=(sample["id"],sample["amount"])
+        if (key in seen or type(sample["hops"]) is not int or not 2<=sample["hops"]<=6
+                or type(sample["complete"]) is not bool
+                or not sample["experimental_legs"]
+                or sample.get("ordinary_economic_ranking_allowed") is not False
+                or any(sample.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+            raise ValueError("invalid experimental PumpSwap control sample")
+        seen.add(key)
+    for group in ("long","short"):
+        for direction in ("SELL_QUOTE_OUTPUT_COMPONENT_CEIL","BUY_NET_QUOTE_PLUS_COMPONENT_CEIL_MINUS_ONE"):
+            candidates=[s for s in samples if s["complete"] and s["id"] not in used_routes
+                and (s["hops"]>=4)==(group=="long")
+                and any(l["scenario"]==direction for l in s["experimental_legs"])]
+            if not candidates:
+                continue
+            best=min(candidates,key=lambda s:(sum(l["pool"] in used_pools for l in s["experimental_legs"]),
+                -s["hops"] if group=="long" else s["hops"],
+                s["estimated_net"] is None,s["id"],s["amount"]))
+            choices.append({"control":"%s-%s"%(group,"sell" if direction.startswith("SELL") else "buy"),
+                **best})
+            used_routes.add(best["id"])
+            used_pools.update(l["pool"] for l in best["experimental_legs"])
+    return choices
+
+
+def archived_pump_flat_plan(source_directory,results_directory,audit_directory):
+    originals,report,seen=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+    samples=[];attempted=0;attempted_routes=set()
+    for row in report["pricing_rows"]:
+        blocked=[s for s in (row.get("size_plan") or {}).get("samples",[])
+                 if (s.get("blocked_native_prefix") or {}).get("blocked_venue")=="pumpswap"]
+        if not blocked:
+            continue
+        original=originals[row["id"]]
+        f=_fixture(Path(source_directory),original)
+        with fixture_decode_scope(f):
+            for sample in blocked:
+                attempted+=1;attempted_routes.add(row["id"])
+                result=experimental_pump_flat_sample(f,original,sample)
+                if result is not None:
+                    samples.append(result)
+    controls=select_experimental_pump_flat_controls(samples)
+    return {"status":"ARCHIVED_EXPERIMENTAL_PUMPSWAP_FLAT_PLAN","policy":PUMP_FLAT_CONTROL_POLICY,
+        "baseline_run":PUMP_FLAT_329_PINNED_RUN,"baseline_artifact_digests":PUMP_FLAT_329_DIGESTS,
+        "original_packets":sorted(seen),"blocked_samples_repriced":attempted,
+        "blocked_routes_repriced":len(attempted_routes),"experimental_samples":samples,
+        "experimental_complete_samples":sum(s["complete"] for s in samples),
+        "experimental_complete_routes":len({s["id"] for s in samples if s["complete"]}),
+        "selected":controls,"excluded_from_primary_inventory":True,
+        "excluded_from_positive_economic_inventory":True,"fresh_source_capture":False,
+        "ordinary_economic_ranking_allowed":False,"net_profit_verified":False,**SAFE}
+
+
 def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     """Select fresh nonpositive coverage only after independent native audit.
 

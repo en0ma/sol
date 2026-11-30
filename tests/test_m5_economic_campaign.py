@@ -26,6 +26,24 @@ def row(rid, mint, net, *, amount=BASE):
 
 
 class EconomicCampaignTests(unittest.TestCase):
+    def test_experimental_pumpswap_control_selection_covers_directions_without_net_ranking(self):
+        from arb.m5_economic_campaign import select_experimental_pump_flat_controls
+        def candidate(rid,hops,side,net,amount=10):
+            return {"id":rid,"amount":amount,"hops":hops,"complete":True,"estimated_net":net,
+                "experimental_legs":[{"pool":rid,"scenario":side}],
+                "ordinary_economic_ranking_allowed":False,"net_profit_verified":False,**SAFE}
+        sell="SELL_QUOTE_OUTPUT_COMPONENT_CEIL"
+        buy="BUY_NET_QUOTE_PLUS_COMPONENT_CEIL_MINUS_ONE"
+        rows=[candidate("A",6,sell,-100),candidate("B",4,sell,1000),
+              candidate("C",5,buy,None),candidate("D",2,sell,-200),candidate("E",3,buy,-1)]
+        chosen=select_experimental_pump_flat_controls(rows)
+        self.assertEqual([r["id"] for r in chosen],["A","C","D","E"])
+        self.assertEqual(chosen,select_experimental_pump_flat_controls(rows[::-1]))
+        self.assertEqual(len({r["id"] for r in chosen}),4)
+        self.assertTrue(all(not r["ordinary_economic_ranking_allowed"] for r in chosen))
+        with self.assertRaises(ValueError):
+            select_experimental_pump_flat_controls(rows+[rows[0]])
+
     def test_bounded_concurrent_capture_preserves_order_and_worker_cache(self):
         from arb.m5_economic_campaign import ordered_capture_batches
         from threading import Lock
