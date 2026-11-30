@@ -1,0 +1,76 @@
+name: M5 Raydium CLMM Source Limit Order Pricing
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-clmm-source-order-pricing.yml"
+      - "arb/raydium_clmm_native_math.py"
+      - "arb/raydium_clmm_cross_tick_quote.py"
+      - "arb/raydium_clmm_tick_decode.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pinned-native-source-pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Reprice original CLMM source boundary and FIFO order fill
+        run: |
+          python3 -m unittest discover -s tests -p test_raydium_clmm_cross_tick_quote.py
+          python3 -m unittest discover -s tests -p test_raydium_clmm_tick_decode.py
+          python3 - <<'PY'
+          import base64,hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+          from arb.fixture_all_venue_signed_quotes import quote_leg
+          from arb.raydium_clmm_tick_decode import initialized_ticks
+          root=Path(os.environ["RUNNER_TEMP"])
+          raw=(root/"source/economic-source-00131.json").read_bytes()
+          digest="2c76b53b44512468f9a96268c7bb5434e6bbbe18feada6d91d78806d13a9e9e6"
+          assert hashlib.sha256(raw).hexdigest()==digest
+          f=json.loads(raw)
+          verify(f)
+          clock=contextual_pricing_clock(f)
+          assert clock is not None
+          array="7BPA55AeFV5ZN85SEoUx7pjpNGH83R1GR5f4mxPKq2hS"
+          data=base64.b64decode(f["accounts"][array]["data"][0],validate=True)
+          records=initialized_ticks(data,0,1,include_limit_orders=True)
+          order=next(r for r in records if r["tick_index"]==19)
+          assert order["liquidity_gross"]==0 and order["orders_amount"]==5782941
+          original=quote_leg(f,leg_index=2,amount_in=10026295,observed_unix=clock["clock"]["unix_timestamp"])
+          amount=8927152249958
+          native=quote_leg(f,leg_index=2,amount_in=amount,observed_unix=clock["clock"]["unix_timestamp"])
+          report={"status":"PINNED_CLMM_MATCHING_ORDER_MODEL_ONLY","source_slot":f["state_accounts_observed_slot"],
+              "source_fixture_sha256":digest,"source_order_tick":order,"original":original,"order_quote":native,
+              "order_quote_input":amount,"fresh_source_capture":False,"signed_simulation_verified":False,
+              "protocol_exact_verified":False,"net_profit_verified":False,"actionable":False,
+              "broadcast":False,"live_execution_approved":False}
+          (root/"clmm-source-order-report.json").write_text(json.dumps(report,indent=2)+"\n")
+          assert original["predicted_output_base_units"]==10037424,original
+          assert native["quote_status"]=="SOURCE_BOUND_INDICATIVE",native
+          assert native["predicted_output_base_units"]==8928980030793,native
+          match=native["clmm_native_order_matches"][0]
+          assert match["tick_index"]==19
+          assert match["gross_input_base_units"]==1000000 and match["open_order_output"]==998002
+          assert match["remaining_order_output"]==4784939
+          print(json.dumps({"status":report["status"],"source_slot":report["source_slot"],
+              "amount":amount,"output":native["predicted_output_base_units"],"order_output":match["open_order_output"]}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-clmm-source-order-pricing
+          path: ${{ runner.temp }}/clmm-source-order-report.json
+          if-no-files-found: error

@@ -9,6 +9,10 @@ on:
       - "arb/m5_source_indicative_route_chain.py"
       - "arb/m5_signed_start_mint_economics.py"
       - "arb/m5_economic_campaign.py"
+      - "arb/raydium_clmm_native_math.py"
+      - "arb/raydium_clmm_cross_tick_quote.py"
+      - "arb/raydium_clmm_tick_decode.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
   workflow_dispatch:
 permissions:
   contents: read
