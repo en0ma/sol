@@ -103,10 +103,12 @@ jobs:
           assert old_core["positive_post_balances"][-1]==10037424
           old_sensitivity=signed_priority_fee_sensitivity(f,old,old_core)
           (root/"original-sensitivity.json").write_text(json.dumps(old_sensitivity,indent=2)+"\n")
-          plan,refinement=economic_size_plan(f,source_size_grid(f))
+          plan,refinement=economic_size_plan(f,source_size_grid(f),optimize_positive=True)
           model=contextual_economic_model(f,amount_in=amount)
           assert model["output_base_units"]==10037424
           assert model["estimated_net_delta"]==37079
+          best=next(s for s in plan["samples"] if s["amount"]==plan["initial_signed_input"])
+          assert best["estimated_net"]>=37079
           (root/"source-model.json").write_text(json.dumps({"model":model,"plan":plan,"refinement":refinement},indent=2)+"\n")
           receipt=run_four_to_six_venue("http://127.0.0.1:8899",f,amount_in=amount,
               ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
@@ -124,7 +126,10 @@ jobs:
               "id":row["id"],"source_slot":row["source_slot"],"source_fixture_sha256":row["fixture_sha256"],
               "baseline_run":46428596952,"clock_audit":clock,"comparison":comparison,
               "economics":economics,"priority_fee_sensitivity":sensitivity,"original_priority_fee_sensitivity":old_sensitivity,
-              "original_and_replay_distinct_packets":len(seen),"excluded_from_primary_inventory":True,
+              "original_and_replay_distinct_packets":len(seen),
+              "additional_peak_research_best_sample":best,
+              "additional_peak_best_signed":best["amount"]==amount,
+              "excluded_from_primary_inventory":True,
               "fresh_source_capture":False,"net_profit_verified":False,
               "actionable":False,"broadcast":False,"live_execution_approved":False}
           (root/"positive-replay-audit.json").write_text(json.dumps(audit,indent=2)+"\n")

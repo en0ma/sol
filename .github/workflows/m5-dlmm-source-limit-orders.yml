@@ -1,0 +1,81 @@
+name: M5 DLMM Source Limit Order Pricing
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-dlmm-source-limit-orders.yml"
+      - "arb/meteora_dlmm_bin_quote.py"
+      - "arb/meteora_dlmm_source_fee_envelope.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pinned-source-order-pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46428596952
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/order-source
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Reprice direction-matching limit orders from original source accounts
+        run: |
+          python3 -m unittest discover -s tests -p test_meteora_dlmm_multibin_quote.py
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+          from arb.meteora_dlmm_source_fee_envelope import quote_fee_envelope
+          root=Path(os.environ["RUNNER_TEMP"])
+          cases=[
+              ("economic-source-00007.json",2,"9dbfa1ccba531728344d418a64bf105312b1e1b706f7e009bceb13418f7dc745",10991649714,742000908981037,-1070),
+              ("economic-source-00164.json",0,"20aab60dc74f809ae01fd37157b68ecbd5661be7253e8351e90686a54fe6cd84",12193144618,250413824,-463),
+              ("economic-source-00085.json",1,"83f1cbaeafa689fe94247d3c6fbefdcc8cdd3133a599fe09fbb376fd01fdcecc",1051451685797,152009769007988281,-259)]
+          rows=[]
+          for name,leg,digest,amount,expected,order_bin in cases:
+              raw=(root/"order-source"/name).read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==digest
+              f=json.loads(raw)
+              verify(f)
+              clock=contextual_pricing_clock(f)
+              assert clock is not None
+              pool=f["route_pool_addresses"][leg]
+              quote=quote_fee_envelope(f,pool=pool,mint_in=f["route_mints"][leg],
+                  amount_in=amount,observed_unix=clock["clock"]["unix_timestamp"])
+              effective=quote["source_derived_dynamic_fee_quote"]
+              rows.append({"fixture":name,"fixture_sha256":digest,"leg":leg,"pool":pool,
+                  "source_slot":f["state_accounts_observed_slot"],"expected_output":expected,"quote":quote})
+              (root/"dlmm-source-order-report.json").write_text(json.dumps({"rows":rows},indent=2)+"\n")
+              assert effective["status"]=="SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED",effective
+              assert effective["amount_out"]==expected,(name,effective["amount_out"],expected)
+              assert effective["limit_order_liquidity_modeled"] is True
+              filled=[b for b in effective["bins_consumed"] if b.get("order_liquidity_consumed")]
+              assert filled[0]["bin_id"]==order_bin
+              assert any(x["layer"]!="MARKET_MAKER" and x["gross_output_base_units"]>0
+                  for b in filled for x in b["liquidity_layers"])
+              assert sum(b["gross_input_base_units"] for b in effective["bins_consumed"])==amount
+              assert sum(b["output_base_units"] for b in effective["bins_consumed"])==expected
+              assert effective["protocol_exact_verified"] is False
+          report={"status":"PINNED_DLMM_MATCHING_LIMIT_ORDER_PRICING_RESEARCH_ONLY",
+              "baseline_run":46428596952,"rows":rows,"fresh_source_capture":False,
+              "signed_simulation_verified":False,"protocol_exact_verified":False,
+              "net_profit_verified":False,"actionable":False,"broadcast":False,
+              "live_execution_approved":False}
+          (root/"dlmm-source-order-report.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({"status":report["status"],"modeled":len(rows)}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-dlmm-source-limit-order-pricing
+          path: ${{ runner.temp }}/dlmm-source-order-report.json
+          if-no-files-found: error

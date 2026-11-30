@@ -187,7 +187,8 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
             net=(remaining-(remaining*rate+DEN-1)//DEN if fee_on_input else remaining)
             mm_max=((capacity*Q+price-1)//price if swap_x_for_y
                     else (capacity*price+Q-1)//Q)
-            if not capacity or net>mm_max:
+            gross_mm_max=mm_max+((mm_max*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else 0)
+            if not capacity or net>mm_max or remaining>gross_mm_max:
                 step=quote_order_layers(amount_in=remaining,bin_record=b,
                     swap_x_for_y=swap_x_for_y,rate=rate,fee_on_input=fee_on_input,
                     protocol_share=protocol_share)
@@ -196,7 +197,11 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
                 output+=step["output_base_units"]
                 fees+=step["fee_input_base_units"]
                 output_fees+=step["fee_output_base_units"]
-                order_liquidity_consumed|=step["order_liquidity_consumed"]
+                uses_orders=step["order_liquidity_consumed"]
+                order_liquidity_consumed|=uses_orders
+                if not uses_orders:
+                    step={k:v for k,v in step.items() if k not in
+                          ("liquidity_layers","fee_split","order_liquidity_consumed")}
                 consumed.append({"bin_id":idx,"effective_fee_rate":rate,**step})
                 if not remaining:
                     break
