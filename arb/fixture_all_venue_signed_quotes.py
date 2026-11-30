@@ -11,6 +11,24 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 VENUES=frozenset(("orca","raydium_cpmm","raydium_clmm","meteora_dlmm",
                   "meteora_damm_v2","pumpswap","raydium_amm_v4"))
 
+def orca_directional_coverage(native):
+    """Bind actual bounded pricing policy without inventing legacy fields."""
+    common=("source","directional_boundary_tick","directional_boundary_sqrt_price_x64",
+            "post_sqrt_price_x64","ticks_crossed")
+    if native.get("source")=="CANONICAL_AUTHENTICATED_TICK_PREFIX_AND_TERMINAL_BOUND":
+        count=native.get("tick_arrays_examined")
+        if (type(count) is not int or not 1<=count<=3
+                or native.get("terminal_boundary_crossed") is not False):
+            raise ValueError("invalid canonical Whirlpool terminal coverage")
+        fields=(*common,"tick_arrays_examined","first_unavailable_array_start","terminal_boundary_crossed")
+    else:
+        fields=(*common,"source_array_layout","source_current_array_start",
+                "source_current_array_initialized_tick_count")
+    if any(k not in native for k in fields):
+        raise ValueError("incomplete Whirlpool directional coverage")
+    return {k:native[k] for k in fields}
+
+
 def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
               clmm_fee_on_input=True,pricing_clock_slot=None):
     if type(clmm_fee_on_input)is not bool:
@@ -304,12 +322,8 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                 "source_fee_mode_scenario":(
                     "OUTPUT_COUNTERFACTUAL" if native_mode_scenario
                     else "SOURCE_POOL_FEE_ON_ENUM"),
-                **({"orca_directional_coverage":{
-                    k:native[k] for k in ("source","source_array_layout",
-                        "directional_boundary_tick","directional_boundary_sqrt_price_x64",
-                        "source_current_array_start","source_current_array_initialized_tick_count",
-                        "post_sqrt_price_x64","ticks_crossed")
-                    }} if v=="orca" and "directional_boundary_tick" in native else {}),
+                **({"orca_directional_coverage":orca_directional_coverage(native)}
+                   if v=="orca" and "directional_boundary_tick" in native else {}),
                 **({"orca_sparse_source_coverage":native["sparse_source_coverage"]}
                    if v=="orca" and "sparse_source_coverage" in native else {}),
                 "protocol_exact_verified":False,**SAFE}

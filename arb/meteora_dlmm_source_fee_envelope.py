@@ -89,6 +89,9 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
         raise ValueError("DLMM source fee mode differs from decoded pool bytes")
     limit_order_support=limit_order_supported(raw)
     order_options={"model_limit_orders":True,"protocol_share":static["protocol_share"]} if limit_order_support else {}
+    if limit_order_support:
+        order_options.update(source_bin_step=state["bin_step"],
+            source_bin_range=(max(-443636,static["min_bin_id"]),min(443636,static["max_bin_id"])))
     outcomes=[]
     for name,rate in (("minimum_effective_fee",rates["minimum_total_fee_rate_numerator"]),
                       ("maximum_effective_fee",rates["maximum_total_fee_rate_numerator"])):

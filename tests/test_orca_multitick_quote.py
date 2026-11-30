@@ -356,3 +356,16 @@ class AdaptiveObservedAbsentIntervalTests(unittest.TestCase):
                 quote_adaptive_from_arrays(state,"a",10000,[{}],oracle,**kw)
             with self.assertRaisesRegex(ValueError,"Oracle differs"):
                 quote_adaptive_from_arrays(state,"a",10000,[],{**oracle,"trade_enable_timestamp":102},**kw)
+
+
+class DirectionalCoverageContractTests(unittest.TestCase):
+    def test_terminal_prefix_is_not_legacy_single_array_metadata(self):
+        from arb.fixture_all_venue_signed_quotes import orca_directional_coverage
+        native={"source":"CANONICAL_AUTHENTICATED_TICK_PREFIX_AND_TERMINAL_BOUND",
+            "directional_boundary_tick":-22528,"directional_boundary_sqrt_price_x64":"123",
+            "post_sqrt_price_x64":"456","ticks_crossed":0,"tick_arrays_examined":3,
+            "first_unavailable_array_start":None,"terminal_boundary_crossed":False}
+        self.assertEqual(orca_directional_coverage(native),native)
+        with self.assertRaisesRegex(ValueError,"terminal coverage"):
+            orca_directional_coverage({**native,"terminal_boundary_crossed":True})
+        self.assertNotIn("source_current_array_start",orca_directional_coverage(native))

@@ -60,6 +60,25 @@ class LimitOrderTests(unittest.TestCase):
   for invalid in ({**b,"limit_order_ask_side":0},{**b,"price_q64":0},
                   {**b,"open_order_amount":2**64}):
    with self.assertRaises(ValueError):self.quote([invalid],3,direction=False)
+ def test_zero_stored_order_price_requires_source_step_and_range(self):
+  from arb.meteora_dlmm_bin_quote import source_bin_price_from_id
+  maximum=(1<<128)-1
+  base=Q+Q//100
+  reciprocal=maximum//base
+  self.assertEqual(source_bin_price_from_id(0,100),Q)
+  self.assertEqual(source_bin_price_from_id(-1,100),reciprocal)
+  self.assertEqual(source_bin_price_from_id(1,100),maximum//reciprocal)
+  b=self.bin(bin_id=0,price_q64=0,amount_y=0)
+  args=dict(amount_in=3,swap_x_for_y=True,bins=[b],total_fee_rate=0,
+      limit_order_support=True,model_limit_orders=True,protocol_share=1000)
+  with self.assertRaisesRegex(ValueError,"order price"):
+   quote_bins(**args)
+  r=quote_bins(**args,source_bin_step=100,source_bin_range=(-10,10))
+  self.assertEqual(r["amount_out"],3)
+  self.assertEqual(r["bins_traversed"][0]["derived_price_q64"],Q)
+  with self.assertRaisesRegex(ValueError,"range"):
+   quote_bins(**args,source_bin_step=100,source_bin_range=(1,10))
+
  def test_legacy_default_never_implicitly_models_orders(self):
   with self.assertRaisesRegex(ValueError,"separate native model"):
    quote_bins(amount_in=5,swap_x_for_y=True,bins=[self.bin()],total_fee_rate=0,limit_order_support=True)

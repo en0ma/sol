@@ -32,6 +32,36 @@ BPS=10000
 MAX_U64=(1<<64)-1
 
 
+def source_bin_price_from_id(bin_id,bin_step):
+    """SDK Q64.64 get_price_from_id for a zero stored order price."""
+    if (type(bin_id) is not int or not -443636<=bin_id<=443636
+            or type(bin_step) is not int or not 0<bin_step<10000):
+        raise ValueError("invalid DLMM native bin id or step")
+    if bin_id==0:
+        return Q
+    maximum=(1<<128)-1
+    factor=maximum//(Q+(bin_step*Q)//10000)
+    result=Q
+    power=abs(bin_id)
+    for bit in range(19):
+        if power&(1<<bit):
+            product=result*factor
+            if product>maximum:
+                raise ValueError("DLMM fixed point multiplication overflow")
+            result=product>>64
+        if bit<18:
+            square=factor*factor
+            if square>maximum:
+                raise ValueError("DLMM fixed point square overflow")
+            factor=square>>64
+    if result==0:
+        raise ValueError("DLMM fixed point price underflow")
+    price=maximum//result if bin_id>0 else result
+    if not 0<price<=maximum:
+        raise ValueError("DLMM derived bin price out of range")
+    return price
+
+
 def matching_order_layers(bin_record,swap_x_for_y):
     """Return only the direction-matching original open/processed inventory."""
     opened=bin_record.get("open_order_amount")
@@ -134,7 +164,8 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
 
 
 def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,
-               limit_order_support=False,model_limit_orders=False,protocol_share=None):
+               limit_order_support=False,model_limit_orders=False,protocol_share=None,
+               source_bin_step=None,source_bin_range=None):
     """Price a bounded sequence of externally decoded DLMM bins.
 
     Bins MUST be provided in directional walk order by a source-authenticated
@@ -153,6 +184,14 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
     if (type(model_limit_orders) is not bool or (model_limit_orders and
             (not limit_order_support or type(protocol_share) is not int or not 0<=protocol_share<=BPS))):
         raise ValueError("DLMM order-layer pricing requires authenticated mode and protocol share")
+    if source_bin_step is not None:
+        if (not model_limit_orders or type(source_bin_step) is not int or not 0<source_bin_step<10000
+                or not isinstance(source_bin_range,(tuple,list)) or len(source_bin_range)!=2
+                or any(type(v) is not int for v in source_bin_range)
+                or not -443636<=source_bin_range[0]<=source_bin_range[1]<=443636):
+            raise ValueError("DLMM derived order price requires authenticated source bin range")
+    elif source_bin_range is not None:
+        raise ValueError("DLMM source bin range requires explicit bin step")
     remaining=amount_in
     output=fees=output_fees=0
     order_liquidity_consumed=False
@@ -179,6 +218,13 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
         orders=0
         if limit_order_support:
             orders=sum(matching_order_layers(b,swap_x_for_y))
+        derived_price=None
+        if orders and model_limit_orders and price==0 and source_bin_step is not None:
+            if b["amount_x"] or b["amount_y"] or not source_bin_range[0]<=idx<=source_bin_range[1]:
+                raise ValueError("DLMM zero-price order bin contradicts source inventory or range")
+            derived_price=source_bin_price_from_id(idx,source_bin_step)
+            price=derived_price
+            b={**b,"price_q64":price}
         if orders and model_limit_orders:
             # Preserve existing MM-only evidence when the input fits inside
             # that layer; otherwise use the SDK's per-layer rounding.
@@ -202,7 +248,10 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
                 if not uses_orders:
                     step={k:v for k,v in step.items() if k not in
                           ("liquidity_layers","fee_split","order_liquidity_consumed")}
-                consumed.append({"bin_id":idx,"effective_fee_rate":rate,**step})
+                consumed.append({"bin_id":idx,"effective_fee_rate":rate,**step,
+                    **({"source_stored_price_q64":0,"derived_price_q64":derived_price,
+                        "price_derivation":"SDK_BIN_ID_AND_SOURCE_BIN_STEP_Q64"}
+                       if derived_price is not None else {})})
                 if not remaining:
                     break
                 continue
