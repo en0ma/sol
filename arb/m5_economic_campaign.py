@@ -511,7 +511,7 @@ def _write(path, value):
 
 
 def ordered_capture_batches(count,*,workers,deadline,work,now=time.monotonic):
-    """Start only a bounded contiguous batch; drain it in original order.
+    """Maintain a bounded rolling window; drain only in original order.
 
     RPC pacing and retry policy remain in arb.rpc. Each worker has its own
     directional preflight cache. Contextual state and program reads still
@@ -534,12 +534,36 @@ def ordered_capture_batches(count,*,workers,deadline,work,now=time.monotonic):
                 break
             yield [work(i,cache)]
         return
+    # A fixed batch barrier stranded the fast worker while its peer performed
+    # RPC retries. Keep at most workers calls active and at most two worker
+    # widths of unconsumed indices. Publish only contiguous, canonical rows.
+    from concurrent.futures import wait,FIRST_COMPLETED
+    pending={};ready={};batch=[]
+    submitted=emitted=0
+    window=2*workers
     with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="source-read") as executor:
-        for first in range(0,count,workers):
-            if now()>=deadline:
+        while True:
+            while (submitted<count and len(pending)<workers
+                    and submitted-emitted<window and now()<deadline):
+                future=executor.submit(run,submitted)
+                pending[future]=submitted
+                submitted+=1
+            if not pending:
                 break
-            futures=[executor.submit(run,i) for i in range(first,min(count,first+workers))]
-            yield [f.result() for f in futures]
+            done,_=wait(pending,return_when=FIRST_COMPLETED)
+            for future in done:
+                index=pending.pop(future)
+                ready[index]=future.result()
+            while emitted in ready:
+                batch.append(ready.pop(emitted))
+                emitted+=1
+                if len(batch)==workers:
+                    yield batch
+                    batch=[]
+        if emitted!=submitted or ready:
+            raise RuntimeError("economic capture scheduler lost ordered results")
+        if batch:
+            yield batch
 
 
 def capture_inventory_checkpoint(root,report,*,completed,elapsed):
@@ -695,7 +719,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
-    report["capture_schedule"]="BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT"
+    report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
     report["source_capture_checkpoint_interval"]=16
     capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
     def capture_one(i,cache):
@@ -828,7 +852,8 @@ def verify_capture_journal(root,source):
     claimed=source.get("capture_journal_sha256")
     if policy is None and claimed is None and not path.exists():
         return None
-    if (policy!="BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT"
+    if (policy not in ("BOUNDED_ORDERED_BATCHES_WORKER_LOCAL_PREFLIGHT",
+                       "BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2")
             or type(source.get("capture_workers")) is not int
             or not 1<=source["capture_workers"]<=4
             or source.get("source_capture_checkpoint_interval")!=16

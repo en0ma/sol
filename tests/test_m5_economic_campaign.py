@@ -46,6 +46,33 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual(list(ordered_capture_batches(5,workers=2,deadline=1,work=work,now=lambda:1)),[])
         with self.assertRaises(ValueError):list(ordered_capture_batches(5,workers=5,deadline=1,work=work))
 
+    def test_rolling_capture_reuses_idle_worker_before_slow_first_route(self):
+        from arb.m5_economic_campaign import ordered_capture_batches
+        from threading import Event
+        started_third=Event()
+        def work(i,cache):
+            if i==0:
+                if not started_third.wait(2):
+                    raise RuntimeError("idle capture worker was stranded")
+            elif i==2:
+                started_third.set()
+            return i
+        batches=list(ordered_capture_batches(7,workers=2,deadline=1,work=work,now=lambda:0))
+        self.assertEqual(batches,[[0,1],[2,3],[4,5],[6]])
+
+    def test_rolling_capture_drains_submitted_work_after_deadline(self):
+        from arb.m5_economic_campaign import ordered_capture_batches
+        from threading import Event
+        expired=Event()
+        def work(i,cache):
+            expired.set()
+            return i
+        batches=list(ordered_capture_batches(10,workers=2,deadline=1,work=work,
+                    now=lambda:int(expired.is_set())))
+        attempted=[i for batch in batches for i in batch]
+        self.assertIn(len(attempted),(1,2))
+        self.assertEqual(attempted,list(range(len(attempted))))
+
     def test_capture_checkpoint_cannot_be_accepted_until_finalized(self):
         import tempfile,json
         from pathlib import Path
