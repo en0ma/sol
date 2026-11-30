@@ -64,7 +64,34 @@ def optional_source_accounts(rpc,addresses):
     return dict(zip(addresses,values)),slot
 
 
-def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint):
+def authenticate_pumpswap_fee_token(account,*,mint,authority):
+    """Check the actual classic SPL destination bytes, not address presence."""
+    from arb.token_vaults import TOKEN_PROGRAM,decode_token_account
+    if account is None:
+        return False
+    if not isinstance(account,dict) or account.get("owner")!=TOKEN_PROGRAM or account.get("executable") is not False:
+        return False
+    encoded=account.get("data")
+    if not isinstance(encoded,list) or len(encoded)!=2 or encoded[1]!="base64":
+        raise ValueError("malformed PumpSwap fee destination bytes")
+    token=decode_token_account(base64.b64decode(encoded[0],validate=True))
+    return token["mint"]==mint and token["authority"]==authority
+
+
+def pumpswap_protocol_recipient_candidates(verified,placeholder):
+    """Derive each configured wallet's exact quote-mint ATA in config order."""
+    from arb.pumpswap_account_resolver import resolve
+    config=verified.get("global_config",{})
+    wallets=config.get("protocol_fee_recipients")
+    if (not isinstance(wallets,list) or not 1<=len(wallets)<=8
+            or len(set(wallets))!=len(wallets)
+            or any(not isinstance(w,str) or not w for w in wallets)):
+        raise ValueError("invalid source protocol recipient table")
+    return [(w,resolve(verified,placeholder,placeholder,placeholder,w)["protocol_fee_recipient_token_account"])
+            for w in wallets]
+
+
+def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint,*,protocol_candidates=None):
     """Batch optional fee/volume and buyback ATA preflight in canonical order."""
     from arb.token_vaults import TOKEN_PROGRAM,decode_token_account
     from arb.pumpswap_account_resolver import ATA
@@ -78,9 +105,34 @@ def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint):
         [bytes(Pubkey.from_string(wallet)),bytes(Pubkey.from_string(TOKEN_PROGRAM)),
          bytes(Pubkey.from_string(quote_mint))],Pubkey.from_string(ATA))[0]))
         for wallet in wallets]
-    addresses=list(dict.fromkeys([derived[k] for k in keys]+[a for _,a in candidates]))
+    if protocol_candidates is not None and (
+            not isinstance(protocol_candidates,list) or not 1<=len(protocol_candidates)<=8
+            or any(not isinstance(p,(tuple,list)) or len(p)!=2
+                   or any(not isinstance(v,str) or not v for v in p) for p in protocol_candidates)
+            or len({w for w,_ in protocol_candidates})!=len(protocol_candidates)
+            or len({a for _,a in protocol_candidates})!=len(protocol_candidates)
+            or protocol_candidates[0][1]!=derived[keys[0]]):
+        raise ValueError("invalid PumpSwap protocol destination candidates")
+    addresses=list(dict.fromkeys([derived[k] for k in keys]+[a for _,a in candidates]
+        +[a for _,a in protocol_candidates or []]))
     found,slot=optional_source_accounts(rpc,addresses)
     optional={k:derived[k] for k in keys if found[derived[k]] is not None}
+    protocol_evidence={}
+    if protocol_candidates is not None:
+        chosen_protocol=next(((w,a) for w,a in protocol_candidates if
+            authenticate_pumpswap_fee_token(found[a],mint=quote_mint,authority=w)),None)
+        optional.pop(keys[0],None)
+        if chosen_protocol is None:
+            # Preserve a captured pricing fixture, but never invent a fee ATA
+            # or permit it to enter signing via an unverified address.
+            protocol_evidence={"protocol_recipient_selection":"NO_AUTHENTICATED_PROTOCOL_FEE_ATA",
+                "selected_protocol_recipient":None,"selected_protocol_ata":None}
+        else:
+            w,a=chosen_protocol
+            optional[keys[0]]=a
+            protocol_evidence={"protocol_recipient_selection":"SOURCE_CONFIG_ORDER_AUTHENTICATED_ATA",
+                "selected_protocol_recipient":w,"selected_protocol_ata":a}
+        protocol_evidence["protocol_recipient_candidates_checked"]=len(protocol_candidates)
     chosen=None
     for wallet,address in candidates:
         info=found[address]
@@ -99,7 +151,7 @@ def pumpswap_optional_source_accounts(rpc,derived,wallets,quote_mint):
         raise ValueError("authenticated PumpSwap V2 buyback recipient ATA missing")
     return optional,chosen,{"context_slot":slot,"queried_accounts":len(addresses),
         "present_accounts":sum(a is not None for a in found.values()),
-        "buyback_candidates_checked":len(candidates),
+        "buyback_candidates_checked":len(candidates),**protocol_evidence,
         "final_contextual_snapshot_required":True,"same_slot_attested":False}
 
 
@@ -347,8 +399,11 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
         from arb.pumpswap_global_config import authenticated_buyback_wallets
         config_raw=base64.b64decode(_fetch(rpc,[CONFIG])[CONFIG]["data"][0],validate=True)
         wallets=authenticated_buyback_wallets(config_raw)
+        protocol_candidates=pumpswap_protocol_recipient_candidates(verified,placeholder)
         optional,buyback_ata,preflight=pumpswap_optional_source_accounts(
-            rpc,derived,wallets,state["quote_mint"])
+            rpc,derived,wallets,state["quote_mint"],protocol_candidates=protocol_candidates)
+        if preflight["selected_protocol_recipient"] is not None:
+            recipient=preflight["selected_protocol_recipient"]
         extras.extend(optional.values())
         extras.append(buyback_ata)
         evidence={"verified_pool":verified,

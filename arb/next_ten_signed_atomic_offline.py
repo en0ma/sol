@@ -180,6 +180,31 @@ def preflight_first_leg_output(rpc,ix1,signer,keys,mints,owner,before):
             "standalone_compute_units":simulation.get("unitsConsumed"),
             "standalone_signed":True,**SAFETY}
 
+def authenticate_captured_pumpswap_fee_recipient(fixture,proof,addresses,quote_mint):
+    """Recheck fresh optional recipient selection against final source bytes.
+
+    Historical fixtures predate this metadata; their original runtime meta
+    validation remains unchanged. New captures must bind the selected ATA
+    to the resolver and its token authority before the signer is used.
+    """
+    preflight=proof.get("optional_source_preflight") or {}
+    policy=preflight.get("protocol_recipient_selection")
+    if policy is None:
+        return
+    from arb.next_ten_pair_fixture_export import authenticate_pumpswap_fee_token
+    name="protocol_fee_recipient_token_account"
+    recipient=addresses.get("protocol_fee_recipient")
+    address=addresses.get(name)
+    if (policy!="SOURCE_CONFIG_ORDER_AUTHENTICATED_ATA"
+            or preflight.get("selected_protocol_recipient")!=recipient
+            or preflight.get("selected_protocol_ata")!=address
+            or (proof.get("derived_source_accounts") or {}).get(name)!=address
+            or address not in fixture["state_account_addresses"]
+            or not authenticate_pumpswap_fee_token(fixture["accounts"].get(address),
+                mint=quote_mint,authority=recipient)):
+        raise ValueError("PumpSwap source protocol fee recipient token account not authenticated")
+
+
 def authenticate_pumpswap_runtime_metas(rpc, required, accounts, *, rpc_lookup=None):
     """Verify every existing source account and prove an ephemeral user PDA absent.
 
@@ -296,6 +321,7 @@ def run(rpc,fixture,*,amount_in=100000000,amount_intermediate=1000,program_cache
             user_base=keys[1 if mints[1]==base else 2]
             user_quote=keys[1 if mints[1]==pump_state["quote_mint"] else 2]
         addresses=resolve_pump(actual,owner,user_base,user_quote,recipient)
+        authenticate_captured_pumpswap_fee_recipient(fixture,proof,addresses,pump_state["quote_mint"])
         from arb.pumpswap_account_metas import account_metas
         direction=("sell" if mints[pump_idx]==base else "buy_exact_quote_in")
         required=account_metas(direction,addresses)["metas"]
@@ -712,6 +738,7 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
         user_quote=keys[i] if mints[i]==quote else keys[i+1]
         recipient=proof.get("protocol_fee_recipient")
         addresses=resolve_pump(actual,owner,user_base,user_quote,recipient)
+        authenticate_captured_pumpswap_fee_recipient(fixture,proof,addresses,quote)
         direction="sell" if mints[i]==base else "buy_exact_quote_in"
         required=account_metas(direction,addresses)["metas"]
         proof.update(authenticate_pumpswap_runtime_metas(

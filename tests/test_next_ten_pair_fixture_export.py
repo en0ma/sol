@@ -84,5 +84,37 @@ class ReadOnlyPairedFixtureTests(unittest.TestCase):
             self.assertTrue(evidence["final_contextual_snapshot_required"])
             self.assertFalse(evidence["same_slot_attested"])
             rpc.assert_called_once()
+
+    def test_pump_protocol_fee_recipient_uses_existing_configured_ata(self):
+        import base64
+        from solders.pubkey import Pubkey
+        from arb.token_vaults import TOKEN_PROGRAM
+        from arb.next_ten_pair_fixture_export import pumpswap_optional_source_accounts
+        from arb.pumpswap_account_resolver import ATA
+        mint,w1,w2,b=[str(Pubkey.new_unique()) for _ in range(4)]
+        def address(w):
+            return str(Pubkey.find_program_address([bytes(Pubkey.from_string(w)),
+                bytes(Pubkey.from_string(TOKEN_PROGRAM)),bytes(Pubkey.from_string(mint))],Pubkey.from_string(ATA))[0])
+        def token(w):
+            raw=bytearray(165);raw[:32]=bytes(Pubkey.from_string(mint))
+            raw[32:64]=bytes(Pubkey.from_string(w));raw[108]=1
+            return {"owner":TOKEN_PROGRAM,"executable":False,"data":[base64.b64encode(raw).decode(),"base64"]}
+        derived={"protocol_fee_recipient_token_account":address(w1),
+            "coin_creator_vault_ata":str(Pubkey.new_unique()),"global_volume_accumulator":str(Pubkey.new_unique())}
+        values={address(w1):None,address(w2):token(w2),address(b):token(b)}
+        def read(rpc,method,params):
+            return {"context":{"slot":42},"value":[values.get(a) for a in params[0]]}
+        with patch("arb.next_ten_pair_fixture_export.call",side_effect=read) as rpc:
+            optional,_,evidence=pumpswap_optional_source_accounts("http://localhost:8899",derived,[b],mint,
+                protocol_candidates=[(w1,address(w1)),(w2,address(w2))])
+            self.assertEqual(optional["protocol_fee_recipient_token_account"],address(w2))
+            self.assertEqual(evidence["selected_protocol_recipient"],w2)
+            rpc.assert_called_once()
+            values[address(w2)]=token(w1)
+            optional,_,evidence=pumpswap_optional_source_accounts("http://localhost:8899",derived,[b],mint,
+                protocol_candidates=[(w1,address(w1)),(w2,address(w2))])
+            self.assertNotIn("protocol_fee_recipient_token_account",optional)
+            self.assertIsNone(evidence["selected_protocol_recipient"])
+
 if __name__=="__main__":
     unittest.main()
