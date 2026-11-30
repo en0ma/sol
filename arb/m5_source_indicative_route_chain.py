@@ -522,7 +522,8 @@ def source_control_prefix_after_capacity_failure(fixture,chain,*,amount,failed_l
         "signed_simulation_verified":False,"net_profit_verified":False,**SAFE}
 
 
-def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=20):
+def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=20,
+                                      probe_unknown_edges=False):
     """Search a sampled prefix-input crossing without interpolating prices.
 
     All observations come from measure(), the native quote chain. A missing
@@ -533,6 +534,7 @@ def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=
     if (type(target) is not int or not 0<target<2**64
             or type(upper) is not int or not 1<upper<2**64
             or type(max_probes) is not int or not 1<=max_probes<=32
+            or type(probe_unknown_edges) is not bool
             or not callable(measure) or not isinstance(seeds,list)
             or any(type(n) is not int or not 0<n<=upper for n in seeds)):
         raise ValueError("invalid bounded native prefix target")
@@ -551,11 +553,19 @@ def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=
         ordered=sorted(values)
         for lo,hi in zip(ordered,ordered[1:]):
             a,b=values[lo],values[hi]
-            if hi-lo>1 and a is not None and b is not None and a<target<b:
-                pairs.append((hi-lo,lo,hi))
+            if hi-lo<=1:
+                continue
+            if a is not None and b is not None and a<target<b:
+                pairs.append((0,hi-lo,lo,hi))
+            elif probe_unknown_edges and ((a is None and b is not None and target<b)
+                    or (b is None and a is not None and a<target)):
+                # Missing prefix quotes are not zero or infinite. Probe the
+                # actual adjacent unknown edge only, without asserting a
+                # crossing. Known brackets retain priority.
+                pairs.append((1,hi-lo,lo,hi))
         if not pairs:
             break
-        _,lo,hi=min(pairs)
+        _,_,lo,hi=min(pairs)
         mid=lo+(hi-lo)//2
         actual=sample(mid)
         extra.append(mid)
@@ -567,6 +577,7 @@ def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=
         "observations":[{"start_input":n,"leg_input":v} for n,v in sorted(values.items())],
         "additional_amounts":extra,
         "target_matching_amounts":[n for n,v in sorted(values.items()) if v==target and n<upper],
+        **({"unknown_edges_probed":True} if probe_unknown_edges else {}),
         "interpolated_prices_used":False,"exhaustive_search":False,**SAFE}
 
 
@@ -680,7 +691,7 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
                 # are too large. No fabricated zero endpoint.
                 seeds=sorted({1,*[a for a in existing if a<=upper],upper})
                 search=bounded_native_prefix_target_probes(seeds,target=n,upper=upper,
-                    measure=measure,max_probes=10)
+                    measure=measure,max_probes=10,probe_unknown_edges=True)
                 row["searches"].append(search)
                 observations=[o for o in search["observations"] if o["leg_input"] is not None
                     and o["start_input"] not in existing and o["start_input"] not in selected]

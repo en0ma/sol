@@ -86,4 +86,16 @@ class NativePrefixTargetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bounded_native_prefix_target_probes([10],target=37,upper=100,measure=lambda n:True)
 
+
+    def test_explicit_unknown_prefix_edge_search_never_invents_output(self):
+        from arb.m5_source_indicative_route_chain import bounded_native_prefix_target_probes
+        def measure(n):
+            return None if n<20 else n
+        result=bounded_native_prefix_target_probes([1,100],target=37,upper=100,
+            measure=measure,probe_unknown_edges=True)
+        self.assertEqual(result["target_matching_amounts"],[37])
+        self.assertTrue(result["unknown_edges_probed"])
+        self.assertTrue(all(o["leg_input"]==measure(o["start_input"]) for o in result["observations"]))
+        self.assertFalse(result["interpolated_prices_used"])
+
 if __name__=="__main__":unittest.main()
