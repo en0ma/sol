@@ -27,7 +27,114 @@ def quote_one_bin(*,amount_in,swap_x_for_y,price_q64,bin_x,bin_y,total_fee_rate,
             "protocol_exact_verified":False,"actionable":False,
             "live_execution_approved":False,"broadcast":False}
 
-def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,limit_order_support=False):
+LIMIT_ORDER_FEE_SHARE_BPS=5000
+BPS=10000
+MAX_U64=(1<<64)-1
+
+
+def matching_order_layers(bin_record,swap_x_for_y):
+    """Return only the direction-matching original open/processed inventory."""
+    opened=bin_record.get("open_order_amount")
+    processed=bin_record.get("processed_order_remaining_amount")
+    side=bin_record.get("limit_order_ask_side")
+    if (type(opened) is not int or not 0<=opened<=MAX_U64
+            or type(processed) is not int or not 0<=processed<=MAX_U64
+            or type(side) is not int or not 0<=side<=255):
+        raise ValueError("DLMM limit-order inventory absent or malformed")
+    return (processed,opened) if bool(side)!=swap_x_for_y else (0,0)
+
+
+def exact_input_liquidity_layer(amount,capacity,price,swap_x_for_y):
+    """SDK get_amount_in rounding up; get_amount_out rounding down per layer."""
+    if (any(type(v) is not int for v in (amount,capacity,price))
+            or not 0<=amount<=MAX_U64 or not 0<=capacity<=MAX_U64
+            or not 0<price<1<<128 or type(swap_x_for_y) is not bool):
+        raise ValueError("DLMM liquidity layer integer fields invalid")
+    if not capacity:
+        return 0,0
+    maximum_in=((capacity*Q+price-1)//price if swap_x_for_y
+                else (capacity*price+Q-1)//Q)
+    if not 0<maximum_in<=MAX_U64:
+        raise ValueError("DLMM layer maximum input overflows u64")
+    if amount>=maximum_in:
+        return maximum_in,capacity
+    output=amount*price//Q if swap_x_for_y else amount*Q//price
+    if not 0<=output<capacity:
+        raise ValueError("DLMM layer partial fill rounding mismatch")
+    return amount,output
+
+
+def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,protocol_share):
+    """SDK exact-input order: MM, processed remainder, then open orders.
+
+    Apply trading fee once per bin, not once per liquidity layer. When
+    the bin exhausts, recompute the included fee from consumed net input.
+    Split the fee using the SDK's rounded MM share and LO placer share.
+    Price must be present in source bytes; never manufacture order prices.
+    """
+    if (type(amount_in) is not int or not 0<amount_in<=MAX_U64
+            or type(rate) is not int or not 0<=rate<DEN
+            or type(fee_on_input) is not bool or type(swap_x_for_y) is not bool
+            or type(protocol_share) is not int or not 0<=protocol_share<=BPS):
+        raise ValueError("invalid DLMM limit-order quote inputs")
+    price=bin_record["price_q64"]
+    mm=bin_record["amount_y"] if swap_x_for_y else bin_record["amount_x"]
+    processed,opened=matching_order_layers(bin_record,swap_x_for_y)
+    if not processed and not opened:
+        raise ValueError("DLMM matching order layers required")
+    if mm+processed+opened>MAX_U64:
+        raise ValueError("DLMM combined liquidity overflows u64")
+    fee=(amount_in*rate+DEN-1)//DEN if fee_on_input else 0
+    available=amount_in-fee
+    left=available
+    gross_out=0
+    fills=[]
+    for name,capacity in (("MARKET_MAKER",mm),("PROCESSED_LIMIT_ORDER",processed),
+                          ("OPEN_LIMIT_ORDER",opened)):
+        if not left:
+            break
+        used,out=exact_input_liquidity_layer(left,capacity,price,swap_x_for_y)
+        left-=used
+        gross_out+=out
+        if used:
+            fills.append({"layer":name,"capacity_output_base_units":capacity,
+                          "net_input_base_units":used,"gross_output_base_units":out,
+                          "remaining_capacity_base_units":capacity-out})
+    net_in=available-left
+    if left:
+        fee=(net_in*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else 0
+        used=net_in+fee
+    else:
+        used=amount_in
+    output_fee=(gross_out*rate+DEN-1)//DEN if not fee_on_input else 0
+    got=gross_out-output_fee
+    if not 0<used<=amount_in or not 0<=got<=MAX_U64 or fee+output_fee>MAX_U64:
+        raise ValueError("DLMM order-layer amount or fee invalid")
+    trading_fee=fee+output_fee
+    mm_in=sum(f["net_input_base_units"] for f in fills if f["layer"]=="MARKET_MAKER")
+    if net_in:
+        mm_fee=(trading_fee*mm_in+net_in-1)//net_in
+        order_fee=trading_fee-mm_fee
+        placer_fee=order_fee*LIMIT_ORDER_FEE_SHARE_BPS//BPS
+        protocol_fee=order_fee-placer_fee+mm_fee*protocol_share//BPS
+    else:
+        mm_fee=order_fee=placer_fee=protocol_fee=0
+        if trading_fee:
+            raise ValueError("DLMM fee-only order layer has no allocation")
+    if sum(f["net_input_base_units"] for f in fills)!=used-fee:
+        raise ValueError("DLMM order-layer input continuity differs")
+    return {"gross_input_base_units":used,"fee_input_base_units":fee,
+        "gross_output_base_units":gross_out,"fee_output_base_units":output_fee,
+        "output_base_units":got,"liquidity_layers":fills,
+        "order_liquidity_consumed":any(f["layer"]!="MARKET_MAKER" for f in fills),
+        "fee_split":{"denomination":"INPUT" if fee_on_input else "OUTPUT",
+            "market_maker_trading_fee":mm_fee,"limit_order_trading_fee":order_fee,
+            "order_placer_fee":placer_fee,"protocol_fee":protocol_fee,
+            "user_fee":trading_fee-protocol_fee}}
+
+
+def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,
+               limit_order_support=False,model_limit_orders=False,protocol_share=None):
     """Price a bounded sequence of externally decoded DLMM bins.
 
     Bins MUST be provided in directional walk order by a source-authenticated
@@ -43,8 +150,12 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
         raise ValueError("DLMM bounded bins missing")
     if type(fee_on_input) is not bool or type(limit_order_support) is not bool:
         raise ValueError("explicit DLMM fee denomination required")
+    if (type(model_limit_orders) is not bool or (model_limit_orders and
+            (not limit_order_support or type(protocol_share) is not int or not 0<=protocol_share<=BPS))):
+        raise ValueError("DLMM order-layer pricing requires authenticated mode and protocol share")
     remaining=amount_in
     output=fees=output_fees=0
+    order_liquidity_consumed=False
     consumed=[]
     prior=None
     for b in bins:
@@ -67,12 +178,29 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
             raise ValueError("invalid authenticated bin inventory")
         orders=0
         if limit_order_support:
-            opened=b.get("open_order_amount");processing=b.get("processed_order_remaining_amount")
-            side=b.get("limit_order_ask_side")
-            if any(type(v) is not int or v<0 for v in (opened,processing,side)):
-                raise ValueError("DLMM limit-order inventory absent")
-            if bool(side)!=swap_x_for_y:
-                orders=opened+processing
+            orders=sum(matching_order_layers(b,swap_x_for_y))
+        if orders and model_limit_orders:
+            # Preserve existing MM-only evidence when the input fits inside
+            # that layer; otherwise use the SDK's per-layer rounding.
+            if not 0<price<1<<128:
+                raise ValueError("invalid funded DLMM order price")
+            net=(remaining-(remaining*rate+DEN-1)//DEN if fee_on_input else remaining)
+            mm_max=((capacity*Q+price-1)//price if swap_x_for_y
+                    else (capacity*price+Q-1)//Q)
+            if not capacity or net>mm_max:
+                step=quote_order_layers(amount_in=remaining,bin_record=b,
+                    swap_x_for_y=swap_x_for_y,rate=rate,fee_on_input=fee_on_input,
+                    protocol_share=protocol_share)
+                used=step["gross_input_base_units"]
+                remaining-=used
+                output+=step["output_base_units"]
+                fees+=step["fee_input_base_units"]
+                output_fees+=step["fee_output_base_units"]
+                order_liquidity_consumed|=step["order_liquidity_consumed"]
+                consumed.append({"bin_id":idx,"effective_fee_rate":rate,**step})
+                if not remaining:
+                    break
+                continue
         if not capacity:
             if orders:
                 raise ValueError("DLMM matching limit-order liquidity requires separate native model")
@@ -126,7 +254,8 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
         raise ValueError("DLMM bin inventory cannot fill bounded exact input/output")
     return {"amount_out":output,"fee_input_base_units":fees,
             "fee_output_base_units":output_fees,"fee_on_input":fee_on_input,
-            "liquidity_scope":"MARKET_MAKER_BINS_ONLY",
+            "liquidity_scope":"MARKET_MAKER_AND_MATCHING_LIMIT_ORDERS" if order_liquidity_consumed else "MARKET_MAKER_BINS_ONLY",
+            **({"limit_order_liquidity_modeled":True} if order_liquidity_consumed else {}),
             "bins_traversed":consumed,"exact_input_filled":True,
             "protocol_exact_verified":False,"actionable":False,
             "live_execution_approved":False,"broadcast":False}

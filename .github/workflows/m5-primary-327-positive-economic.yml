@@ -79,10 +79,11 @@ jobs:
           root=Path(os.environ["RUNNER_TEMP"])
           def pinned(path,digest):
               raw=path.read_bytes()
-              assert hashlib.sha256(raw).hexdigest()==digest
+              actual=hashlib.sha256(raw).hexdigest()
+              assert actual==digest, (str(path),actual,digest)
               return json.loads(raw)
           f=pinned(root/"source/economic-source-00131.json",
-              "2c76b53b44512468f9a96268c7bb5434e6bbbe18ada6d91d78806d13a9e9e6")
+              "2c76b53b44512468f9a96268c7bb5434e6bbbe18feada6d91d78806d13a9e9e6")
           old=pinned(root/"prior/receipt-EC-00131.json",
               "547d634a84abc58971e2807fe36c88e954e0f0a6b831474425e92b54b809cfc4")
           report=pinned(root/"prior/economic-offline-report.json",
@@ -91,7 +92,7 @@ jobs:
               "2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5")
           verify(f)
           row=next(r for r in inventory["routes"] if r["id"]=="EC-00131")
-          assert row["fixture_sha256"]=="2c76b53b44512468f9a96268c7bb5434e6bbbe18ada6d91d78806d13a9e9e6"
+          assert row["fixture_sha256"]=="2c76b53b44512468f9a96268c7bb5434e6bbbe18feada6d91d78806d13a9e9e6"
           assert row["manifest_sha256"]==f["state_account_manifest_sha256"]
           assert report["ranked_positive"]==rank_positive(report["pricing_rows"])
           candidate=report["ranked_positive"][0]

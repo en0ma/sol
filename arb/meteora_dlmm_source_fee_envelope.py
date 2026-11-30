@@ -88,18 +88,20 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
             or mode!=static["collect_fee_mode"]):
         raise ValueError("DLMM source fee mode differs from decoded pool bytes")
     limit_order_support=limit_order_supported(raw)
+    order_options={"model_limit_orders":True,"protocol_share":static["protocol_share"]} if limit_order_support else {}
     outcomes=[]
     for name,rate in (("minimum_effective_fee",rates["minimum_total_fee_rate_numerator"]),
                       ("maximum_effective_fee",rates["maximum_total_fee_rate_numerator"])):
         try:
             priced=quote_bins(amount_in=amount_in,swap_x_for_y=direction,bins=bins,
                               total_fee_rate=rate,max_bins=maximum_arrays*70,fee_on_input=fee_on_input,
-                              limit_order_support=limit_order_support)
+                              limit_order_support=limit_order_support,**order_options)
             outcomes.append({"fee_bound":name,"fee_rate_numerator":rate,
                              "amount_out":priced["amount_out"],
                              "fee_input_base_units":priced["fee_input_base_units"],
                              "fee_output_base_units":priced["fee_output_base_units"],
                              "bins_consumed":priced["bins_traversed"],
+                             **({"limit_order_liquidity_modeled":True} if priced.get("limit_order_liquidity_modeled") else {}),
                              "complete_fill":True})
         except ValueError as exc:
             outcomes.append({"fee_bound":name,"fee_rate_numerator":rate,
@@ -122,13 +124,14 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
                       for b,rate in zip(bins,schedule["rates"])]
             native=quote_bins(amount_in=amount_in,swap_x_for_y=direction,
                 bins=enriched,total_fee_rate=rates["base_fee_rate_numerator"],max_bins=maximum_arrays*70,
-                fee_on_input=fee_on_input,limit_order_support=limit_order_support)
+                fee_on_input=fee_on_input,limit_order_support=limit_order_support,**order_options)
             effective={"status":"SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED",
                 "amount_out":native["amount_out"],
                 "fee_input_base_units":native["fee_input_base_units"],
                 "fee_output_base_units":native["fee_output_base_units"],
                 "fee_on_input":fee_on_input,
-                "liquidity_scope":"MARKET_MAKER_BINS_ONLY",
+                "liquidity_scope":native.get("liquidity_scope","MARKET_MAKER_BINS_ONLY"),
+                **({"limit_order_liquidity_modeled":True} if native.get("limit_order_liquidity_modeled") else {}),
                 "fee_collect_mode":schedule["fee_collect_mode"],
                 "bins_consumed":native["bins_traversed"],
                 "bin_fee_rates":schedule["rates"],
@@ -140,6 +143,7 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
             effective={"status":"SOURCE_VOLATILITY_DYNAMIC_FEE_NOT_SUPPORTED",
                 "reason":str(exc)[:180],"protocol_exact_verified":False,**SAFE}
     full=all(x["complete_fill"] for x in outcomes)
+    orders_modeled=any(x.get("limit_order_liquidity_modeled") is True for x in [*outcomes,effective or {}])
     result={"status":"SOURCE_NATIVE_DLMM_FEE_ENVELOPE_NOT_PROTOCOL_EXACT"
                        if full else "SOURCE_NATIVE_DLMM_ENVELOPE_CAPACITY_BLOCKED",
             "pool":pool,"input_mint":mint_in,
@@ -156,8 +160,8 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
             "fee_bounds":outcomes,
             "source_derived_dynamic_fee_quote":effective,
             "fee_precision":FEE_PRECISION,"fee_on_input":fee_on_input,
-            "liquidity_scope":"MARKET_MAKER_BINS_ONLY",
-            "limit_order_liquidity_modeled":False,
+            "liquidity_scope":"MARKET_MAKER_AND_MATCHING_LIMIT_ORDERS" if orders_modeled else "MARKET_MAKER_BINS_ONLY",
+            "limit_order_liquidity_modeled":orders_modeled,
             "source_limit_order_support":limit_order_support,
             "effective_fee_verified":False,
             "full_route_quoted":False,
