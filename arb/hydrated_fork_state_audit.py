@@ -51,7 +51,8 @@ def verify_hydrated_state(rpc,fixture,*,batch_size=64):
             "signed_quote_accuracy_verified":False,**SAFE}
 
 
-PERSISTENCE_POLICY="POST_SIMULATION_SOURCE_ACCOUNT_BYTES_V1"
+PERSISTENCE_POLICY="POST_SIMULATION_SOURCE_ACCOUNT_BYTES_V2"
+LEGACY_PERSISTENCE_POLICY="POST_SIMULATION_SOURCE_ACCOUNT_BYTES_V1"
 
 
 def persistent_source_addresses(fixture):
@@ -86,7 +87,10 @@ def capture_post_simulation_source_state(rpc,fixture,receipt):
             or any(receipt.get(k) is not False for k in SAFE)):
         raise ValueError("persistent state readback requires accepted signed pair")
     selected=persistent_source_addresses(fixture)
+    from arb.next_ten_fork_pool_probe import source_clock
+    before_clock=source_clock(rpc)
     response=call(rpc,"getMultipleAccounts",[selected,{"encoding":"base64","commitment":"confirmed"}])
+    after_clock=source_clock(rpc)
     slot=response.get("context",{}).get("slot") if isinstance(response,dict) else None
     values=response.get("value") if isinstance(response,dict) else None
     if type(slot) is not int or slot<0 or not isinstance(values,list) or len(values)!=len(selected):
@@ -101,7 +105,9 @@ def capture_post_simulation_source_state(rpc,fixture,receipt):
     return {"policy":PERSISTENCE_POLICY,"status":"POST_SIMULATION_SOURCE_STATE_RECORDED",
             "source_slot":fixture["state_accounts_observed_slot"],
             "manifest_sha256":fixture["state_account_manifest_sha256"],
-            "fork_readback_slot":slot,"positive_signature":receipt["signed_transaction_signature"],
+            "fork_readback_slot":slot,"rpc_context_slot_domain":"LOCAL_RPC_BANK_CONTEXT",
+            "clock_sysvar_before_readback":before_clock,"clock_sysvar_after_readback":after_clock,
+            "positive_signature":receipt["signed_transaction_signature"],
             "negative_signature":receipt["negative_signed_transaction_signature"],
             "accounts":records,"rpc_response_cryptographically_attested":False,**SAFE}
 
@@ -115,7 +121,7 @@ def audit_post_simulation_source_state(fixture,receipt):
     are nonpersistent operations; both must leave these accounts unchanged.
     """
     claim=receipt.get("post_simulation_source_state")
-    if (not isinstance(claim,dict) or claim.get("policy")!=PERSISTENCE_POLICY
+    if (not isinstance(claim,dict) or claim.get("policy") not in (PERSISTENCE_POLICY,LEGACY_PERSISTENCE_POLICY)
             or claim.get("status")!="POST_SIMULATION_SOURCE_STATE_RECORDED"
             or claim.get("source_slot")!=fixture["state_accounts_observed_slot"]
             or claim.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
@@ -151,13 +157,40 @@ def audit_post_simulation_source_state(fixture,receipt):
     evidence=receipt.get("recorded_n_leg_audit_evidence",{})
     before=evidence.get("positive_execution_clock_before")
     after=evidence.get("positive_execution_clock_after")
-    for clock in (before,after):
-        if isinstance(clock,dict) and type(clock.get("slot")) is int and claim["fork_readback_slot"]<clock["slot"]:
-            raise ValueError("post-simulation readback precedes signed execution Clock")
+    # Surfpool time travel updates the Clock sysvar independently of the
+    # getMultipleAccounts RPC context. Compare only like slot domains.
+    hydration=receipt.get("hydrated_fork_state_readback")
+    if (not isinstance(hydration,dict)
+            or hydration.get("status")!="HYDRATED_FORK_ACCOUNT_BYTES_MATCH"
+            or hydration.get("captured_source_slot")!=claim["source_slot"]
+            or hydration.get("accounts_checked")!=len(selected)
+            or type(hydration.get("fork_readback_slot")) is not int
+            or not 0<=hydration["fork_readback_slot"]<=claim["fork_readback_slot"]):
+        raise ValueError("post-simulation readback precedes hydrated local RPC context or lacks binding")
+    new_policy=claim["policy"]==PERSISTENCE_POLICY
+    post_clock=None
+    if new_policy:
+        if claim.get("rpc_context_slot_domain")!="LOCAL_RPC_BANK_CONTEXT":
+            raise ValueError("post-simulation RPC context domain missing")
+        clocks=(before,after,claim.get("clock_sysvar_before_readback"),claim.get("clock_sysvar_after_readback"))
+        if any(not isinstance(c,dict) or type(c.get("slot")) is not int or not 0<=c["slot"]<2**64
+               or type(c.get("unix_timestamp")) is not int or c["unix_timestamp"]<0 for c in clocks):
+            raise ValueError("post-simulation Clock sysvar observations invalid")
+        if any(b["slot"]<a["slot"] for a,b in zip(clocks,clocks[1:])):
+            raise ValueError("post-simulation Clock sysvar precedes signed execution Clock")
+        if "contextual_clock_replay" in receipt and any(c!=clocks[0] for c in clocks):
+            raise ValueError("post-simulation contextual Clock not stable through readback")
+        post_clock=clocks[-1]
+    else:
+        if any(k in claim for k in ("rpc_context_slot_domain","clock_sysvar_before_readback","clock_sysvar_after_readback")):
+            raise ValueError("legacy persistence evidence contains unversioned Clock observations")
     return {"status":"POST_SIMULATION_PERSISTENT_SOURCE_STATE_RECHECKED",
-            "policy":PERSISTENCE_POLICY,"source_slot":claim["source_slot"],
+            "policy":claim["policy"],"source_slot":claim["source_slot"],
             "manifest_sha256":claim["manifest_sha256"],"fork_readback_slot":claim["fork_readback_slot"],
             "accounts_checked":len(entries),"account_state_digest_sha256":checksum,
+            "hydrated_rpc_context_slot":hydration["fork_readback_slot"],
+            "rpc_context_and_clock_domains_separate":True,
+            "post_readback_clock_sysvar":post_clock,"post_readback_clock_observed":new_policy,
             "positive_signature":claim["positive_signature"],"negative_signature":claim["negative_signature"],
             "persistent_pool_and_vault_state_unchanged":True,
             "rpc_response_cryptographically_attested":False,"independent_svm_replay":False,**SAFE}
