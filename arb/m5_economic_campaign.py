@@ -1666,6 +1666,180 @@ def archived_pump_flat_plan(source_directory,results_directory,audit_directory):
         "ordinary_economic_ranking_allowed":False,"net_profit_verified":False,**SAFE}
 
 
+def experimental_pump_flat_control_binding(source_directory,results_directory,audit_directory,plan,control):
+    originals,report,seen=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    if (not isinstance(plan,dict) or plan.get("policy")!=PUMP_FLAT_CONTROL_POLICY
+            or plan.get("baseline_artifact_digests")!=PUMP_FLAT_329_DIGESTS
+            or plan.get("original_packets")!=sorted(seen)
+            or plan.get("selected")!=select_experimental_pump_flat_controls(plan["experimental_samples"])
+            or any(plan.get(k) is not False for k in (*SAFE,"ordinary_economic_ranking_allowed",
+                "net_profit_verified","fresh_source_capture"))):
+        raise ValueError("experimental PumpSwap control plan differs")
+    selected=[s for s in plan["selected"] if s["control"]==control]
+    if len(selected)!=1:
+        raise ValueError("experimental PumpSwap control selection absent or duplicated")
+    selected=selected[0];original=originals[selected["id"]]
+    row=next(r for r in report["pricing_rows"] if r["id"]==selected["id"])
+    matches=[s for s in row["size_plan"]["samples"] if s["amount"]==selected["amount"]]
+    if len(matches)!=1:
+        raise ValueError("experimental PumpSwap selected source sample differs")
+    f=_fixture(Path(source_directory),original)
+    rebuilt=experimental_pump_flat_sample(f,original,matches[0])
+    if rebuilt is None or not rebuilt["complete"] or selected!={"control":control,**rebuilt}:
+        raise ValueError("experimental PumpSwap selected model failed native recomputation")
+    from arb.m5_source_indicative_route_chain import contextual_economic_model
+    model=contextual_economic_model(f,amount_in=selected["amount"],allow_non_wsol_flat_pumpswap=True)
+    if (model["output_base_units"]!=selected["output"]
+            or model["estimated_net_delta"]!=selected["estimated_net"]
+            or model["gross_delta"]!=selected["gross"]):
+        raise ValueError("experimental PumpSwap model changed during independent repricing")
+    return f,original,selected,model,seen
+
+
+def reconcile_experimental_pump_flat_receipt(fixture,original,selected,model,receipt,*,prior_signatures):
+    """Re-open an actual packet; treat parity and signed rollback separately."""
+    from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+    from arb.dlmm_offline_clock import audit_contextual_replay_clock
+    from arb.m5_source_indicative_route_chain import compare_signed_time_models
+    from arb.m5_signed_start_mint_economics import signed_net_economics
+    amount=selected["amount"];seen=set(prior_signatures)
+    if receipt.get("status")=="SIGNED_PREFIX_REJECTED_NOT_ATOMIC_ACCEPTANCE":
+        failure=audit_economic_prefix(receipt,fixture,original,amount)
+        reserve_economic_rejected_signature(failure,seen,set())
+        return {"status":"SIGNED_PREFIX_REJECTED","rejection":failure,
+            "new_packet_signatures":[failure["signature"]],"signed_terminal":None,
+            "experimental_leg_parity":None,"all_leg_parity":None,**SAFE}
+    if not (receipt.get("signed_atomic_simulation_verified") is True
+            and receipt.get("rollback_failure_case_verified") is True):
+        failure=audit_economic_rejected_packet(receipt,fixture,original,amount)
+        reserve_economic_rejected_signature(failure,seen,set())
+        return {"status":"SIGNED_RECEIPT_NOT_ACCEPTED","rejection":failure,
+            "new_packet_signatures":[failure["signature"]] if failure is not None else [],
+            "signed_terminal":None,"experimental_leg_parity":None,"all_leg_parity":None,**SAFE}
+    core=audit_signed_core(receipt,fixture,original,amount)
+    reserve_receipt_signatures(receipt,seen)
+    if len(seen)!=len(prior_signatures)+2:
+        raise ValueError("experimental PumpSwap accepted packet partition differs")
+    clock=audit_contextual_replay_clock(fixture,receipt)
+    comparison=compare_signed_time_models(fixture,receipt,core,model,allow_non_wsol_flat_pumpswap=True)
+    if (comparison.get("status")!="SIGNED_TIME_ONLY_NATIVE_LEG_COMPARISON"
+            or len(comparison.get("legs",[]))!=original["hops"]):
+        raise ValueError("experimental PumpSwap accepted clock/model comparison missing")
+    experimental=[]
+    for leg in selected["experimental_legs"]:
+        index=leg["index"];actual=comparison["legs"][index]
+        if actual.get("pool")!=leg["pool"] or actual.get("index")!=index:
+            raise ValueError("experimental signed leg identity differs")
+        experimental.append({"index":index,"pool":leg["pool"],"scenario":leg["scenario"],
+            "pre_sign_input":leg["input"],"pre_sign_output":leg["output"],
+            "actual_input":actual["input"],"actual_output":actual["signed_output"],
+            "native_output_at_execution_input":actual["execution"].get("output"),
+            "native_delta":actual["execution"].get("delta"),
+            "actual_matches_pre_sign":actual["input"]==leg["input"] and actual["signed_output"]==leg["output"]})
+    econ=signed_net_economics(receipt,start_mint=original["start_mint"],
+        source_slot=original["source_slot"],fixture=fixture,
+        observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"])
+    return {"status":"INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",
+        "new_packet_signatures":sorted(seen-set(prior_signatures)),
+        "signed_terminal":core["positive_post_balances"][-1],
+        "source_terminal_matches":core["positive_post_balances"][-1]==model["output_base_units"],
+        "experimental_leg_parity":all(l["native_delta"]==0 and l["actual_matches_pre_sign"]
+                                      for l in experimental),
+        "all_leg_parity":comparison["all_execution_leg_outputs_match"],
+        "experimental_legs":experimental,"core":core,"clock":clock,"comparison":comparison,
+        "signed_economics":econ,"net_profit_verified":False,**SAFE}
+
+
+def run_experimental_pump_flat_control(rpc,source_directory,results_directory,audit_directory,plan,output,*,control):
+    import os
+    from arb.pumpswap_local_simulation import local_rpc_only
+    from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+    from arb.atomic_graph_coordinator import SignedPrefixFailure
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("experimental PumpSwap controls require disconnected offline simulator")
+    f,original,selected,model,seen=experimental_pump_flat_control_binding(
+        source_directory,results_directory,audit_directory,plan,control)
+    root=Path(output);root.mkdir(parents=True,exist_ok=False)
+    _write(root/"source-model.json",model)
+    result={"control":control,"selected":selected,"policy":PUMP_FLAT_CONTROL_POLICY,
+        "status":"SIGNED_PREPARATION_BLOCKED","receipt_sha256":None,
+        "new_packet_signatures":[],"excluded_from_primary_inventory":True,
+        "excluded_from_positive_economic_inventory":True,"ordinary_economic_ranking_allowed":False,
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    packet=None
+    try:
+        packet=run_four_to_six_venue(rpc,f,amount_in=selected["amount"],ephemeral_source_registry=True,
+            retain_audit_evidence=True,contextual_clock_replay=True)
+    except SignedPrefixFailure as exc:
+        packet=exc.packet
+    except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
+        result.update(error_class=type(exc).__name__,diagnostic=str(exc)[:450])
+    if packet is not None:
+        path=root/"signed-receipt.json"
+        _write(path,packet)
+        result["receipt_sha256"]=hashlib.sha256(path.read_bytes()).hexdigest()
+        result.update(reconcile_experimental_pump_flat_receipt(f,original,selected,model,packet,
+            prior_signatures=seen))
+    _write(root/"control-result.json",result)
+    return result
+
+
+def audit_experimental_pump_flat_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
+    """Recompute selection and replay evidence in a separate no-simulator job."""
+    fresh=archived_pump_flat_plan(source_directory,results_directory,audit_directory)
+    if plan!=fresh:
+        raise ValueError("experimental PumpSwap plan differs on independent native recomputation")
+    expected={s["control"] for s in fresh["selected"]};root=Path(controls_directory)
+    actual={p.name for p in root.iterdir() if p.is_dir()}
+    if actual!=expected:
+        raise ValueError("experimental PumpSwap signed control coverage differs")
+    seen=set(plan["original_packets"]);rows=[]
+    for selected in fresh["selected"]:
+        control=selected["control"];folder=root/control
+        f,original,chosen,model,prior=experimental_pump_flat_control_binding(
+            source_directory,results_directory,audit_directory,plan,control)
+        result=json.loads((folder/"control-result.json").read_bytes())
+        if (result.get("control")!=control or result.get("selected")!=chosen
+                or result.get("policy")!=PUMP_FLAT_CONTROL_POLICY
+                or json.loads((folder/"source-model.json").read_bytes())!=model
+                or any(result.get(k) is not False for k in (*SAFE,"ordinary_economic_ranking_allowed",
+                    "fresh_source_capture","independent_svm_replay","net_profit_verified"))
+                or result.get("excluded_from_primary_inventory") is not True
+                or result.get("excluded_from_positive_economic_inventory") is not True):
+            raise ValueError("experimental PumpSwap control result source binding differs")
+        path=folder/"signed-receipt.json"
+        if result.get("receipt_sha256") is None:
+            if (path.exists() or result.get("status")!="SIGNED_PREPARATION_BLOCKED"
+                    or not isinstance(result.get("error_class"),str) or result.get("new_packet_signatures")!=[]):
+                raise ValueError("experimental PumpSwap preparation rejection differs")
+        else:
+            raw=path.read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=result["receipt_sha256"]:
+                raise ValueError("experimental PumpSwap packet digest differs")
+            recomputed=reconcile_experimental_pump_flat_receipt(f,original,chosen,model,json.loads(raw),
+                prior_signatures=prior)
+            if any(result.get(k)!=v for k,v in recomputed.items()):
+                raise ValueError("experimental PumpSwap independent packet reconciliation differs")
+            signatures=result["new_packet_signatures"]
+            if len(signatures)!=len(set(signatures)) or seen.intersection(signatures):
+                raise ValueError("experimental PumpSwap packet reused across controls")
+            seen.update(signatures)
+        rows.append(result)
+    accepted=[r for r in rows if r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
+    return {"status":"EXPERIMENTAL_NON_WSOL_PUMPSWAP_RECORDED_EVIDENCE_RECHECKED",
+        "policy":PUMP_FLAT_CONTROL_POLICY,"selected_controls":len(expected),
+        "independently_accepted":len(accepted),"experimental_leg_parity":sum(
+            r.get("experimental_leg_parity") is True for r in accepted),
+        "complete_route_parity":sum(r.get("all_leg_parity") is True and r.get("source_terminal_matches") is True
+                                   for r in accepted),
+        "distinct_new_packets":len(seen)-len(plan["original_packets"]),
+        "new_packet_signatures":sorted(seen-set(plan["original_packets"])),
+        "rows":rows,"ordinary_economic_ranking_allowed":False,"excluded_from_primary_inventory":True,
+        "excluded_from_positive_economic_inventory":True,"fresh_source_capture":False,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     """Select fresh nonpositive coverage only after independent native audit.
 
