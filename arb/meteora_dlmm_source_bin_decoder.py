@@ -750,6 +750,106 @@ def order_aware_size_candidates(bins,rates,*,amount_in,x_to_y,fee_on_input,bin_s
             "candidates":candidates}
 
 
+def contextual_capacity_probe_targets(bins,rates,*,x_to_y,fee_on_input,
+                                      limit_order_support,bin_step,bin_range,protocol_share):
+    """Produce measured small and large native exact-input targets from a retained walk.
+
+    Use cumulative layer boundaries, not a guessed slippage fraction of a
+    vault. In particular, a fee-on-output bin may require more than one
+    gross output unit. All retained candidates must fill in quote_bins
+    with the actual per-bin fee trajectory, not merely fit a zero-fee cap.
+    """
+    from arb.meteora_dlmm_bin_quote import Q,DEN,quote_bins
+    if type(limit_order_support) is not bool:
+        raise ValueError("explicit DLMM order mode required")
+    # When the source pair does not support limit orders, do not interpret
+    # overlapping legacy bin fields as order liquidity.
+    native_bins=bins if limit_order_support else [
+        {**b,"open_order_amount":0,"processed_order_remaining_amount":0,
+         "limit_order_ask_side":int(x_to_y)} for b in bins]
+    coverage=order_aware_capacity_boundaries(native_bins,rates,x_to_y=x_to_y,
+        fee_on_input=fee_on_input,bin_step=bin_step,bin_range=bin_range)
+    if not coverage["boundaries"]:
+        return {**coverage,"targets":[],"retained_window_only":True}
+    rows=coverage["boundaries"]
+    first=rows[0];rate=first["effective_fee_rate"];price=int(first["price_q64"])
+    # floor(gross_output*(DEN-rate)/DEN)>0, with ceil fee deduction.
+    required_output=1 if fee_on_input else (DEN+DEN-rate-1)//(DEN-rate)
+    required_output=min(required_output,first["layer_output_capacity"])
+    net=(required_output*Q+price-1)//price if x_to_y else (required_output*price+Q-1)//Q
+    minimum=net+(net*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else net
+    total=min(int(coverage["gross_input_capacity"]),2**64-1)
+    first_end=min(int(first["cumulative_input_capacity"]),total)
+    # Favor the first funded layer and last retained capacity, with
+    # interior probes in case the exact boundary is unreachable upstream.
+    seeds=[minimum,minimum+1,minimum*2,first_end,first_end-1,
+           first_end//2,total,total-1,total//2,total//4]
+    for row in (rows[len(rows)//2],rows[-1]):
+        edge=min(int(row["cumulative_input_capacity"]),total)
+        seeds.extend((edge,edge-1))
+    enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]} for b,r in zip(bins,rates)]
+    options={"model_limit_orders":True,"protocol_share":protocol_share,
+             "source_bin_step":bin_step,"source_bin_range":bin_range} if limit_order_support else {}
+    targets=[]
+    for size in dict.fromkeys(seeds):
+        if not 0<size<=total:
+            continue
+        try:
+            q=quote_bins(amount_in=size,swap_x_for_y=x_to_y,bins=enriched,
+                total_fee_rate=0,max_bins=len(enriched),fee_on_input=fee_on_input,
+                limit_order_support=limit_order_support,**options)
+        except ValueError:
+            continue
+        trace=q["bins_traversed"]
+        if (not trace or q["exact_input_filled"] is not True
+                or any(q.get(k) is not False for k in SAFE)
+                or sum(b["gross_input_base_units"] for b in trace)!=size
+                or sum(b["output_base_units"] for b in trace)!=q["amount_out"]
+                or sum(b["fee_input_base_units"] for b in trace)!=q["fee_input_base_units"]
+                or sum(b["fee_output_base_units"] for b in trace)!=q["fee_output_base_units"]):
+            raise ValueError("DLMM native boundary target amount accounting differs")
+        targets.append({"input":size,"output":q["amount_out"],
+            "last_bin_id":trace[-1]["bin_id"],"input_fee":q["fee_input_base_units"],
+            "output_fee":q["fee_output_base_units"],"matching_orders_consumed":
+                q.get("limit_order_liquidity_modeled") is True,**SAFE})
+    targets.sort(key=lambda t:t["input"])
+    # Keep endpoints plus one interior target; every target is a direct
+    # quote, not a claim that all integers between them are feasible.
+    if len(targets)>3:
+        targets=[targets[0],targets[len(targets)//2],targets[-1]]
+    return {**coverage,"targets":targets,"retained_window_only":True}
+
+
+def source_contextual_capacity_probe_targets(fixture,leg_index):
+    """Bind native target inputs to original account bytes and contextual Clock."""
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm import decode
+    from arb.meteora_dlmm_source_fee_decoder import static_parameters,dynamic_fee_rate_by_bin
+    evidence,bins=source_directional_mm_coverage(fixture,leg_index)
+    clock=contextual_pricing_clock(fixture)
+    if clock is None or not bins:
+        return {**evidence,"pricing_clock":clock,"targets":[],"retained_window_only":True}
+    raw=base64.b64decode(fixture["accounts"][evidence["pool"]]["data"][0],validate=True)
+    state=decode(raw);static=static_parameters(raw)
+    schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
+        observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
+        visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=evidence["input_is_x"],
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"],
+        **bitmap_gap_fee_options(fixture,evidence["pool"],bins,state["active_id"],
+                                 evidence["verified_empty_arrays"]))
+    if schedule["fee_on_input"] is not evidence["fee_on_input"]:
+        raise ValueError("DLMM capacity probe source fee denomination differs")
+    targets=contextual_capacity_probe_targets(bins,schedule["rates"],x_to_y=evidence["input_is_x"],
+        fee_on_input=evidence["fee_on_input"],limit_order_support=evidence["limit_order_support"],
+        bin_step=state["bin_step"],bin_range=(max(-443636,static["min_bin_id"]),
+            min(443636,static["max_bin_id"])),protocol_share=static["protocol_share"])
+    return {**evidence,"pricing_clock":clock,"targets":targets["targets"],
+        "modeled_gross_input_capacity":targets["gross_input_capacity"],
+        "modeled_gross_output_capacity":targets["gross_output_capacity"],
+        "modeled_order_bins":targets["matching_order_bins"],
+        "retained_window_only":True}
+
+
 def source_directional_order_capacity(fixture,leg_index,*,amount_in):
     """Rebind order-aware capacity to the retained bitmap and source Clock."""
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
