@@ -124,6 +124,33 @@ class AuthenticatedSourceMintFeeConversionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 source_fee_acquisition_scenario(fixture,**{**kw,"source_slot":43})
 
+    def test_multileg_acquisition_prefix_consumes_exact_previous_output(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import source_fee_acquisition_prefix
+        f={"route_mints":["A","B",WSOL,"A"],"route_pool_addresses":["p","q","r"],
+            "route_venues":["orca","raydium_cpmm","orca"],
+            "state_accounts_observed_slot":42,"state_account_manifest_sha256":"a"*64,**SAFE}
+        rows=[{"venue":v,"address":p,"mints":f["route_mints"][i:i+2]}
+              for i,(v,p) in enumerate(zip(f["route_venues"],f["route_pool_addresses"]))]
+        def quote(f,*,leg_index,amount_in,observed_unix):
+            self.assertLess(leg_index,2)
+            r=rows[leg_index]
+            return {"venue":r["venue"],"pool":r["address"],"source_slot":42,
+                "quote_status":"SOURCE_BOUND_INDICATIVE",
+                "predicted_output_base_units":amount_in*2 if leg_index==0 else amount_in*3,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"unix_timestamp":100}}),patch(
+                "arb.fixture_quote_execution_pipeline.extract_pool_states",return_value=rows),patch(
+                "arb.m5_economic_campaign.source_size_grid",return_value={"additional_size_bound_base_units":1000}),patch(
+                "arb.fixture_all_venue_signed_quotes.quote_leg",side_effect=quote):
+            e=source_fee_acquisition_prefix(f,start_mint="A",source_slot=42,fee_lamports=500,observed_unix=100)
+            self.assertEqual(e["modeled_start_mint_fee_units"],84)
+            self.assertEqual(e["modeled_acquired_lamports"],504)
+            self.assertEqual(e["conversion_legs"][1]["input_base_units"],168)
+            self.assertFalse(e["minimum_cost_verified"])
+            self.assertFalse(e["conversion_is_guaranteed_upper_bound"])
+            self.assertIsNone(source_fee_acquisition_prefix(f,start_mint="A",source_slot=42,fee_lamports=10000,observed_unix=100))
+
     def test_cross_slot_fee_conversion_rejected(self):
         fixture={"route_mints":["RAY",WSOL,"RAY"],
                  "state_accounts_observed_slot":41,**SAFE}

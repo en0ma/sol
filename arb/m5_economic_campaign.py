@@ -367,9 +367,9 @@ def economic_fee_acquisition_research(fixture,plan):
     both against unchanged reserves. Do not substitute it into size_plan.
     """
     from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
-    from arb.m5_signed_start_mint_economics import source_fee_acquisition_scenario
+    from arb.m5_signed_start_mint_economics import source_fee_acquisition_scenario,source_fee_acquisition_prefix
     mints=fixture["route_mints"]
-    if mints[0]==WSOL or mints[1]!=WSOL:
+    if mints[0]==WSOL or WSOL not in mints[1:-1]:
         return None
     eligible=[s for s in plan["samples"] if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
               and type(s["gross"]) is int and s["gross"]>0
@@ -381,7 +381,8 @@ def economic_fee_acquisition_research(fixture,plan):
         raise ValueError("fee acquisition research source binding differs")
     target=2*MESSAGE_FEE_SCENARIO
     clock=plan["pricing_clock"]
-    evidence=source_fee_acquisition_scenario(fixture,start_mint=mints[0],
+    acquire=source_fee_acquisition_scenario if mints[1]==WSOL else source_fee_acquisition_prefix
+    evidence=acquire(fixture,start_mint=mints[0],
         source_slot=plan["source_slot"],fee_lamports=target,observed_unix=clock["clock"]["unix_timestamp"])
     if evidence is None:
         return {"status":"FEE_ACQUISITION_NATIVE_MODEL_UNAVAILABLE",
@@ -398,6 +399,23 @@ def economic_fee_acquisition_research(fixture,plan):
             or evidence.get("start_mint")!=mints[0]
             or any(evidence.get(k) is not False for k in (*SAFE,"paid_fee_verified","protocol_exact_verified"))):
         raise ValueError("fee acquisition research native evidence differs")
+    if mints[1]!=WSOL:
+        stop=mints.index(WSOL)
+        trace=evidence.get("conversion_legs")
+        if not isinstance(trace,list) or len(trace)!=stop or evidence.get("leg_count")!=stop:
+            raise ValueError("fee acquisition prefix trace length differs")
+        current=cost
+        for i,leg in enumerate(trace):
+            if (leg.get("leg_index")!=i or leg.get("pool")!=fixture["route_pool_addresses"][i]
+                    or leg.get("venue")!=fixture["route_venues"][i]
+                    or leg.get("source_slot")!=plan["source_slot"]
+                    or leg.get("input_mint")!=mints[i] or leg.get("output_mint")!=mints[i+1]
+                    or leg.get("input_base_units")!=current
+                    or type(leg.get("output_base_units")) is not int or not 0<leg["output_base_units"]<2**64):
+                raise ValueError("fee acquisition prefix trace continuity differs")
+            current=leg["output_base_units"]
+        if current!=evidence["modeled_acquired_lamports"]:
+            raise ValueError("fee acquisition prefix terminal differs")
     samples=[{"amount":s["amount"],"gross":s["gross"],"scenario_cost":cost,
         "scenario_net":s["gross"]-cost,"ordinary_estimated_net":None,
         "eligible_for_signing":False,"net_profit_verified":False,**SAFE} for s in eligible]

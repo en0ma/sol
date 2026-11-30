@@ -7,6 +7,121 @@ start-mint costs require an independently authenticated conversion quote.
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 WSOL="So11111111111111111111111111111111111111112"
 
+def source_fee_acquisition_prefix(fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
+    """Use the retained forward route prefix to acquire WSOL in research.
+
+    Exact integer input flows through distinct authenticated pools. This is
+    a separate modeled transaction, not a reverse quote, guaranteed fee cost,
+    or a claim that the arbitrage sees unchanged pool state afterwards.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.fixture_quote_execution_pipeline import extract_pool_states,fixture_decode_scope
+    from arb.fixture_all_venue_signed_quotes import quote_leg
+    from arb.m5_source_indicative_route_chain import source_model_output
+    from arb.m5_economic_campaign import source_size_grid
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    verify(fixture)
+    mints=fixture["route_mints"];pools=fixture["route_pool_addresses"]
+    venues=fixture["route_venues"]
+    if (any(fixture.get(k) is not False for k in SAFE)
+            or start_mint==WSOL or mints[0]!=start_mint or mints[-1]!=start_mint
+            or WSOL not in mints[1:-1] or len(mints)!=len(pools)+1
+            or len(venues)!=len(pools) or len(set(pools))!=len(pools)
+            or not 2<=len(pools)<=6 or fixture["state_accounts_observed_slot"]!=source_slot
+            or type(fee_lamports) is not int or not 0<fee_lamports<2**64):
+        raise ValueError("invalid source fee acquisition prefix identity")
+    stop=mints.index(WSOL)
+    if stop<2:
+        raise ValueError("multileg fee acquisition requires at least two directed legs")
+    clock=contextual_pricing_clock(fixture)
+    if clock is None or clock["clock"]["unix_timestamp"]!=observed_unix:
+        return None
+    with fixture_decode_scope(fixture):
+        rows=extract_pool_states(fixture)
+        if len(rows)!=len(pools):
+            raise ValueError("fee acquisition prefix decoded pool count differs")
+        for i,row in enumerate(rows[:stop]):
+            if (row["address"]!=pools[i] or row["venue"]!=venues[i]
+                    or set(row["mints"])!={mints[i],mints[i+1]}):
+                raise ValueError("fee acquisition prefix source topology differs")
+        upper=source_size_grid(fixture)["additional_size_bound_base_units"]
+        if type(upper) is not int or not 0<=upper<2**64:
+            raise ValueError("fee acquisition prefix input bound invalid")
+        if upper==0:
+            return None
+        samples={}
+        def price(amount):
+            current=amount;trace=[]
+            for i,row in enumerate(rows[:stop]):
+                try:
+                    q=quote_leg(fixture,leg_index=i,amount_in=current,observed_unix=observed_unix,
+                        **fee_conversion_clock_options(fixture,row["venue"],observed_unix))
+                except (RuntimeError,OSError) as exc:
+                    return {"amount":amount,"status":"NATIVE_RUNTIME_UNAVAILABLE",
+                        "error_class":type(exc).__name__,"blocked_leg":i,
+                        "output_lamports":None,"quoted_legs":trace}
+                if (not isinstance(q,dict) or any(q.get(k) is not False for k in SAFE)
+                        or q.get("source_slot")!=source_slot or q.get("venue")!=venues[i]
+                        or q.get("pool")!=pools[i]):
+                    raise ValueError("fee acquisition prefix native quote identity differs")
+                status,output,modeled=source_model_output(fixture,row,i,current,observed_unix,q,
+                    allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+                if status!="SOURCE_BOUND_INDICATIVE" and not modeled:
+                    return {"amount":amount,"status":"SOURCE_NATIVE_QUOTE_BLOCKED",
+                        "blocked_leg":i,"output_lamports":None,"quoted_legs":trace}
+                if type(output) is not int or not 0<output<2**64:
+                    raise ValueError("fee acquisition prefix native output invalid")
+                trace.append({"leg_index":i,"pool":pools[i],"venue":venues[i],
+                    "input_mint":mints[i],"output_mint":mints[i+1],
+                    "input_base_units":current,"output_base_units":output,
+                    "source_slot":source_slot,"quote_status":status,
+                    "uses_unverified_dynamic_fee_model":modeled})
+                current=output
+            return {"amount":amount,"status":"SOURCE_NATIVE_FEE_ACQUISITION_MODEL_ONLY",
+                "output_lamports":current,"quoted_legs":trace}
+        def probe(amount):
+            if amount not in samples:
+                samples[amount]=price(amount)
+            return samples[amount]
+        best=None
+        for amount in sorted({min(upper,10**i) for i in range(19)}|{upper}):
+            s=probe(amount)
+            if type(s["output_lamports"]) is int and s["output_lamports"]>=fee_lamports:
+                best=s
+                break
+        if best is None:
+            return None
+        # Refine only sampled brackets. Blocked samples do not prove output
+        # is below target; stop rather than treating missing quotes as zero.
+        previous=[s for s in samples.values() if s["amount"]<best["amount"]
+                  and type(s["output_lamports"]) is int and s["output_lamports"]<fee_lamports]
+        if previous:
+            lo=max(s["amount"] for s in previous);hi=best["amount"]
+            for _ in range(8):
+                if hi-lo<=1:
+                    break
+                mid=(lo+hi)//2
+                s=probe(mid)
+                out=s["output_lamports"]
+                if type(out) is not int:
+                    break
+                if out>=fee_lamports:
+                    best=s;hi=mid
+                else:
+                    lo=mid
+    return {"status":"SOURCE_NATIVE_START_MINT_FEE_ACQUISITION_SCENARIO_ONLY",
+        "acquisition_policy":"FORWARD_MULTILEG_PREFIX_NATIVE_INTEGER_PROBES_V1",
+        "source_slot":source_slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":start_mint,"leg_count":stop,"conversion_legs":best["quoted_legs"],
+        "pricing_clock":clock,"source_fee_lamports":fee_lamports,
+        "modeled_start_mint_fee_units":best["amount"],"modeled_acquired_lamports":best["output_lamports"],
+        "extra_lamports_not_credited":best["output_lamports"]-fee_lamports,
+        "input_bound_base_units":upper,"samples":[samples[a] for a in sorted(samples)],
+        "minimum_cost_verified":False,"additional_swap_cost_included":False,
+        "conversion_is_guaranteed_upper_bound":False,"protocol_exact_verified":False,
+        "paid_fee_verified":False,**SAFE}
+
+
 def source_fee_acquisition_scenario(fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
     """Quote retained forward start-mint -> WSOL for a separate fee scenario.
 
