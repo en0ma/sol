@@ -27,6 +27,11 @@ def row(rid, mint, net, *, amount=BASE):
 
 class EconomicCampaignTests(unittest.TestCase):
 
+    def test_dlmm_capacity_policy_cannot_be_enabled_on_historical_campaign(self):
+        from arb.m5_economic_campaign import offline
+        with self.assertRaises(ValueError):
+            offline("http://127.0.0.1:8899","unused",historical_baseline=True,capacity_refinement=True)
+
     def test_fresh_flat_model_only_widens_a_source_bound_pump_blocker(self):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import (

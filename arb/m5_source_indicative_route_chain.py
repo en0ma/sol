@@ -570,6 +570,136 @@ def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=
         "interpolated_prices_used":False,"exhaustive_search":False,**SAFE}
 
 
+DLMM_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_MEASURED_CAPACITY_TARGETS_V1"
+
+
+def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_policy=None):
+    """Map captured per-leg native fill targets to bounded start-mint probes.
+
+    Do not invert a price ratio or assume a monotone full route. A new
+    amount must have a full, actual native chain at the retained Clock.
+    Unknown capacity, unsupported fees, and discontinuities remain blocked.
+    """
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm_source_bin_decoder import source_contextual_capacity_probe_targets
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (type(upper) is not int or not 0<=upper<2**64 or not isinstance(samples,list)
+            or not 1<=len(samples)<=24 or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
+            or any(fixture.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid DLMM route capacity refinement request")
+    existing=[s["amount"] for s in samples]
+    if existing!=sorted(set(existing)) or any(type(n) is not int or not 0<n<2**64 for n in existing):
+        raise ValueError("invalid DLMM refinement sample grid")
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"];mints=fixture["route_mints"]
+    groups={}
+    for sample in samples:
+        prefix=sample.get("blocked_native_prefix")
+        if not isinstance(prefix,dict) or prefix.get("blocked_venue")!="meteora_dlmm":
+            continue
+        i=prefix.get("completed_legs")
+        if (type(i) is not int or not 0<=i<len(venues) or venues[i]!="meteora_dlmm"
+                or prefix.get("blocked_pool")!=pools[i] or prefix.get("blocked_leg_input_mint")!=mints[i]
+                or type(prefix.get("blocked_leg_input")) is not int
+                or not 0<prefix["blocked_leg_input"]<2**64
+                or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
+            raise ValueError("DLMM refinement blocked sample identity differs")
+        groups.setdefault(i,[]).append(sample["amount"])
+    clock=contextual_pricing_clock(fixture)
+    result={"policy":DLMM_CAPACITY_REFINEMENT_POLICY,"upper_start_input":upper,
+        "source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],"pricing_clock":clock,
+        "eligible_blocked_legs":sorted(groups),"legs":[],"additional_amounts":[],
+        "interpolated_prices_used":False,"net_profit_verified":False,**SAFE}
+    if clock is None or upper<2 or not groups:
+        return result
+    cache={}
+    def model(amount):
+        if amount not in cache:
+            try:
+                c=research_chain(fixture,amount_in=amount,observed_unix=clock["clock"]["unix_timestamp"],
+                    pricing_clock_slot=clock["clock"]["slot"],allow_modeled_dlmm=True,
+                    allow_modeled_pumpswap=True,
+                    allow_non_wsol_flat_pumpswap=native_pricing_policy==FRESH_PUMP_FLAT_NATIVE_POLICY)
+            except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                cache[amount]=None
+                return None
+            if (not isinstance(c,dict) or any(c.get(k) is not False for k in (*SAFE,"net_profit_verified",
+                    "signed_simulation_verified"))):
+                raise ValueError("unsafe DLMM refinement chain")
+            trace=c.get("quoted_legs")
+            if not isinstance(trace,list) or len(trace)>len(venues):
+                raise ValueError("DLMM refinement chain trace length differs")
+            current=amount
+            for j,leg in enumerate(trace):
+                out=leg.get("output_base_units")
+                if (leg.get("index")!=j or leg.get("pool")!=pools[j] or leg.get("venue")!=venues[j]
+                        or leg.get("source_slot")!=result["source_slot"] or leg.get("input_base_units")!=current
+                        or type(out) is not int or not 0<out<2**64):
+                    raise ValueError("DLMM refinement chain continuity differs")
+                current=out
+            complete=c.get("status") in ("SOURCE_BOUND_MODELED_CHAIN_NOT_EXECUTION_VERIFIED",
+                                         "SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED")
+            if complete and (len(trace)!=len(venues) or c.get("output_base_units")!=current
+                    or c.get("gross_delta_start_mint_base_units")!=current-amount):
+                raise ValueError("DLMM refinement native terminal differs")
+            cache[amount]=(trace,complete,current if complete else None)
+        return cache[amount]
+    selected=set()
+    for i in sorted(groups,key=lambda i:(-len(groups[i]),i))[:2]:
+        try:
+            capacity=source_contextual_capacity_probe_targets(fixture,i)
+        except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
+            result["legs"].append({"leg_index":i,"status":"SOURCE_CAPACITY_UNAVAILABLE","error_class":type(exc).__name__})
+            continue
+        if (capacity.get("pool")!=pools[i] or capacity.get("leg_index")!=i
+                or capacity.get("input_mint")!=mints[i] or capacity.get("source_slot")!=result["source_slot"]
+                or capacity.get("manifest_sha256")!=result["manifest_sha256"]
+                or capacity.get("pricing_clock")!=clock or capacity.get("retained_window_only") is not True
+                or any(capacity.get(k) is not False for k in (*SAFE,"protocol_exact_verified"))):
+            raise ValueError("DLMM refinement source capacity identity differs")
+        targets=capacity["targets"]
+        if not isinstance(targets,list) or len(targets)>3:
+            raise ValueError("invalid DLMM native target count")
+        row={"leg_index":i,"pool":pools[i],"capacity":capacity,"searches":[],"selected_amounts":[]}
+        result["legs"].append(row)
+        for target in targets:
+            n=target.get("input")
+            if (type(n) is not int or not 0<n<2**64 or type(target.get("output")) is not int
+                    or target["output"]<=0 or any(target.get(k) is not False for k in SAFE)):
+                raise ValueError("invalid DLMM measured target")
+            if i==0:
+                candidates=[n] if n<=upper else []
+            else:
+                def measure(amount):
+                    observation=model(amount)
+                    if observation is None or len(observation[0])<i:
+                        return None
+                    return observation[0][i-1]["output_base_units"]
+                # Include small integer seeds even when all original probes
+                # are too large. No fabricated zero endpoint.
+                seeds=sorted({1,*[a for a in existing if a<=upper],upper})
+                search=bounded_native_prefix_target_probes(seeds,target=n,upper=upper,
+                    measure=measure,max_probes=10)
+                row["searches"].append(search)
+                observations=[o for o in search["observations"] if o["leg_input"] is not None
+                    and o["start_input"] not in existing and o["start_input"] not in selected]
+                observations.sort(key=lambda o:(abs(o["leg_input"]-n),o["start_input"]))
+                candidates=[o["start_input"] for o in observations[:3]]
+            for amount in candidates:
+                if amount in existing or amount in selected:
+                    continue
+                obs=model(amount)
+                if obs is None or not obs[1]:
+                    continue
+                row["selected_amounts"].append({"amount":amount,"measured_leg_input":obs[0][i]["input_base_units"],
+                    "native_terminal":obs[2],"target_leg_input":n,**SAFE})
+                selected.add(amount)
+                break
+    result["additional_amounts"]=sorted(selected)
+    return result
+
+
 def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="meteora_damm_v2"):
     """Reprice the whole closed route for a later-leg native capacity rejection.
 

@@ -55,6 +55,7 @@ jobs:
             test_m5_source_capture_gap_summary.py \
             test_m5_three_hop_capture_coverage.py \
             test_m5_authenticated_native_route_chain.py \
+            test_m5_dlmm_contextual_capacity_targets.py \
             test_pumpswap_directional_fee_scenarios.py \
             test_m5_pumpswap_native_fee_rounding_scenarios.py \
             test_m5_directional_cache_provenance.py \
