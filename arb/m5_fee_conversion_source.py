@@ -26,14 +26,16 @@ def validate_path(legs, start_mint):
 
 
 def prepare_fee_capture(candidate_plan, start_mint, route_addresses, *, load_leg,
-                        optional_addresses, max_accounts=100, prefer_external=False):
+                        optional_addresses, max_accounts=100, prefer_external=False,
+                        allow_canonical_orca_sparse=False):
     """Select one account-ready path without consuming the route's account budget.
 
     Loader must independently reauthenticate each directed pool and return its
     requested source keys and preliminary evidence. No bytes from these reads
     enter the final fixture; only the later combined contextual RPC does.
     """
-    if (type(prefer_external) is not bool or type(max_accounts) is not int or not 1 <= max_accounts <= 100
+    if (type(allow_canonical_orca_sparse) is not bool
+            or type(prefer_external) is not bool or type(max_accounts) is not int or not 1 <= max_accounts <= 100
             or not isinstance(route_addresses, list)
             or len(route_addresses) != len(set(route_addresses))
             or len(route_addresses) > max_accounts):
@@ -66,7 +68,18 @@ def prepare_fee_capture(candidate_plan, start_mint, route_addresses, *, load_leg
                         or not {leg["pool"], leg["input"], leg["output"]} <= set(keys)
                         or any(not isinstance(k, str) or not k for k in keys)):
                     raise ValueError("fee-only leg source inventory mismatch")
-                required.extend(keys)
+                sparse=[]
+                if allow_canonical_orca_sparse and leg["venue"]=="orca":
+                    from arb.whirlpool_ticks import CANONICAL_SWAP_ARRAY_POLICY
+                    aux=proof.get("auxiliary",{})
+                    if aux.get("orca_tick_array_policy")==CANONICAL_SWAP_ARRAY_POLICY:
+                        sparse=aux.get("tick_arrays")
+                        if (not isinstance(sparse,list) or not 1<=len(sparse)<=3
+                                or len(set(sparse))!=len(sparse) or not set(sparse)<=set(keys)
+                                or set(sparse)&{leg["pool"],leg["input"],leg["output"],aux.get("oracle")}):
+                            raise ValueError("invalid optional Whirlpool fee-array inventory")
+                required.extend(k for k in keys if k not in sparse)
+                optional.extend(sparse)
                 optional.extend(optional_addresses(leg))
                 evidence.append(proof)
             required = list(dict.fromkeys(required))
@@ -161,6 +174,10 @@ def verify_fee_capture(parent, envelope):
     if (not isinstance(requested, list) or len(requested) != len(set(requested))
             or not 1 <= len(requested) <= 100 or not pk | fk <= set(requested)):
         raise ValueError("fee-only combined contextual request mismatch")
+    from arb.whirlpool_ticks import verify_sparse_tick_fixture
+    absent=verify_sparse_tick_fixture(fee)
+    if not set(absent)<=set(requested) or set(absent)&(pk|fk):
+        raise ValueError("fee-only sparse Whirlpool absence differs from combined request")
     union = {**{k: parent["accounts"][k] for k in pk}, **fee["accounts"]}
     if digest(union, list(union), slot) != envelope.get("combined_manifest_sha256"):
         raise ValueError("fee-only combined manifest mismatch")

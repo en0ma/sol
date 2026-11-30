@@ -273,6 +273,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         fee_prepared=prepare_fee_capture(route["fee_conversion_path_candidates"],mints[0],
             route_addresses,load_leg=load_fee_leg,
             prefer_external=WSOL in mints,
+            allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
@@ -405,6 +406,11 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                         verify_directional_bin_snapshot(pool,direction,fee["accounts"])
                     elif row["venue"]=="raydium_clmm":
                         verify_captured_direction(pool,fee["route_mints"][i],aux,fee)
+                    elif row["venue"]=="orca" and aux.get("orca_tick_array_policy") is not None:
+                        from arb.whirlpool_ticks import contextual_sparse_tick_proof
+                        aux["sparse_tick_source"]=contextual_sparse_tick_proof(
+                            pool,row["decoded_pool_state"],fee["route_mints"][i],
+                            aux,fee["accounts"],fee["state_accounts_observed_slot"])
             try:
                 result["fee_conversion_source"]=bind_fee_capture(result,fee_prepared,
                     contextual_accounts,validate_fixture=validate_fee_fixture)
