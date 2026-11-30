@@ -1364,6 +1364,23 @@ def verify_economic_clock_selection(fixture,attempt,receipt):
             raise ValueError("economic signed clock replay target differs")
     elif "contextual_clock_replay" in receipt:
         raise ValueError("unexpected contextual replay evidence on nonaligned control")
+    else:
+        from arb.dlmm_offline_clock import contextual_dlmm_activation_requirements,verify_dlmm_activation_readback
+        from arb.meteora_dlmm_signed_event_audit import stable_execution_clock
+        requirements=contextual_dlmm_activation_requirements(fixture,claim["source_pricing_clock"])
+        if any(r["activation_type"]==1 for r in requirements):
+            before=claim["offline_before_selection"]
+            expected={"status":"TIMESTAMP_ACTIVATED_DLMM_ACTUAL_CLOCK_RECHECKED",
+                "source_pricing_clock":claim["source_pricing_clock"],"offline_before":before,
+                "offline_after":before,"requirements":requirements,
+                "source_clock_timestamp_parity_claimed":False,**SAFE}
+            if attempt.get("offline_clock_alignment")!=expected:
+                raise ValueError("timestamp-activation nonaligned evidence differs")
+            actual=stable_execution_clock(receipt["recorded_n_leg_audit_evidence"])
+            verify_dlmm_activation_readback(requirements,before)
+            verify_dlmm_activation_readback(requirements,actual)
+            if actual!=before:
+                raise ValueError("timestamp-activation execution Clock changed after selection")
     return claim
 
 

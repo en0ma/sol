@@ -32,6 +32,27 @@ class EconomicCampaignTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             offline("http://127.0.0.1:8899","unused",historical_baseline=True,capacity_refinement=True)
 
+
+    def test_expanded_fee_only_route_does_not_change_native_amounts(self):
+        from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model,FRESH_PUMP_FLAT_NATIVE_POLICY
+        from unittest.mock import patch
+        original={"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","start_mint":"A",
+            "source_slot":42,"pricing_clock":{"clock":{"unix_timestamp":100}},
+            "input_base_units":10,"output_base_units":20,"gross_delta":10,
+            "estimated_message_fee_base_units":None,"estimated_net_delta":None,
+            "message_fee_scenario_lamports":5000,**SAFE}
+        proof={"source_slot":42,"source_fee_lamports":5000,"modeled_start_mint_fee_units":4,
+            "protocol_exact_verified":False,"paid_fee_verified":False,
+            "conversion_is_guaranteed_upper_bound":False,**SAFE}
+        with patch("arb.m5_source_indicative_route_chain.contextual_economic_model",return_value=original) as q,patch(
+                "arb.m5_signed_start_mint_economics.campaign_source_native_fee_conversion",
+                return_value=(4,proof,"expanded")):
+            result=campaign_contextual_economic_model({},amount_in=10,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+            self.assertTrue(result["campaign_extended_fee_only"])
+            self.assertEqual(result["output_base_units"],20)
+            self.assertEqual(result["estimated_net_delta"],6)
+            q.assert_called_once()
+
     def test_fresh_flat_model_only_widens_a_source_bound_pump_blocker(self):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import (

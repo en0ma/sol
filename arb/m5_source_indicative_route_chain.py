@@ -240,6 +240,8 @@ class _GridFeeScenario:
         self.fixture=fixture
         self.identity=None
         self.result=None
+        self.extended_identity=None
+        self.extended_result=None
 
     def quote(self,fixture,*,start_mint,source_slot,fee_lamports,observed_unix):
         from copy import deepcopy
@@ -259,6 +261,27 @@ class _GridFeeScenario:
         # that failure for the remaining independent amount observations.
         if result[0] is not None or not result[2].startswith("source-native fee conversion runtime unavailable"):
             self.result=deepcopy(result)
+        return result
+
+    def quote_extended(self,fixture,*,start_mint,source_slot,fee_lamports,observed_unix,native_pricing_policy):
+        from copy import deepcopy
+        from arb.m5_signed_start_mint_economics import campaign_source_native_fee_conversion
+        if fixture is not self.fixture:
+            raise ValueError("expanded fee scenario belongs to different source fixture")
+        binding=(start_mint,source_slot,fixture["state_account_manifest_sha256"],
+                 fee_lamports,observed_unix,native_pricing_policy)
+        if self.extended_identity is not None and binding!=self.extended_identity:
+            raise ValueError("expanded fee scenario source or clock differs")
+        self.extended_identity=binding
+        if self.extended_result is not None:
+            return deepcopy(self.extended_result)
+        result=campaign_source_native_fee_conversion(fixture,start_mint=start_mint,
+            source_slot=source_slot,fee_lamports=fee_lamports,observed_unix=observed_unix,
+            native_pricing_policy=native_pricing_policy)
+        # Cache successful conversions only: unavailable expanded native
+        # process errors can be transient and must never become zero cost.
+        if result[0] is not None:
+            self.extended_result=deepcopy(result)
         return result
 
 
@@ -341,19 +364,55 @@ def contextual_economic_model(fixture,*,amount_in,_fee_scenario=None,
 FRESH_PUMP_FLAT_NATIVE_POLICY="SOURCE_AUTHENTICATED_NON_WSOL_FLAT_RESEARCH_V1"
 
 
-def campaign_contextual_economic_model(fixture,*,amount_in,native_pricing_policy=None,_fee_scenario=None):
-    """Preserve archived models; permit the empirically sampled flat mode in fresh research.
+def _campaign_extended_cost_model(fixture,model,*,native_pricing_policy,_fee_scenario=None):
+    """Use authenticated wider fee paths only when the normal fee is missing."""
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("estimated_message_fee_base_units") is not None
+            or type(model.get("gross_delta")) is not int
+            or type(model.get("message_fee_scenario_lamports")) is not int
+            or model["start_mint"]=="So11111111111111111111111111111111111111112"):
+        return model
+    from arb.m5_signed_start_mint_economics import campaign_source_native_fee_conversion
+    kwargs={"start_mint":model["start_mint"],"source_slot":model["source_slot"],
+        "fee_lamports":model["message_fee_scenario_lamports"],
+        "observed_unix":model["pricing_clock"]["clock"]["unix_timestamp"],
+        "native_pricing_policy":native_pricing_policy}
+    if _fee_scenario is not None:
+        cost,conversion,reason=_fee_scenario.quote_extended(fixture,**kwargs)
+    else:
+        cost,conversion,reason=campaign_source_native_fee_conversion(fixture,**kwargs)
+    if cost is None:
+        return model
+    if (type(cost) is not int or not 0<cost<2**64 or not isinstance(conversion,dict)
+            or conversion.get("source_slot")!=model["source_slot"]
+            or conversion.get("source_fee_lamports")!=kwargs["fee_lamports"]
+            or conversion.get("modeled_start_mint_fee_units")!=cost
+            or any(conversion.get(k) is not False for k in (*SAFE,"paid_fee_verified",
+                "protocol_exact_verified","conversion_is_guaranteed_upper_bound"))):
+        raise ValueError("extended campaign fee conversion identity differs")
+    return {**model,"source_native_fee_conversion":conversion,"cost_reason":reason,
+        "estimated_message_fee_base_units":cost,"estimated_net_delta":model["gross_delta"]-cost}
 
-    Use the existing model first. Only a PumpSwap native-chain blocker can
-    invoke the wider source-selected model. Unknown costs remain unknown,
-    and a complete model still needs genuine signed acceptance.
-    """
+
+def campaign_contextual_economic_model(fixture,*,amount_in,native_pricing_policy=None,_fee_scenario=None):
+    """Preserve legacy model, extend blocked PumpSwap legs or missing fee paths."""
     if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
         raise ValueError("unknown campaign native pricing policy")
     options={} if _fee_scenario is None else {"_fee_scenario":_fee_scenario}
     original=contextual_economic_model(fixture,amount_in=amount_in,**options)
-    if (native_pricing_policy is None
-            or original.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+    if native_pricing_policy is None:
+        return original
+    if original.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+        costed=_campaign_extended_cost_model(fixture,original,native_pricing_policy=native_pricing_policy,
+            _fee_scenario=_fee_scenario)
+        if costed is original:
+            return original
+        # The route itself can already have complete native pricing while
+        # only the separate fee path depends on the expanded fee adapter.
+        return {**costed,"campaign_native_pricing_policy":native_pricing_policy,
+            "campaign_extended_fee_only":True,"ordinary_economic_ranking_allowed":True,
+            "sample_parity_evidence_run":46530746687,"protocol_exact_verified":False}
+    if (original.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
             or original.get("blocked_venue")!="pumpswap"):
         return original
     alternate=contextual_economic_model(fixture,amount_in=amount_in,
@@ -367,20 +426,8 @@ def campaign_contextual_economic_model(fixture,*,amount_in,native_pricing_policy
             or any(alternate.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or alternate.get("ordinary_economic_ranking_allowed") is not False):
         raise ValueError("extended campaign source model identity differs")
-    if (alternate.get("estimated_message_fee_base_units") is None
-            and type(alternate.get("gross_delta")) is int
-            and type(alternate.get("message_fee_scenario_lamports")) is int
-            and alternate["start_mint"]!="So11111111111111111111111111111111111111112"):
-        from arb.m5_signed_start_mint_economics import campaign_source_native_fee_conversion
-        cost,conversion,reason=campaign_source_native_fee_conversion(fixture,
-            start_mint=alternate["start_mint"],source_slot=alternate["source_slot"],
-            fee_lamports=alternate["message_fee_scenario_lamports"],
-            observed_unix=alternate["pricing_clock"]["clock"]["unix_timestamp"],
-            native_pricing_policy=native_pricing_policy)
-        if cost is not None:
-            alternate={**alternate,"source_native_fee_conversion":conversion,
-                "cost_reason":reason,"estimated_message_fee_base_units":cost,
-                "estimated_net_delta":alternate["gross_delta"]-cost}
+    alternate=_campaign_extended_cost_model(fixture,alternate,native_pricing_policy=native_pricing_policy,
+        _fee_scenario=_fee_scenario)
     return {**alternate,"campaign_native_pricing_policy":native_pricing_policy,
         "ordinary_economic_ranking_allowed":True,
         "sample_parity_evidence_run":46530746687,"protocol_exact_verified":False}
@@ -391,9 +438,20 @@ def compare_campaign_signed_time_models(fixture,receipt,core,model):
     if model.get("campaign_native_pricing_policy") is None:
         return compare_signed_time_models(fixture,receipt,core,model)
     if (model.get("campaign_native_pricing_policy")!=FRESH_PUMP_FLAT_NATIVE_POLICY
-            or model.get("experimental_non_wsol_flat_pumpswap") is not True
-            or model.get("ordinary_economic_ranking_allowed") is not True):
+            or model.get("ordinary_economic_ranking_allowed") is not True
+            or model.get("protocol_exact_verified") is not False):
         raise ValueError("invalid extended signed native model policy")
+    if model.get("campaign_extended_fee_only") is True:
+        if model.get("experimental_non_wsol_flat_pumpswap") is True:
+            raise ValueError("fee-only policy contradicts expanded route mode")
+        conversion=model.get("source_native_fee_conversion")
+        if (not isinstance(conversion,dict) or conversion.get("modeled_start_mint_fee_units")!=model.get("estimated_message_fee_base_units")
+                or conversion.get("source_slot")!=model.get("source_slot")
+                or any(conversion.get(k) is not False for k in (*SAFE,"paid_fee_verified","protocol_exact_verified"))):
+            raise ValueError("extended fee-only native evidence missing")
+        return compare_signed_time_models(fixture,receipt,core,model)
+    if model.get("experimental_non_wsol_flat_pumpswap") is not True:
+        raise ValueError("expanded native route mode missing")
     return compare_signed_time_models(fixture,receipt,core,model,
         allow_non_wsol_flat_pumpswap=True)
 
