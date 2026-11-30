@@ -54,6 +54,43 @@ def decode(raw):
     return fields
 
 
+def reconcile_quote_reserves(state,base_balance,quote_balance):
+    """Official v2 retained-fee reserve identity, using signed i128 virtual.
+
+    Fees in the vault are not spendable liquidity. The virtual adjustment
+    already removes retained fees from pricing reserves; never deduct twice.
+    Absent trailing counters are zero only under the legacy decoder policy.
+    """
+    if (not isinstance(state,dict) or any(type(v) is not int or not 0<v<2**64
+            for v in (base_balance,quote_balance))):
+        raise ValueError("invalid PumpSwap source vault balances")
+    virtual=state.get("virtual_quote_reserves")
+    if type(virtual) is not int or not -(1<<127)<=virtual<1<<127:
+        raise ValueError("invalid signed PumpSwap virtual quote reserve")
+    protocol=state.get("protocol_fees")
+    creator=state.get("creator_fees")
+    missing=[k for k,v in (("protocol_fees",protocol),("creator_fees",creator)) if v is None]
+    protocol=0 if protocol is None else protocol
+    creator=0 if creator is None else creator
+    if any(type(v) is not int or not 0<=v<2**64 for v in (protocol,creator)):
+        raise ValueError("invalid PumpSwap source fee liabilities")
+    retained=protocol+creator
+    real=quote_balance-retained
+    effective=quote_balance+virtual
+    boost=virtual+retained
+    if (retained>=quote_balance or not 0<effective<2**64
+            or real+boost!=effective):
+        raise ValueError("invalid PumpSwap source reserve reconciliation")
+    return {"base_reserve":base_balance,"quote_vault":quote_balance,
+        "protocol_fee_liability":protocol,"creator_fee_liability":creator,
+        "retained_quote_fees":retained,"quote_spendable":real,
+        "signed_virtual_quote_reserves":virtual,"boost_reserves":boost,
+        "effective_quote_reserves":effective,
+        "legacy_absent_fee_counters":missing,
+        "source_reserves_reconciled":True,"protocol_exact_verified":False,
+        "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
 def verify(rpc, address, state, *, include_source_bytes=False):
     from arb.pumpswap_global_config import ADDRESS as CONFIG_ADDRESS, decode as decode_config
     from arb.pumpswap_fee_account import authenticated_address, decode_authenticated
@@ -100,11 +137,7 @@ def verify(rpc, address, state, *, include_source_bytes=False):
         if token["mint"] != mint or token["authority"] != address:
             raise ValueError("PumpSwap vault mint or authority mismatch")
         balances.append(token["amount_base_units"])
-    if (state["protocol_fees"] is not None and state["creator_fees"] is not None
-            and state["protocol_fees"] + state["creator_fees"] > balances[1]):
-        raise ValueError("PumpSwap accrued fees exceed quote vault")
-    if min(balances) <= 0 or balances[1] + state["virtual_quote_reserves"] <= 0:
-        raise ValueError("empty or invalid effective PumpSwap liquidity")
+    reserve_accounting=reconcile_quote_reserves(state,*balances)
     from arb.pumpswap_fee_modes import compare_fee_modes
     if native_wsol_zero_supply:
         # The native mint's zero supply is not a usable market-cap input.
@@ -130,6 +163,7 @@ def verify(rpc, address, state, *, include_source_bytes=False):
             "base_mint_supply": base_supply,
             "native_wsol_zero_supply": native_wsol_zero_supply,
             "virtual_quote_reserves": state["virtual_quote_reserves"],
+            "source_reserve_accounting":reserve_accounting,
             "slot": slot, "creator_fee_bps": state["creator_fee_bps"],
             "protocol_fees_accrued": state["protocol_fees"],
             "creator_fees_accrued": state["creator_fees"],

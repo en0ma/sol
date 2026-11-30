@@ -114,6 +114,7 @@ def choose_tier_by_source_market_cap(*,pool_state,fee_config,
         raise ValueError("canonical PumpSwap effective fee tier list empty")
     previous=-1
     selected=None
+    first=None
     for tier in tiers:
         threshold=tier.get("market_cap_threshold")
         fees=tier.get("fees")
@@ -123,17 +124,21 @@ def choose_tier_by_source_market_cap(*,pool_state,fee_config,
                     for k in ("lp_fee_bps","protocol_fee_bps","creator_fee_bps"))):
             raise ValueError("invalid authenticated PumpSwap fee config tier")
         previous=threshold
+        if sum(fees.values())>=10000:
+            raise ValueError("authenticated PumpSwap fee tier exhausts quote amount")
+        if first is None:
+            first=(threshold,fees)
         if market["market_cap_quote_base_units"]>=threshold:
             selected=(threshold,fees)
-        else:
-            break
-    if selected is None:
-        raise ValueError("no matching floor fee tier in source account")
-    threshold,fees=selected
+    # Official calculate_fee_tier returns the first tier below its floor.
+    # Validate the entire schedule, including higher unselected tiers.
+    below_first=selected is None
+    threshold,fees=first if below_first else selected
     return {"status":"PUMP_CANONICAL_SOURCE_MARKET_CAP_TIER_SELECTED",
             "tier_selected":True,"quote_asset":"USDC" if stable else "WSOL",
             "market_cap_quote_base_units":market["market_cap_quote_base_units"],
             "selected_threshold_quote_base_units":threshold,
+            **({"below_first_threshold_fallback":True} if below_first else {}),
             "fees":fees,
             "selected_total_fee_bps":sum(fees.values()),
             "source_tier_account_authenticated":True,

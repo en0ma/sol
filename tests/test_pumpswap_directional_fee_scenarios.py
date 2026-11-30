@@ -42,3 +42,23 @@ class DirectionalFeeTests(unittest.TestCase):
             directional_quote_scenarios(amount_in=100,base_reserve=1000,quote_reserve=2000,
                 quote_spendable=1000,from_base=False,component_fee_bps=[10000,0,0])
 if __name__=="__main__":unittest.main()
+
+
+class SourceReserveAccountingTests(unittest.TestCase):
+    def test_plain_and_boosted_retained_fees_not_double_deducted(self):
+        from arb.pumpswap_pool import reconcile_quote_reserves
+        state={"virtual_quote_reserves":-30,"protocol_fees":20,"creator_fees":10}
+        r=reconcile_quote_reserves(state,1000,1100)
+        self.assertEqual((r["effective_quote_reserves"],r["quote_spendable"],r["boost_reserves"]),(1070,1070,0))
+        after=reconcile_quote_reserves({"virtual_quote_reserves":0,"protocol_fees":0,"creator_fees":0},1000,1070)
+        self.assertEqual(after["effective_quote_reserves"],r["effective_quote_reserves"])
+        r=reconcile_quote_reserves({**state,"virtual_quote_reserves":70},1000,1100)
+        self.assertEqual((r["effective_quote_reserves"],r["quote_spendable"],r["boost_reserves"]),(1170,1070,100))
+        for bad in ({**state,"virtual_quote_reserves":-1101},{**state,"creator_fees":1100},
+                    {**state,"virtual_quote_reserves":2**64},{**state,"protocol_fees":True}):
+            with self.assertRaises(ValueError):reconcile_quote_reserves(bad,1000,1100)
+    def test_legacy_absent_counters_are_explicit(self):
+        from arb.pumpswap_pool import reconcile_quote_reserves
+        r=reconcile_quote_reserves({"virtual_quote_reserves":0},1000,1100)
+        self.assertEqual(r["legacy_absent_fee_counters"],["protocol_fees","creator_fees"])
+        self.assertEqual(r["effective_quote_reserves"],1100)

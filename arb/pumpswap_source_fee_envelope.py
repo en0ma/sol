@@ -238,23 +238,17 @@ def quote_fee_candidates(fixture,*,pool,mint_in,amount_in):
     # Earlier PumpSwap Pool versions predate appended fee counters.
     # Official PumpSwap account compatibility treats absent trailing fields
     # as zero, never as unvalidated liquidity or a fabricated fee tier.
-    pfee=state.get("protocol_fees")
-    cfee=state.get("creator_fees")
-    if pfee is None:pfee=0
-    if cfee is None:cfee=0
-    if type(pfee)is not int or type(cfee)is not int:
-        raise ValueError("PumpSwap accrued fee counters malformed")
-    accrued=pfee+cfee
-    virtual=state["virtual_quote_reserves"]
-    if any(type(x)is not int for x in (base,quote,accrued,virtual)) or min(base,quote)<=0 or accrued<0 or accrued>=quote or quote+virtual<=0:
-        raise ValueError("invalid source PumpSwap fee liabilities")
+    from arb.pumpswap_pool import reconcile_quote_reserves
+    reserve_accounting=reconcile_quote_reserves(state,base,quote)
+    accrued=reserve_accounting["retained_quote_fees"]
+    virtual=reserve_accounting["signed_virtual_quote_reserves"]
     base_mint,quote_mint=state["base_mint"],state["quote_mint"]
     if mint_in not in (base_mint,quote_mint):raise ValueError("PumpSwap input direction mismatch")
     from_base=mint_in==base_mint
     if not global_state["sell_enabled" if from_base else "buy_enabled"]:
         raise ValueError("source PumpSwap direction disabled")
-    pricing_quote=quote+virtual
-    spent_quote=quote-accrued
+    pricing_quote=reserve_accounting["effective_quote_reserves"]
+    spent_quote=reserve_accounting["quote_spendable"]
     r_in,r_out=(base,pricing_quote) if from_base else (pricing_quote,base)
     candidates=[("global",global_state)]
     for name,fees in (("flat",fee["flat_fees"]),("exotic",fee["exotic_flat_fees"])):
@@ -296,7 +290,7 @@ def quote_fee_candidates(fixture,*,pool,mint_in,amount_in):
             model=quote_component_rounding_scenarios(
                 amount_in=amount_in,reserve_in=r_in,reserve_out=r_out,
                 component_fee_bps=values,
-                output_liquidity_cap=spent_quote if from_base else None)
+                output_liquidity_cap=min(spent_quote,pricing_quote) if from_base else None)
         except ValueError:
             continue
         conservative=next((x["modeled_output_base_units"]
@@ -326,6 +320,7 @@ def quote_fee_candidates(fixture,*,pool,mint_in,amount_in):
             "direction":"SELL_BASE" if from_base else "BUY_WITH_QUOTE",
             "source_reserves":{"base":base,"quote_vault":quote,"virtual_quote":virtual,
                 "quote_spendable":spent_quote,"accrued_quote_fee_liabilities":accrued},
+            "source_reserve_accounting":reserve_accounting,
             "candidate_count":len(outcomes),"candidates":outcomes,
             "canonical_source_tier_selection":selected,
             "fee_mode_selected_from_source":selected is not None and selected.get("tier_selected") is True,
