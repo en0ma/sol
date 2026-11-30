@@ -613,6 +613,19 @@ class EconomicCampaignTests(unittest.TestCase):
         r={"id":"EC-00000","start_mint":"A","source_slot":42,
             "fixture_sha256":"a"*64,"fee_conversion_path_candidates":plan}
         self.assertEqual(audit_economic_fee_topology(r,parent)["status"],"CAPTURED_CLOCK_UNAVAILABLE")
+        # With a valid retained Clock the audit must invoke the actual
+        # supplemental pricing path rather than report a false Clock blocker.
+        from unittest.mock import patch
+        clock={"source_slot":42,"clock":{"unix_timestamp":1000},**SAFE}
+        with patch("arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+                "arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+                return_value=(None,None,"native quote blocked")) as quote:
+            result=audit_economic_fee_topology(r,parent)
+            self.assertEqual(result["status"],"CAPTURED_NATIVE_QUOTE_BLOCKED")
+            quote.assert_called_once()
+            self.assertTrue(quote.call_args.kwargs["supplemental_only"])
+            self.assertEqual(quote.call_args.kwargs["observed_unix"],1000)
+            self.assertIsNone(result["modeled_fee"])
         wrong=deepcopy(r);wrong["fee_conversion_path_candidates"]["paths"].reverse()
         with self.assertRaisesRegex(ValueError,"differs from original topology"):
             audit_economic_fee_topology(wrong,parent)

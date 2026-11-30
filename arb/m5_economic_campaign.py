@@ -756,10 +756,14 @@ def audit_economic_fee_topology(row,fixture):
 
     Pricing may use the forward signed-route suffix instead, but an externally
     captured fee-only fixture must never be substituted for the selected
-    path. This checks topology/bytes without executing a quote.
+    path. Reopen its authenticated bytes and actually price the selected
+    supplemental path at the retained pricing Clock. This is an independent
+    research estimate, not a paid fee or permission to sign.
     """
     from arb.m5_fee_conversion_audit import audit_fee_source
     from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.m5_signed_start_mint_economics import source_native_fee_conversion
     plan=row.get("fee_conversion_path_candidates")
     if not isinstance(plan,dict):
         raise ValueError("economic original fee topology missing")
@@ -776,10 +780,14 @@ def audit_economic_fee_topology(row,fixture):
             or len(paths)!=min(plan["candidate_sample_limit"],plan["candidate_count"])
             or plan.get("candidate_sample_truncated") is not (plan["candidate_count"]>len(paths))):
         raise ValueError("economic original fee topology sample coverage differs")
-    def forbidden_quote(*args,**kwargs):
-        raise ValueError("fee topology audit must not quote")
+    # The old topology-only audit passed None unconditionally, incorrectly
+    # labeling every captured path as Clock unavailable. Recompute from the
+    # retained sysvar, including the existing explicit one-slot-ahead model.
+    # A two-slot divergence still fails closed; no new Clock read is allowed.
+    clock=contextual_pricing_clock(fixture)
     result=audit_fee_source(row,fixture,fixture_sha256=row["fixture_sha256"],
-        fee_lamports=MESSAGE_FEE_SCENARIO,pricing_clock=None,quote_conversion=forbidden_quote)
+        fee_lamports=MESSAGE_FEE_SCENARIO,pricing_clock=clock,
+        quote_conversion=source_native_fee_conversion)
     if result["start_mint"]!=row["start_mint"] or result["source_slot"]!=row["source_slot"]:
         raise ValueError("economic fee topology source identity differs")
     return result
