@@ -346,8 +346,77 @@ def primary_identity(row):
                  for i, (v, p) in enumerate(zip(row["venues"], row["pools"])))
 
 
-def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time.monotonic):
+DIVERSE_CAPTURE_ORDER="WSOL_THEN_START_ROUNDS_BALANCED_FIRST_VENUE_AND_DIRECTION_V1"
+
+
+def diverse_capture_order(routes,primary_rows):
+    """Schedule the sampled topology, not price or profitability predictions.
+
+    Keep all candidates. Preserve direct-WSOL priority and interleave hop
+    lengths, but within each length visit each start before its next route.
+    Balance first-leg venue representation and reduce repeated directed
+    pool coverage before repeating already observed route combinations.
+    The independent auditor can reconstruct this order without RPC.
+    """
+    from collections import Counter
+    known={r["mints"][0] for r in primary_rows}
+    groups={h:defaultdict(list) for h in range(2,7)}
+    directions={}
+    cycles={}
+    for route in routes:
+        key=identity(route["legs"])
+        if key in directions:
+            raise ValueError("duplicate economic diversity schedule route")
+        directions[key]=frozenset(key)
+        cycles[key]=min(key[i:]+key[:i] for i in range(len(key)))
+        groups[route["hops"]][route["start_mint"]].append(route)
+    first_venues=Counter()
+    used_directions=Counter()
+    used_cycles=Counter()
+    selected=[]
+    def score(route):
+        key=identity(route["legs"])
+        return (route["start_mint"] in known,
+                first_venues[key[0][0]],
+                used_cycles[cycles[key]],
+                sum(used_directions[d]>0 for d in directions[key]),
+                sum(used_directions[d] for d in directions[key]),
+                key)
+    def take(route):
+        key=identity(route["legs"])
+        first_venues[key[0][0]]+=1
+        used_cycles[cycles[key]]+=1
+        used_directions.update(directions[key])
+        selected.append(route)
+    for direct in (True,False):
+        phase={h:{mint:list(rows) for mint,rows in by_start.items()
+                    if (mint==WSOL)==direct}
+               for h,by_start in groups.items()}
+        while any(phase.values()):
+            pending={h:set(by_start) for h,by_start in phase.items()}
+            while any(pending.values()):
+                for h in range(2,7):
+                    if not pending[h]:
+                        continue
+                    # Each anchor competes using its best remaining route.
+                    # Only the chosen anchor is removed for this round.
+                    best=min((r for mint in pending[h] for r in phase[h][mint]),key=score)
+                    mint=best["start_mint"]
+                    pending[h].remove(mint)
+                    phase[h][mint].remove(best)
+                    if not phase[h][mint]:
+                        del phase[h][mint]
+                    take(best)
+    if len(selected)!=len(routes):
+        raise ValueError("economic diversity schedule lost candidate routes")
+    return selected
+
+
+def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time.monotonic,
+                     diversify_capture=False):
     """Share all eligible pools; independent bounded searches per anchor/length."""
+    if type(diversify_capture) is not bool:
+        raise ValueError("explicit economic capture ordering policy required")
     if not isinstance(pools, list) or not isinstance(primary_rows, list):
         raise ValueError("invalid economic candidate inventory")
     excluded = {primary_identity(r) for r in primary_rows}
@@ -424,9 +493,12 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
             for q in phase.values():
                 if q:
                     selected.append(q.popleft())
+    if diversify_capture:
+        selected=diverse_capture_order(selected,primary_rows)
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
         "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
-        "capture_order":"ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
+        "capture_order":DIVERSE_CAPTURE_ORDER if diversify_capture else
+            "ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
         "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
 
@@ -630,6 +702,10 @@ def validate_candidate_manifest(source, primary_rows=None):
             raise ValueError("economic primary exclusion coverage mismatch")
         if any(identity(r["legs"]) in excluded for r in canonical):
             raise ValueError("economic candidate duplicates original primary control")
+        if search.get("capture_order")==DIVERSE_CAPTURE_ORDER:
+            reordered=diverse_capture_order(canonical,primary_rows)
+            if reordered!=canonical:
+                raise ValueError("economic diverse capture order differs from source manifest")
     for actual,expected in zip(source["routes"],canonical):
         if any(actual.get(k)!=v for k,v in expected.items()):
             raise ValueError("economic attempted route differs from original candidate")
@@ -708,7 +784,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     root = Path(directory); root.mkdir(parents=True,exist_ok=True)
     start = time.monotonic(); deadline = start+seconds
     routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
-        anchors=sorted(lengths),deadline=start+seconds/4)
+        anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
         "full_pool_discovery":{"pool_count_limit":None},

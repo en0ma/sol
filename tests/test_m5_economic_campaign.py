@@ -157,6 +157,23 @@ class EconomicCampaignTests(unittest.TestCase):
         self.assertEqual([r["hops"] for r in selected[11:]],[2,3,4,5,6])
         self.assertEqual(stats["per_length"]["4"]["routes"],5)
 
+    def test_diverse_capture_keeps_all_routes_and_balances_first_venue(self):
+        from arb.m5_economic_campaign import diverse_capture_order
+        routes=[route(m,2,m+str(i)) for m in ("A","B","C",WSOL) for i in range(2)]
+        for r in routes:
+            if r["start_mint"]=="C":
+                r["legs"][0]["venue"]="raydium_clmm"
+            elif r["start_mint"]=="B":
+                r["legs"][0]["venue"]="meteora_dlmm"
+        ordered=diverse_capture_order(routes,[])
+        self.assertEqual(len(ordered),len(routes))
+        self.assertEqual({str(r) for r in ordered},{str(r) for r in routes})
+        self.assertEqual(ordered,diverse_capture_order(list(reversed(routes)),[]))
+        self.assertEqual([r["start_mint"] for r in ordered[:2]],[WSOL,WSOL])
+        self.assertEqual(len({r["start_mint"] for r in ordered[2:5]}),3)
+        self.assertEqual(len({r["start_mint"] for r in ordered[5:]}),3)
+        self.assertNotEqual(ordered[2]["legs"][0]["venue"],ordered[0]["legs"][0]["venue"])
+
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):
