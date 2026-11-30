@@ -10,7 +10,7 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 def quote_from_fixture(fixture,*,pool,input_mint,amount_in,observed_unix):
     if type(observed_unix)is not int or observed_unix<0:
         raise ValueError("observation timestamp required")
-    report=derive_v4(fixture)
+    report=derive_v4(fixture,observed_unix=observed_unix)
     matching=[r for r in report["pricing"] if r["address"]==pool]
     if len(matching)!=1:
         raise ValueError("AMM v4 pool not in authenticated captured fixture")
@@ -66,6 +66,9 @@ def quote_from_fixture(fixture,*,pool,input_mint,amount_in,observed_unix):
     return {"status":"AMM_V4_ACCOUNT_DERIVED_INDICATIVE_QUOTE",
         "quote":quoted,"snapshot_slot":row["slot"],
         "native_fee_fraction_reference":native,
+        **({"native_reserve_accounting":{k:row[k] for k in ("vault_base_units","pending_pnl_base_units",
+              "excluded_open_orders_base_units","effective_reserves_base_units","open_orders_added_to_swap_reserves","source")}}
+           if "excluded_open_orders_base_units" in row else {}),
         "integer_fee_rounding_quote_interval_base_units":
             native["fee_rounding_output_interval_base_units"],
         "signed_swap_accuracy_verified":False,

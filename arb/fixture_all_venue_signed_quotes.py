@@ -315,6 +315,10 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
                     state,leg["input_mint"]) if v=="raydium_clmm" else
                     orca_fee_oracle if v=="orca" else None),
                 "source_slot":q["snapshot_slot"],
+                **({"cpmm_native_fee_accounting":result["venue_fee_detail"]["native_fee_accounting"]}
+                   if v=="raydium_cpmm" and "native_fee_accounting" in result.get("venue_fee_detail",{}) else {}),
+                **({"amm_v4_native_reserve_accounting":result["native_reserve_accounting"]}
+                   if v=="raydium_amm_v4" and "native_reserve_accounting" in result else {}),
                 "predicted_output_base_units":q["amount_out"],
                 "quote_status":(
                     "SOURCE_BOUND_FEE_MODE_SCENARIO_NOT_EXACT"

@@ -78,6 +78,10 @@ def derive(fixture,*,observed_unix):
                     if all(key in fee_state for key in fee_keys) else None)
                 row["native_trade_fee_ppm"]=fee.get("trade_fee_ppm")
                 row["native_creator_fee_ppm"]=fee.get("creator_fee_ppm")
+                row["native_protocol_fee_ppm"]=fee.get("protocol_fee_ppm")
+                row["native_fund_fee_ppm"]=fee.get("fund_fee_ppm")
+                row["swap_enabled"]=fee_state.get("swap_enabled")
+                row["open_time"]=fee_state.get("open_time")
                 row["creator_fee_enabled"]=fee.get("creator_fee_enabled")
                 row["creator_fee_on"]=fee.get("creator_fee_on")
             if fee["total_effective_fee_authenticated"] is True:
@@ -141,9 +145,14 @@ def quote_cpmm_creator_fee_source(fixture,*,observed_unix,leg,amount_in):
     if type(state.get("creator_fee_enabled")) is not bool:
         raise ValueError("CPMM onchain creator fee flag not authenticated")
     reserves=state["cpmm_effective_reserves_base_units"]
+    if state.get("swap_enabled") is False or (
+            type(state.get("open_time")) is int and observed_unix<state["open_time"]):
+        raise ValueError("CPMM source pool not open for swaps at pricing Clock")
+    allocation=({"protocol_ppm":state["native_protocol_fee_ppm"],"fund_ppm":state["native_fund_fee_ppm"]}
+                if state.get("native_protocol_fee_ppm") is not None or state.get("native_fund_fee_ppm") is not None else {})
     detail=creator_quote(reserves[idx],reserves[1-idx],amount_in,
         state["native_trade_fee_ppm"],state["native_creator_fee_ppm"],
-        state["creator_fee_on"],idx,enabled=state["creator_fee_enabled"])
+        state["creator_fee_on"],idx,enabled=state["creator_fee_enabled"],**allocation)
     return {"status":"SOURCE_BOUND_CPMM_CREATOR_FEE_INDICATIVE",
             "quote":{"venue":"raydium_cpmm","pool":leg["pool"],
                 "input_mint":leg["input_mint"],"output_mint":leg["output_mint"],

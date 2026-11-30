@@ -24,3 +24,22 @@ class Tests(unittest.TestCase):
    quote_cpmm_creator_fee_source({},observed_unix=1,
       leg={"pool":"p","input_mint":"A","output_mint":"A"},amount_in=1000)
 if __name__=="__main__":unittest.main()
+
+
+class NativeFeeAllocationTests(unittest.TestCase):
+ def test_all_directions_allocate_only_trade_fee_and_retain_lp(self):
+  for mode in (0,1,2):
+   for idx in (0,1):
+    for enabled in (True,False):
+     q=calculate(1000000,2000000,10000,2500,1000,mode,idx,enabled,
+                 protocol_ppm=120000,fund_ppm=40000)
+     a=q["native_fee_accounting"]
+     self.assertEqual(a["protocol_fee_input_base_units"]+a["fund_fee_input_base_units"]+
+                      a["lp_fee_input_base_units"],q["trade_fee_input_base_units"])
+     self.assertEqual(a["effective_reserves_after"][0],1000000+10000-a["protocol_fee_input_base_units"]-
+                      a["fund_fee_input_base_units"]-a["creator_fee_input_base_units"])
+     self.assertEqual(a["effective_reserves_after"][1],2000000-q["estimated_output_base_units"]-
+                      a["creator_fee_output_base_units"])
+     self.assertFalse(a["paid_fee_verified"])
+  with self.assertRaises(ValueError):
+   calculate(1000000,2000000,10000,2500,1000,0,0,protocol_ppm=900000,fund_ppm=200000)

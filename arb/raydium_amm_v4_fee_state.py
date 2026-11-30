@@ -6,7 +6,7 @@ This is indicative pool-state fee, not validated signed swap parity.
 """
 from fractions import Fraction
 from arb.raydium_amm_v4 import decode as decode_pool
-from arb.raydium_amm_v4_open_orders_reserves import adjusted_reserves
+from arb.raydium_amm_v4_open_orders_reserves import swap_only_reserves
 from arb.fixture_quote_execution_pipeline import extract_pool_states
 from arb.fixture_pool_fundamentals import extract
 from arb.source_snapshot_manifest import verify
@@ -61,7 +61,7 @@ def fee_from_raw_pool(raw):
     if value.denominator!=1 or not 0<value.numerator<1000000:
         raise ValueError("AMM v4 fee cannot be represented exactly in ppm")
     return value.numerator
-def derive_v4(fixture):
+def derive_v4(fixture,*,observed_unix=None):
     verify(fixture)
     rows=extract_pool_states(fixture)
     funds=extract(fixture)["fundamentals"]
@@ -80,7 +80,8 @@ def derive_v4(fixture):
         numerator,denominator=fee_fraction_from_raw_pool(raw)
         exact_ppm=Fraction(numerator*1_000_000,denominator)
         fee=exact_ppm.numerator if exact_ppm.denominator==1 else None
-        reserve=adjusted_reserves(fixture,{**row,"vault_base_units":f["vault_base_units"]})
+        reserve=swap_only_reserves(fixture,{**row,"vault_base_units":f["vault_base_units"]},
+            observed_unix=observed_unix,pool_open_time=int.from_bytes(raw[224:232],"little"))
         results.append({"venue":"raydium_amm_v4","address":addr,"mints":row["mints"],
           "slot":row["snapshot_slot"],"trade_fee_ppm":fee,
           "native_fee_numerator":numerator,"native_fee_denominator":denominator,

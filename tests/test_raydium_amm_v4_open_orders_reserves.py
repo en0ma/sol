@@ -31,3 +31,14 @@ class Tests(unittest.TestCase):
   b=sample();b[:5]=b"hello"
   with self.assertRaises(ValueError):decode_open_orders(bytes(b),market=MARKET,owner=OWNER)
 if __name__=="__main__":unittest.main()
+
+
+class SwapOnlyReservesTests(unittest.TestCase):
+ def test_legacy_open_orders_are_not_swap_liquidity(self):
+  from arb.raydium_amm_v4_open_orders_reserves import no_orderbook_reserve_math
+  q=no_orderbook_reserve_math([1000,2000],[10,20],{"base_token_total":100,"quote_token_total":200})
+  self.assertEqual(q["effective_reserves_base_units"],[990,1980])
+  self.assertEqual(q["legacy_orderbook_reference_base_units"],[1090,2180])
+  self.assertFalse(q["open_orders_added_to_swap_reserves"])
+  with self.assertRaises(ValueError):
+   no_orderbook_reserve_math([1000,2000],[1000,0],{"base_token_total":100,"quote_token_total":200})

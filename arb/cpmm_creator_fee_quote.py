@@ -5,10 +5,11 @@ not a transaction proposal or signed-output verification.
 """
 DEN=1000000
 
-def calculate(reserve_in,reserve_out,amount_in,trade_ppm,creator_ppm,mode,input_index,enabled=True):
+def calculate(reserve_in,reserve_out,amount_in,trade_ppm,creator_ppm,mode,input_index,enabled=True,
+              *,protocol_ppm=None,fund_ppm=None):
     if any(type(x) is not int for x in (reserve_in,reserve_out,amount_in,trade_ppm,creator_ppm,mode,input_index)):
         raise ValueError("integer inputs required")
-    if min(reserve_in,reserve_out,amount_in)<=0 or not 0<amount_in<2**64:
+    if any(not 0<x<2**64 for x in (reserve_in,reserve_out,amount_in)):
         raise ValueError("invalid vault amounts or input")
     if not (0<=trade_ppm<DEN and 0<=creator_ppm<DEN and mode in (0,1,2)
             and input_index in (0,1) and type(enabled) is bool):
@@ -36,11 +37,38 @@ def calculate(reserve_in,reserve_out,amount_in,trade_ppm,creator_ppm,mode,input_
     creator_output=ceiling(curve,rate) if not side_input else 0
     received=curve-creator_output
     if not 0<received<reserve_out:raise ValueError("no swap output")
+    accounting={}
+    if protocol_ppm is not None or fund_ppm is not None:
+        if (any(type(v) is not int or not 0<=v<=DEN for v in (protocol_ppm,fund_ppm))
+                or protocol_ppm+fund_ppm>DEN):
+            raise ValueError("invalid native CPMM protocol/fund fee allocation")
+        protocol=trading*protocol_ppm//DEN
+        fund=trading*fund_ppm//DEN
+        lp=trading-protocol-fund
+        curve_after_in=reserve_in+remaining
+        curve_after_out=reserve_out-curve
+        net_after_in=curve_after_in+lp
+        if (not 0<curve_after_in<=net_after_in<2**64 or not 0<curve_after_out<2**64
+                or curve_after_in*curve_after_out<reserve_in*reserve_out
+                or net_after_in!=reserve_in+amount_in-protocol-fund-creator_input
+                or curve_after_out!=reserve_out-received-creator_output):
+            raise ValueError("CPMM native reserve or fee allocation continuity differs")
+        accounting={"protocol_fee_input_base_units":protocol,"fund_fee_input_base_units":fund,
+            "lp_fee_input_base_units":lp,"creator_fee_input_base_units":creator_input,
+            "creator_fee_output_base_units":creator_output,
+            "gross_input_base_units":amount_in,"curve_input_base_units":remaining,
+            "gross_curve_output_base_units":curve,"net_output_base_units":received,
+            "curve_reserves_before":[reserve_in,reserve_out],
+            "curve_reserves_after":[curve_after_in,curve_after_out],
+            "effective_reserves_after":[net_after_in,curve_after_out],
+            "fee_allocation_reconciled":True,"paid_fee_verified":False,
+            "protocol_exact_verified":False,"actionable":False,"broadcast":False,"live_execution_approved":False}
     return {"estimated_output_base_units":received,
             "trade_fee_input_base_units":trading,
             "creator_fee_base_units":creator_input+creator_output,
             "creator_fee_mint_side":"input" if side_input else "output",
-            "protocol_exact_verified":False,"simulation_only":True}
+            "protocol_exact_verified":False,"simulation_only":True,
+            **({"native_fee_accounting":accounting} if accounting else {})}
 
 def effective_reserves(pool_state,vault_amounts):
     """PoolState.vault_amount_without_fee: exclude accrued fee liabilities."""
@@ -52,7 +80,7 @@ def effective_reserves(pool_state,vault_amounts):
         keys=[f"protocol_fees_token_{i}",f"fund_fees_token_{i}",
               f"creator_fees_token_{i}"]
         fees=[pool_state.get(k) for k in keys]
-        if type(vault)is not int or vault<=0 or any(type(n)is not int or n<0 for n in fees):
+        if type(vault)is not int or not 0<vault<2**64 or any(type(n)is not int or not 0<=n<2**64 for n in fees):
             raise ValueError("accrued CPMM fee liabilities not authenticated")
         net=vault-sum(fees)
         if net<=0:raise ValueError("CPMM fees exhaust vault reserves")
