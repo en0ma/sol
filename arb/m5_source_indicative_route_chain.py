@@ -440,6 +440,54 @@ def source_control_prefix_after_capacity_failure(fixture,chain,*,amount,failed_l
         "signed_simulation_verified":False,"net_profit_verified":False,**SAFE}
 
 
+def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=20):
+    """Search a sampled prefix-input crossing without interpolating prices.
+
+    All observations come from measure(), the native quote chain. A missing
+    or nonmonotone local bracket stops that branch; no global monotonicity
+    or exhaustive executable-size claim is made. Only actual sampled
+    integers are returned for subsequent complete-chain validation.
+    """
+    if (type(target) is not int or not 0<target<2**64
+            or type(upper) is not int or not 1<upper<2**64
+            or type(max_probes) is not int or not 1<=max_probes<=32
+            or not callable(measure) or not isinstance(seeds,list)
+            or any(type(n) is not int or not 0<n<=upper for n in seeds)):
+        raise ValueError("invalid bounded native prefix target")
+    values={}
+    def sample(n):
+        v=measure(n)
+        if v is not None and (type(v) is not int or not 0<v<2**64):
+            raise ValueError("invalid native prefix input observation")
+        values[n]=v
+        return v
+    for n in sorted(set(seeds+[upper])):
+        sample(n)
+    extra=[]
+    while len(extra)<max_probes:
+        pairs=[]
+        ordered=sorted(values)
+        for lo,hi in zip(ordered,ordered[1:]):
+            a,b=values[lo],values[hi]
+            if hi-lo>1 and a is not None and b is not None and a<target<b:
+                pairs.append((hi-lo,lo,hi))
+        if not pairs:
+            break
+        _,lo,hi=min(pairs)
+        mid=lo+(hi-lo)//2
+        actual=sample(mid)
+        extra.append(mid)
+        if actual==target:
+            break
+        # A blocked prefix or a nonmonotone observation is retained but
+        # never used to fabricate a crossing through the unknown interval.
+    return {"target_leg_input":target,"upper_start_input":upper,
+        "observations":[{"start_input":n,"leg_input":v} for n,v in sorted(values.items())],
+        "additional_amounts":extra,
+        "target_matching_amounts":[n for n,v in sorted(values.items()) if v==target and n<upper],
+        "interpolated_prices_used":False,"exhaustive_search":False,**SAFE}
+
+
 def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="meteora_damm_v2"):
     """Reprice the whole closed route for a later-leg native capacity rejection.
 
@@ -495,7 +543,50 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
     if (capacity is not None and divisors and capacity["funded_bins"]==1
             and "1" in (capacity.get("zero_fee_input_capacity"),capacity.get("gross_output_capacity"))):
         micro_probes=[a for a in range(1,min(17,amount_in)) if a not in probes]
-    for amount in probes+micro_probes:
+    boundary_search=None
+    singleton_boundary=None
+    chain_cache={}
+    def native_chain(amount):
+        if amount not in chain_cache:
+            chain_cache[amount]=research_chain(fixture,amount_in=amount,observed_unix=timestamp,
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+                pricing_clock_slot=clock["clock"].get("slot"))
+        return chain_cache[amount]
+    if capacity is not None and divisors and capacity["funded_bins"]==1 and not capacity["matching_orders_blocked"] and "1" in (
+            capacity.get("zero_fee_input_capacity"),capacity.get("gross_output_capacity")):
+        from arb.meteora_dlmm_source_bin_decoder import source_single_output_boundary
+        try:
+            fresh,bins=source_directional_mm_coverage(fixture,failed_leg)
+            if fresh!=capacity:
+                raise ValueError("singleton target source capacity differs")
+            singleton_boundary=source_single_output_boundary(fixture,fresh,bins,amount_in=2**64-1)
+        except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+            singleton_boundary=None
+        if singleton_boundary is not None:
+            def measure(amount):
+                try:
+                    chain=native_chain(amount)
+                except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                    return None
+                if not isinstance(chain,dict) or any(chain.get(k) is not False for k in SAFE):
+                    raise ValueError("unsafe singleton prefix chain")
+                trace=chain.get("quoted_legs")
+                if not isinstance(trace,list) or len(trace)<failed_leg:
+                    return None
+                current=amount
+                for i,leg in enumerate(trace[:failed_leg]):
+                    out=leg.get("output_base_units")
+                    if (leg.get("index")!=i or leg.get("pool")!=pools[i] or leg.get("venue")!=venues[i]
+                            or leg.get("source_slot")!=fixture["state_accounts_observed_slot"]
+                            or leg.get("input_base_units")!=current or type(out) is not int or not 0<out<2**64):
+                        raise ValueError("singleton native prefix identity differs")
+                    current=out
+                return current
+            boundary_search=bounded_native_prefix_target_probes(
+                [a for a in probes+micro_probes if 0<a<amount_in],
+                target=singleton_boundary["amount"],upper=amount_in,measure=measure)
+    targeted=[] if boundary_search is None else boundary_search["target_matching_amounts"]
+    for amount in dict.fromkeys(targeted+probes+micro_probes):
         if not 0<amount<amount_in:
             continue
         # Do not add extra native trials if the ordinary grid already
@@ -503,8 +594,7 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         if amount in micro_probes and len(candidates)>=3:
             break
         try:
-            chain=research_chain(fixture,amount_in=amount,observed_unix=timestamp,
-                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+            chain=native_chain(amount)
         except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
             samples.append({"amount":amount,"status":"NATIVE_ROUTE_MODEL_UNAVAILABLE",
                 "error_class":type(exc).__name__,"output":None,"failed_leg_input":None})
@@ -552,6 +642,8 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
         **({"directional_capacity":capacity,"singleton_micro_input_grid":micro_probes}
            if capacity is not None else {}),
         **({"directional_order_capacity":order_capacity} if order_capacity is not None else {}),
+        **({"singleton_source_boundary":singleton_boundary,"singleton_route_target_search":boundary_search}
+           if boundary_search is not None else {}),
         "pool":pools[failed_leg],"failed_leg_index":failed_leg,
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],

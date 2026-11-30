@@ -63,4 +63,27 @@ class NativeChainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"safety"):
             chain(self.route(3),initial_input=100,quote_leg=q)
 
+
+class NativePrefixTargetTests(unittest.TestCase):
+    def test_integer_prefix_target_is_measured_not_interpolated(self):
+        from arb.m5_source_indicative_route_chain import bounded_native_prefix_target_probes
+        result=bounded_native_prefix_target_probes([10,100],target=37,upper=100,
+            measure=lambda n:n//2)
+        self.assertTrue(result["target_matching_amounts"])
+        self.assertTrue(all(n//2==37 for n in result["target_matching_amounts"]))
+        self.assertLessEqual(len(result["additional_amounts"]),20)
+        self.assertFalse(result["interpolated_prices_used"])
+
+    def test_missing_prefix_and_unreachable_integer_are_not_promoted(self):
+        from arb.m5_source_indicative_route_chain import bounded_native_prefix_target_probes
+        blocked=bounded_native_prefix_target_probes([10,40],target=37,upper=100,
+            measure=lambda n:None if n==40 else n)
+        self.assertEqual(blocked["target_matching_amounts"],[])
+        self.assertEqual(blocked["additional_amounts"],[])
+        skipped=bounded_native_prefix_target_probes([10,100],target=37,upper=100,
+            measure=lambda n:2*n)
+        self.assertEqual(skipped["target_matching_amounts"],[])
+        with self.assertRaises(ValueError):
+            bounded_native_prefix_target_probes([10],target=37,upper=100,measure=lambda n:True)
+
 if __name__=="__main__":unittest.main()
