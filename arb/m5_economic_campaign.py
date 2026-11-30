@@ -1225,8 +1225,11 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 economics = signed_net_economics(receipt,start_mint=r["start_mint"],source_slot=r["source_slot"],
                     fixture=f,observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
                 reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,recorded)
+                from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
+                sensitivity=signed_priority_fee_sensitivity(f,receipt,audit)
                 attempt.update(status="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",audit=audit,economics=economics,
-                    source_signed_model_reconciliation=reconciliation)
+                    source_signed_model_reconciliation=reconciliation,
+                    priority_fee_sensitivity=sensitivity)
             else:
                 attempt["status"] = "SIGNED_RECEIPT_NOT_ACCEPTED"
                 failure=audit_economic_rejected_packet(receipt,f,r,amount)
@@ -1413,10 +1416,17 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,by_id[rid]["size_plan"])
         if reconciliation!=attempt.get("source_signed_model_reconciliation"):
             raise ValueError("economic signed source model reconciliation differs")
+        sensitivity=None
+        if "priority_fee_sensitivity" in attempt:
+            from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
+            sensitivity=signed_priority_fee_sensitivity(f,receipt,audit)
+            if sensitivity!=attempt["priority_fee_sensitivity"]:
+                raise ValueError("economic priority sensitivity differs on independent repricing")
         accepted.append({"id":rid,"source_slot":original["source_slot"],
                          "start_mint":original["start_mint"],"amount":candidate["amount"],
                          "receipt_sha256":attempt["receipt_sha256"],"economics":economics,
-                         "source_signed_model_reconciliation":reconciliation,**SAFE})
+                         "source_signed_model_reconciliation":reconciliation,
+                         **({"priority_fee_sensitivity":sensitivity} if sensitivity is not None else {}),**SAFE})
     if {p.name for p in results.glob("receipt-EC-*.json")}!=receipt_names:
         raise ValueError("economic retained signed receipt inventory differs")
     positive=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int

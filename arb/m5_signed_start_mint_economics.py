@@ -301,6 +301,88 @@ def signed_net_economics(receipt, *, start_mint, source_slot,
             "protocol_exact_quote_verified":False,**SAFE}
 
 
+PRIORITY_SENSITIVITY_MICROLAMPORTS=(0,1000,10000,100000,1000000)
+
+
+def signed_priority_fee_sensitivity(fixture,receipt,core):
+    """Reprice actual signed gross under explicit hypothetical priority fees.
+
+    This does not add compute-budget instructions or change the signed packet.
+    The fee estimates are independently message-bound by the caller. The
+    hypothetical requested CU limit is based on the observed successful CU
+    consumption, not a claim about a live scheduler or guaranteed headroom.
+    Every non-WSOL fee scenario is independently re-quoted in integer units;
+    never multiply a dust quote or assume a linear exchange rate.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    verify(fixture)
+    slot=fixture["state_accounts_observed_slot"]
+    mint=fixture["route_mints"][0]
+    before=core["planned_inputs"]
+    after=core["positive_post_balances"]
+    fee_audit=core["signed_message_fee_estimate_audit"]
+    metadata=core["receipt_metadata"]
+    if (any(any(r.get(k) is not False for k in SAFE) for r in (fixture,receipt,core,fee_audit,metadata))
+            or core.get("status")!="N_LEG_PACKET_AND_RECORDED_RESPONSE_RECHECKED"
+            or receipt.get("signed_atomic_simulation_verified") is not True
+            or receipt.get("rollback_failure_case_verified") is not True
+            or receipt.get("state_accounts_observed_slot")!=slot
+            or receipt.get("state_account_manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or receipt.get("route_mints")!=fixture["route_mints"]
+            or before!=receipt.get("planned_inputs") or after!=receipt.get("positive_post_balances_base_units")
+            or not before or len(after)!=len(before)+1
+            or any(type(v) is not int or not 0<v<2**64 for v in (before[0],after[-1]))
+            or fee_audit.get("status")!="SIGNED_MESSAGE_FEE_ESTIMATE_DIGEST_RECHECKED"
+            or fee_audit.get("paid_fee_verified") is not False):
+        raise ValueError("priority sensitivity signed source binding differs")
+    consumed=metadata.get("positive_units_consumed")
+    base=fee_audit.get("estimated_fee_lamports")
+    gross=after[-1]-before[0]
+    result={"status":"SIGNED_PRIORITY_FEE_SENSITIVITY_RESEARCH_ONLY",
+        "source_slot":slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":mint,"input_base_units":before[0],"signed_gross":gross,
+        "base_message_estimate_lamports":base,"observed_compute_units":consumed,
+        "hypothetical_compute_limit":None,"scenarios":[],
+        "priority_cost_paid_verified":False,"account_funding_included":False,
+        "fee_acquisition_cost_verified":False,"net_profit_verified":False,**SAFE}
+    if (type(consumed) is not int or not 0<consumed<=1400000
+            or consumed!=receipt.get("positive_units_consumed")
+            or type(base) is not int or not 0<base<2**64):
+        return {**result,"status":"SIGNED_PRIORITY_FEE_SENSITIVITY_UNAVAILABLE"}
+    # Ten percent headroom rounded up to 1000 CU, capped at protocol limit.
+    limit=min(1400000,((consumed*11+9999)//10000)*1000)
+    result["hypothetical_compute_limit"]=limit
+    clock=contextual_pricing_clock(fixture)
+    result["pricing_clock"]=clock
+    for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS:
+        priority=(limit*rate+999999)//1000000
+        total=base+priority
+        cost=conversion=None
+        reason="no authenticated fee conversion"
+        if total>=2**64:
+            reason="hypothetical total fee exceeds u64"
+        elif mint==WSOL:
+            cost=total
+            reason="native WSOL valuation"
+        elif clock is not None:
+            cost,conversion,reason=source_native_fee_conversion(fixture,start_mint=mint,
+                source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"])
+        if cost is not None and (type(cost) is not int or not 0<cost<2**64):
+            raise ValueError("invalid priority sensitivity native fee valuation")
+        if cost is not None and mint!=WSOL and (not isinstance(conversion,dict)
+                or conversion.get("source_fee_lamports")!=total
+                or conversion.get("modeled_start_mint_fee_units")!=cost
+                or conversion.get("source_slot")!=slot
+                or any(conversion.get(k) is not False for k in SAFE)):
+            raise ValueError("priority sensitivity fee conversion identity differs")
+        result["scenarios"].append({"micro_lamports_per_cu":rate,
+            "hypothetical_priority_fee_lamports":priority,"total_estimated_fee_lamports":total,
+            "modeled_fee_start_mint":cost,"modeled_net":gross-cost if cost is not None else None,
+            "conversion":conversion,"cost_reason":reason,**SAFE})
+    return result
+
+
 def compact_primary_economic_evidence(entry):
     """Export independently checked gross/cost evidence without large traces."""
     audit=entry["audit"]

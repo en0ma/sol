@@ -364,6 +364,39 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
                 fee_conversion_clock_options(f,"meteora_damm_v2",101)
         self.assertEqual(fee_conversion_clock_options({},"meteora_damm_v2",100),{})
 
+    def test_priority_sensitivity_requotes_every_fee_without_scaling(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
+        f={"route_mints":["A","B","A"],"state_accounts_observed_slot":42,
+           "state_account_manifest_sha256":"x"*64,**SAFE}
+        receipt={"route_mints":f["route_mints"],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"x"*64,"planned_inputs":[10000000,9],
+            "positive_post_balances_base_units":[0,0,10037424],
+            "positive_units_consumed":93603,"signed_atomic_simulation_verified":True,
+            "rollback_failure_case_verified":True,**SAFE}
+        core={"status":"N_LEG_PACKET_AND_RECORDED_RESPONSE_RECHECKED",
+            "planned_inputs":receipt["planned_inputs"],"positive_post_balances":receipt["positive_post_balances_base_units"],
+            "receipt_metadata":{"positive_units_consumed":93603,**SAFE},
+            "signed_message_fee_estimate_audit":{"status":"SIGNED_MESSAGE_FEE_ESTIMATE_DIGEST_RECHECKED",
+                "paid_fee_verified":False,"estimated_fee_lamports":5000,**SAFE},**SAFE}
+        def quote(f,*,start_mint,source_slot,fee_lamports,observed_unix):
+            if fee_lamports>20000:return None,None,"unknown"
+            cost=fee_lamports//15
+            return cost,{"source_slot":42,"source_fee_lamports":fee_lamports,
+                "modeled_start_mint_fee_units":cost,**SAFE},"model"
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"slot":43,"unix_timestamp":100}}),patch(
+                "arb.m5_signed_start_mint_economics.source_native_fee_conversion",side_effect=quote) as native:
+            result=signed_priority_fee_sensitivity(f,receipt,core)
+            self.assertEqual(result["hypothetical_compute_limit"],103000)
+            self.assertEqual([s["total_estimated_fee_lamports"] for s in result["scenarios"]],
+                [5000,5103,6030,15300,108000])
+            self.assertEqual(native.call_count,5)
+            self.assertIsNone(result["scenarios"][-1]["modeled_net"])
+            self.assertFalse(result["net_profit_verified"])
+            receipt["positive_units_consumed"]=0
+            self.assertEqual(signed_priority_fee_sensitivity(f,receipt,core)["scenarios"],[])
+
     def test_fee_scenario_rejects_cross_fixture_and_clock_reuse(self):
         from unittest.mock import patch
         from arb.m5_source_indicative_route_chain import _GridFeeScenario
