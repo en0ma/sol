@@ -37,6 +37,31 @@ class SignedStartMintEconomicsTests(unittest.TestCase):
         r.pop("positive_post_balances_base_units")
         with self.assertRaisesRegex(ValueError,"accounting"):
             signed_net_economics(r,start_mint=WSOL,source_slot=42)
+
+
+class CampaignExtendedFeeTests(unittest.TestCase):
+    def test_extension_requires_missing_legacy_cost_and_source_identity(self):
+        from unittest.mock import patch
+        from arb.m5_signed_start_mint_economics import campaign_source_native_fee_conversion,SAFE
+        from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+        args=dict(start_mint="A",source_slot=42,fee_lamports=5000,observed_unix=100)
+        proof={"source_slot":42,"source_fee_lamports":5000,"modeled_start_mint_fee_units":7,
+            "protocol_exact_verified":False,"paid_fee_verified":False,
+            "conversion_is_guaranteed_upper_bound":False,**SAFE}
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+                   side_effect=[(None,None,"unknown"),(7,proof,"modeled")]) as q:
+            cost,evidence,_=campaign_source_native_fee_conversion({},**args,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+            self.assertEqual(cost,7)
+            self.assertEqual(evidence["campaign_native_pricing_policy"],FRESH_PUMP_FLAT_NATIVE_POLICY)
+            self.assertTrue(q.call_args.kwargs["allow_non_wsol_flat_pumpswap"])
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",return_value=(7,proof,"modeled")) as q:
+            self.assertEqual(campaign_source_native_fee_conversion({},**args,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY),(7,proof,"modeled"))
+            q.assert_called_once()
+        with patch("arb.m5_signed_start_mint_economics.source_native_fee_conversion",
+                   side_effect=[(None,None,"unknown"),(7,{**proof,"source_slot":43},"modeled")]):
+            with self.assertRaises(ValueError):
+                campaign_source_native_fee_conversion({},**args,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY)
+
 if __name__=="__main__":unittest.main()
 
 class AuthenticatedSourceMintFeeConversionTests(unittest.TestCase):

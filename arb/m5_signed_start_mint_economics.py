@@ -206,14 +206,15 @@ def fee_conversion_clock_options(parent,venue,observed_unix):
 
 
 def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix,
-                                 supplemental_only=False):
+                                 supplemental_only=False,allow_non_wsol_flat_pumpswap=False):
     """Model a fee-denominated exact-input conversion on the captured forward path.
 
     This common implementation serves assumed pre-sign costs and recorded
     signed-message estimates. Neither use represents a paid fee or a guaranteed
     acquisition cost; no reverse or different-slot pool is inferred.
     """
-    if (type(supplemental_only) is not bool or not isinstance(fixture,dict) or type(start_mint) is not str
+    if (type(supplemental_only) is not bool or type(allow_non_wsol_flat_pumpswap) is not bool
+            or not isinstance(fixture,dict) or type(start_mint) is not str
             or type(source_slot) is not int or source_slot<0
             or type(fee_lamports) is not int or not 0<fee_lamports<2**64
             or type(observed_unix) is not int or observed_unix<0):
@@ -244,7 +245,8 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             raise ValueError("non-authenticated fee conversion quote")
         status,output,modeled=source_model_output(
             fixture,row,index,amount,observed_unix,q,
-            allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+            allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+            **({"allow_non_wsol_flat_pumpswap":True} if allow_non_wsol_flat_pumpswap else {}))
         if ((status!="SOURCE_BOUND_INDICATIVE" and not modeled)
                 or type(output) is not int or not 0<output<2**64):
             return None,status,False
@@ -335,7 +337,8 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
                     or q.get("pool")!=row["address"]):
                 raise ValueError("non-authenticated supplemental fee conversion quote")
             status,output,modeled=source_model_output(fee_fixture,row,i,current,observed_unix,q,
-                allow_modeled_dlmm=True,allow_modeled_pumpswap=True)
+                allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+                **({"allow_non_wsol_flat_pumpswap":True} if allow_non_wsol_flat_pumpswap else {}))
             if ((status!="SOURCE_BOUND_INDICATIVE" and not modeled)
                     or type(output) is not int or not 0<output<2**64):
                 break
@@ -363,8 +366,32 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
     return cost,conversion,reason
 
 
+def campaign_source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,observed_unix,
+                                          native_pricing_policy=None):
+    """Retain ordinary costs; widen only an unpriced authenticated fee path."""
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
+        raise ValueError("unknown campaign fee pricing policy")
+    args={"start_mint":start_mint,"source_slot":source_slot,
+          "fee_lamports":fee_lamports,"observed_unix":observed_unix}
+    cost,conversion,reason=source_native_fee_conversion(fixture,**args)
+    if cost is not None or native_pricing_policy is None:
+        return cost,conversion,reason
+    expanded,proof,expanded_reason=source_native_fee_conversion(fixture,
+        allow_non_wsol_flat_pumpswap=True,**args)
+    if expanded is None:
+        return cost,conversion,reason
+    if (type(expanded) is not int or not 0<expanded<2**64 or not isinstance(proof,dict)
+            or proof.get("modeled_start_mint_fee_units")!=expanded
+            or proof.get("source_fee_lamports")!=fee_lamports or proof.get("source_slot")!=source_slot
+            or any(proof.get(k) is not False for k in (*SAFE,"protocol_exact_verified",
+                "paid_fee_verified","conversion_is_guaranteed_upper_bound"))):
+        raise ValueError("extended native fee scenario source binding differs")
+    return expanded,{**proof,"campaign_native_pricing_policy":native_pricing_policy},expanded_reason
+
+
 def signed_net_economics(receipt, *, start_mint, source_slot,
-                         fixture=None, observed_unix=None):
+                         fixture=None, observed_unix=None,native_pricing_policy=None):
     if not isinstance(receipt,dict) or any(receipt.get(k)is not False for k in SAFE):
         raise ValueError("safe genuine signed simulation receipt required")
     if (type(start_mint)is not str or
@@ -399,9 +426,11 @@ def signed_net_economics(receipt, *, start_mint, source_slot,
             fee.get("fee_payer_asset")=="SOL" and
             type(fee.get("estimated_fee_lamports"))is int and
             fee["estimated_fee_lamports"]>0):
-        cost,conversion,reason=source_native_fee_conversion(fixture,start_mint=start_mint,
+        convert=campaign_source_native_fee_conversion if native_pricing_policy is not None else source_native_fee_conversion
+        cost,conversion,reason=convert(fixture,start_mint=start_mint,
             source_slot=source_slot,fee_lamports=fee["estimated_fee_lamports"],
-            observed_unix=observed_unix)
+            observed_unix=observed_unix,
+            **({"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}))
     return {"status":"SIGNED_LOCAL_SIMULATION_ESTIMATED_NET_NOT_PROFIT_VERIFIED"
                       if cost is not None else "SIGNED_LOCAL_SIMULATION_START_MINT_COST_UNCONVERTED",
             "start_mint":start_mint,"source_slot":source_slot,
@@ -419,7 +448,7 @@ def signed_net_economics(receipt, *, start_mint, source_slot,
 PRIORITY_SENSITIVITY_MICROLAMPORTS=(0,1000,10000,100000,1000000)
 
 
-def signed_priority_fee_sensitivity(fixture,receipt,core):
+def signed_priority_fee_sensitivity(fixture,receipt,core,*,native_pricing_policy=None):
     """Reprice actual signed gross under explicit hypothetical priority fees.
 
     This does not add compute-budget instructions or change the signed packet.
@@ -481,8 +510,10 @@ def signed_priority_fee_sensitivity(fixture,receipt,core):
             cost=total
             reason="native WSOL valuation"
         elif clock is not None:
-            cost,conversion,reason=source_native_fee_conversion(fixture,start_mint=mint,
-                source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"])
+            convert=campaign_source_native_fee_conversion if native_pricing_policy is not None else source_native_fee_conversion
+            cost,conversion,reason=convert(fixture,start_mint=mint,
+                source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"],
+                **({"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}))
         if cost is not None and (type(cost) is not int or not 0<cost<2**64):
             raise ValueError("invalid priority sensitivity native fee valuation")
         if cost is not None and mint!=WSOL and (not isinstance(conversion,dict)

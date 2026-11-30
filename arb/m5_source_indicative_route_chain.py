@@ -367,6 +367,20 @@ def campaign_contextual_economic_model(fixture,*,amount_in,native_pricing_policy
             or any(alternate.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or alternate.get("ordinary_economic_ranking_allowed") is not False):
         raise ValueError("extended campaign source model identity differs")
+    if (alternate.get("estimated_message_fee_base_units") is None
+            and type(alternate.get("gross_delta")) is int
+            and type(alternate.get("message_fee_scenario_lamports")) is int
+            and alternate["start_mint"]!="So11111111111111111111111111111111111111112"):
+        from arb.m5_signed_start_mint_economics import campaign_source_native_fee_conversion
+        cost,conversion,reason=campaign_source_native_fee_conversion(fixture,
+            start_mint=alternate["start_mint"],source_slot=alternate["source_slot"],
+            fee_lamports=alternate["message_fee_scenario_lamports"],
+            observed_unix=alternate["pricing_clock"]["clock"]["unix_timestamp"],
+            native_pricing_policy=native_pricing_policy)
+        if cost is not None:
+            alternate={**alternate,"source_native_fee_conversion":conversion,
+                "cost_reason":reason,"estimated_message_fee_base_units":cost,
+                "estimated_net_delta":alternate["gross_delta"]-cost}
     return {**alternate,"campaign_native_pricing_policy":native_pricing_policy,
         "ordinary_economic_ranking_allowed":True,
         "sample_parity_evidence_run":46530746687,"protocol_exact_verified":False}

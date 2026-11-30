@@ -1398,9 +1398,11 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     if len(seen)!=len(prior_signatures)+2:
         raise ValueError("contextual economic replay signature coverage differs")
     comparison=compare_campaign_signed_time_models(fixture,receipt,core,model)
+    policy_options=({"native_pricing_policy":model["campaign_native_pricing_policy"]}
+                    if model.get("campaign_native_pricing_policy") is not None else {})
     economics=signed_net_economics(receipt,start_mint=mints[0],source_slot=slot,
-        fixture=fixture,observed_unix=target["clock"]["unix_timestamp"])
-    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
+        fixture=fixture,observed_unix=target["clock"]["unix_timestamp"],**policy_options)
+    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core,**policy_options)
     matched=core["positive_post_balances"][-1]==model["output_base_units"]
     return {"status":"CONTEXTUAL_SIGNED_ECONOMIC_REPLAY_RECHECKED",
         "id":original["id"],"amount":amount,"source_slot":slot,"manifest_sha256":manifest,
@@ -2076,10 +2078,12 @@ def audit_fresh_coverage_results(source_directory,results_directory,audit_direct
             clock=audit_contextual_replay_clock(fixture,packet)
             from arb.m5_source_indicative_route_chain import compare_campaign_signed_time_models
             comparison=compare_campaign_signed_time_models(fixture,packet,core,model)
+            policy_options=({"native_pricing_policy":model["campaign_native_pricing_policy"]}
+                            if model.get("campaign_native_pricing_policy") is not None else {})
             economics=signed_net_economics(packet,start_mint=original["start_mint"],
                 source_slot=original["source_slot"],fixture=fixture,
-                observed_unix=clock["signed_execution_clock"]["unix_timestamp"])
-            sensitivity=signed_priority_fee_sensitivity(fixture,packet,core)
+                observed_unix=clock["signed_execution_clock"]["unix_timestamp"],**policy_options)
+            sensitivity=signed_priority_fee_sensitivity(fixture,packet,core,**policy_options)
             match=core["positive_post_balances"][-1]==model["output_base_units"]
             replay=r["replay"]
             if (replay.get("nonpositive_coverage_control") is not True
@@ -2220,6 +2224,20 @@ def audit_pinned_327_coverage(source_directory,prior_directory,results_directory
         "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+def campaign_native_parity_summary(attempts):
+    """Count extended mode signed evidence separately from modeled net."""
+    expanded=[a for a in attempts if a.get("campaign_native_pricing_policy") is not None]
+    accepted=[a for a in expanded if a.get("status")=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
+    matched=[a for a in accepted if a.get("source_signed_model_reconciliation",{}).get("terminal_delta")==0
+        and a.get("source_signed_model_reconciliation",{}).get(
+            "source_execution_time_comparison",{}).get("all_execution_leg_outputs_match") is True]
+    return {"expanded_mode_attempts":len(expanded),"expanded_mode_signed_rollback_accepted":len(accepted),
+        "expanded_mode_exact_native_parity":len(matched),"expanded_mode_positive_estimated_net_with_parity":sum(
+            type(a.get("economics",{}).get("estimated_net_delta_start_mint_base_units")) is int
+            and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in matched),
+        "net_profit_verified":False,**SAFE}
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False,native_pricing_policy=None):
     import os
@@ -2342,11 +2360,13 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 if seen&(rejected_signatures|prefix_signatures):
                     raise ValueError("economic accepted packet reuses rejected signature")
                 clock = contextual_pricing_clock(f)
+                policy_options=({"native_pricing_policy":candidate["campaign_native_pricing_policy"]}
+                                if candidate.get("campaign_native_pricing_policy") is not None else {})
                 economics = signed_net_economics(receipt,start_mint=r["start_mint"],source_slot=r["source_slot"],
-                    fixture=f,observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
+                    fixture=f,observed_unix=clock["clock"]["unix_timestamp"] if clock else None,**policy_options)
                 reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,recorded)
                 from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
-                sensitivity=signed_priority_fee_sensitivity(f,receipt,audit)
+                sensitivity=signed_priority_fee_sensitivity(f,receipt,audit,**policy_options)
                 attempt.update(status="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED",audit=audit,economics=economics,
                     source_signed_model_reconciliation=reconciliation,
                     priority_fee_sensitivity=sensitivity)
@@ -2364,6 +2384,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         unattempted_positive_candidates=len(ranked)-len(report["attempts"]),
         positive_estimated_net_accepted=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
             and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted))
+    if native_pricing_policy is not None:
+        report["extended_native_parity"]=campaign_native_parity_summary(report["attempts"])
     if len(seen) != 2*len(accepted):
         raise ValueError("economic campaign packet signature coverage mismatch")
     _write(root/"economic-offline-report.json",report)
@@ -2541,9 +2563,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if seen&(rejected_signatures|prefix_signatures):
             raise ValueError("economic accepted packet reuses rejected signature")
         clock=contextual_pricing_clock(f)
+        policy_options=({"native_pricing_policy":candidate["campaign_native_pricing_policy"]}
+                        if candidate.get("campaign_native_pricing_policy") is not None else {})
         economics=signed_net_economics(receipt,start_mint=original["start_mint"],
             source_slot=original["source_slot"],fixture=f,
-            observed_unix=clock["clock"]["unix_timestamp"] if clock else None)
+            observed_unix=clock["clock"]["unix_timestamp"] if clock else None,**policy_options)
         if economics!=attempt.get("economics") or economics.get("net_profit_verified") is not False:
             raise ValueError("economic independently recomputed signed economics differ")
         reconciliation=reconcile_economic_signed_model(f,receipt,audit,candidate,by_id[rid]["size_plan"])
@@ -2554,7 +2578,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise ValueError("economic signed priority sensitivity missing")
         if "priority_fee_sensitivity" in attempt:
             from arb.m5_signed_start_mint_economics import signed_priority_fee_sensitivity
-            sensitivity=signed_priority_fee_sensitivity(f,receipt,audit)
+            sensitivity=signed_priority_fee_sensitivity(f,receipt,audit,**policy_options)
             if sensitivity!=attempt["priority_fee_sensitivity"]:
                 raise ValueError("economic priority sensitivity differs on independent repricing")
         accepted.append({"id":rid,"source_slot":original["source_slot"],
@@ -2597,6 +2621,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         result["capture_journal_audit"]=capture_journal
     if native_pricing_policy is not None:
         result["native_pricing_policy"]=native_pricing_policy
+        summary=campaign_native_parity_summary(attempts)
+        if report.get("extended_native_parity")!=summary:
+            raise ValueError("expanded native signed parity summary differs")
+        result["extended_native_parity"]=summary
     if historical is not None:
         result["historical_source_identity"]=historical
     _write(results/"economic-independent-audit.json",result)
