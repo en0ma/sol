@@ -881,7 +881,15 @@ def dlmm_directional_exhaustion_retries(fixture,error,venues,amount):
         coverage,_=source_directional_mm_coverage(fixture,ctx["failed_instruction_index"])
     except (ValueError,KeyError,TypeError,ArithmeticError):
         return []
-    if not coverage["funded_bins"] or coverage["matching_orders_blocked"]:
+    if coverage["matching_orders_blocked"]:
+        from arb.meteora_dlmm_source_bin_decoder import source_directional_order_capacity
+        try:
+            order=source_directional_order_capacity(fixture,ctx["failed_instruction_index"],amount_in=amount)
+        except (ValueError,KeyError,TypeError,ArithmeticError):
+            return []
+        if order is None or not order["capacity"]["funded_bins"]:
+            return []
+    elif not coverage["funded_bins"]:
         return []
     return [a for a in (amount//10,amount//100,amount//1000) if a>0]
 

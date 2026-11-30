@@ -637,6 +637,153 @@ def source_contextual_mm_prefix_candidates(fixture,evidence,bins,*,amount_in):
         "protocol_exact_verified":False,**SAFE}
 
 
+def order_aware_capacity_boundaries(bins,rates,*,x_to_y,fee_on_input,bin_step,bin_range):
+    """Calculate integer layer input boundaries from an authenticated bin walk.
+
+    MM, processed and open layers round independently. Fee is charged
+    once per bin; no unknown array or nonmatching order is included.
+    """
+    from arb.meteora_dlmm_bin_quote import Q,DEN,matching_order_layers,source_bin_price_from_id
+    from arb.meteora_dlmm_source_fee_decoder import MAX_FEE_NUMERATOR
+    if (not isinstance(bins,list) or not 1<=len(bins)<=560
+            or not isinstance(rates,list) or len(rates)!=len(bins)
+            or type(x_to_y) is not bool or type(fee_on_input) is not bool
+            or type(bin_step) is not int or not 0<bin_step<10000
+            or not isinstance(bin_range,(tuple,list)) or len(bin_range)!=2
+            or any(type(v) is not int for v in bin_range)
+            or not -443636<=bin_range[0]<=bin_range[1]<=443636):
+        raise ValueError("invalid native DLMM order capacity inventory")
+    cumulative=0;output=0;prior=None;rows=[];funded=0;order_bins=0
+    for b,r in zip(bins,rates):
+        if (not isinstance(b,dict) or not isinstance(r,dict)
+                or any(type(b.get(k)) is not int for k in ("bin_id","price_q64","amount_x","amount_y"))
+                or not 0<=b["amount_x"]<2**64 or not 0<=b["amount_y"]<2**64
+                or not 0<=b["price_q64"]<2**128 or r.get("bin_id")!=b["bin_id"]
+                or type(r.get("effective_fee_rate")) is not int
+                or not 0<=r["effective_fee_rate"]<=MAX_FEE_NUMERATOR):
+            raise ValueError("invalid DLMM order capacity bin/rate binding")
+        idx=b["bin_id"]
+        if prior is not None and (idx>=prior if x_to_y else idx<=prior):
+            raise ValueError("DLMM order capacity walk not directional")
+        prior=idx
+        mm=b["amount_y"] if x_to_y else b["amount_x"]
+        processed,opened=matching_order_layers(b,x_to_y)
+        if mm+processed+opened>=2**64:
+            raise ValueError("DLMM order capacity combined output overflows u64")
+        if not mm+processed+opened:
+            continue
+        price=b["price_q64"]
+        if not price:
+            if b["amount_x"] or b["amount_y"] or not bin_range[0]<=idx<=bin_range[1]:
+                raise ValueError("invalid zero-stored-price source order capacity")
+            price=source_bin_price_from_id(idx,bin_step)
+        rate=r["effective_fee_rate"]
+        net=0;bin_output=0
+        funded+=1;order_bins+=int(bool(processed or opened))
+        for layer,available in (("MARKET_MAKER",mm),("PROCESSED_LIMIT_ORDER",processed),
+                                ("OPEN_LIMIT_ORDER",opened)):
+            if not available:
+                continue
+            required=((available*Q+price-1)//price if x_to_y else (available*price+Q-1)//Q)
+            net+=required;bin_output+=available
+            gross=net+(net*rate+DEN-rate-1)//(DEN-rate) if fee_on_input else net
+            rows.append({"bin_id":idx,"layer":layer,"layer_output_capacity":available,
+                "effective_fee_rate":rate,"price_q64":str(price),
+                "cumulative_input_capacity":str(cumulative+gross),
+                "cumulative_gross_output_capacity":str(output+bin_output)})
+        cumulative+=gross;output+=bin_output
+    return {"boundaries":rows,"funded_bins":funded,"matching_order_bins":order_bins,
+            "gross_input_capacity":str(cumulative),"gross_output_capacity":str(output),
+            "protocol_exact_verified":False,**SAFE}
+
+
+def order_aware_size_candidates(bins,rates,*,amount_in,x_to_y,fee_on_input,bin_step,bin_range,protocol_share):
+    """Reprice bounded capacity probes through the existing native quote."""
+    from arb.meteora_dlmm_bin_quote import quote_bins
+    if type(amount_in) is not int or not 0<amount_in<2**64:
+        raise ValueError("invalid DLMM order-aware requested input")
+    coverage=order_aware_capacity_boundaries(bins,rates,x_to_y=x_to_y,fee_on_input=fee_on_input,
+        bin_step=bin_step,bin_range=bin_range)
+    if not coverage["matching_order_bins"]:
+        return {**coverage,"requested_input":amount_in,"candidate_amounts":[],"candidates":[]}
+    enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]} for b,r in zip(bins,rates)]
+    def price(size):
+        try:
+            q=quote_bins(amount_in=size,swap_x_for_y=x_to_y,bins=enriched,total_fee_rate=0,
+                max_bins=len(enriched),fee_on_input=fee_on_input,limit_order_support=True,
+                model_limit_orders=True,protocol_share=protocol_share,
+                source_bin_step=bin_step,source_bin_range=bin_range)
+        except ValueError:
+            return None
+        steps=q["bins_traversed"]
+        if (not steps or q["exact_input_filled"] is not True
+                or any(q.get(k) is not False for k in SAFE)
+                or sum(s["gross_input_base_units"] for s in steps)!=size
+                or sum(s["output_base_units"] for s in steps)!=q["amount_out"]
+                or sum(s["fee_input_base_units"] for s in steps)!=q["fee_input_base_units"]
+                or sum(s["fee_output_base_units"] for s in steps)!=q["fee_output_base_units"]):
+            raise ValueError("DLMM order-aware size candidate continuity differs")
+        return {"amount":size,"output":q["amount_out"],"fee_input":q["fee_input_base_units"],
+                "fee_output":q["fee_output_base_units"],"last_bin_id":steps[-1]["bin_id"],
+                "consumed_bin_ids":[s["bin_id"] for s in steps],
+                "matching_orders_consumed":q.get("limit_order_liquidity_modeled") is True,
+                "protocol_exact_verified":False,**SAFE}
+    requested=price(amount_in)
+    candidates=[];probes=[]
+    if requested is None and amount_in>1:
+        upper=min(amount_in-1,int(coverage["gross_input_capacity"]),2**64-1)
+        boundaries=sorted({int(b["cumulative_input_capacity"]) for b in coverage["boundaries"]
+                           if 0<int(b["cumulative_input_capacity"])<=upper},reverse=True)
+        sizes={upper,upper*3//4,upper//2,upper//4,upper//10,
+               amount_in//10,amount_in//100,amount_in//1000}
+        for boundary in boundaries[:8]:
+            sizes.update((boundary,boundary-1))
+        for size in sorted({n for n in sizes if 0<n<=upper},reverse=True):
+            q=price(size)
+            probes.append({"amount":size,"complete_native_model":q is not None})
+            if q is not None:
+                candidates.append(q)
+            if len(candidates)==3:
+                break
+    return {**coverage,"requested_input":amount_in,"requested_native_model":requested,
+            "probes":probes,"candidate_amounts":[q["amount"] for q in candidates],
+            "candidates":candidates}
+
+
+def source_directional_order_capacity(fixture,leg_index,*,amount_in):
+    """Rebind order-aware capacity to the retained bitmap and source Clock."""
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm import decode
+    from arb.meteora_dlmm_source_fee_decoder import static_parameters,dynamic_fee_rate_by_bin
+    evidence,bins=source_directional_mm_coverage(fixture,leg_index)
+    if evidence["matching_orders_blocked"] is not True or not bins:
+        return None
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        return None
+    raw=base64.b64decode(fixture["accounts"][evidence["pool"]]["data"][0],validate=True)
+    state=decode(raw);static=static_parameters(raw)
+    schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
+        observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
+        visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=evidence["input_is_x"],
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"],
+        **bitmap_gap_fee_options(fixture,evidence["pool"],bins,state["active_id"],
+                                 evidence["verified_empty_arrays"]))
+    if schedule["fee_on_input"] is not evidence["fee_on_input"]:
+        raise ValueError("DLMM source order capacity fee denomination differs")
+    capacity=order_aware_size_candidates(bins,schedule["rates"],amount_in=amount_in,
+        x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],bin_step=state["bin_step"],
+        bin_range=(max(-443636,static["min_bin_id"]),min(443636,static["max_bin_id"])),
+        protocol_share=static["protocol_share"])
+    return {"status":"SOURCE_DLMM_ORDER_AWARE_CAPACITY_RESEARCH_ONLY",
+            "pool":evidence["pool"],"leg_index":leg_index,"source_slot":evidence["source_slot"],
+            "manifest_sha256":evidence["manifest_sha256"],"input_mint":evidence["input_mint"],
+            "pricing_clock":clock,"fee_on_input":evidence["fee_on_input"],
+            "array_indexes":evidence["array_indexes"],"coverage_status":evidence["coverage_status"],
+            "capacity":capacity,"candidate_amounts":capacity["candidate_amounts"],
+            "protocol_exact_verified":False,"net_profit_verified":False,**SAFE}
+
+
 def source_directional_bin_size_plan(fixture, *, amount_in):
     """First-leg fallback when the old active-bin-only plan has no trial."""
     evidence,bins=source_directional_mm_coverage(fixture,0)
@@ -646,9 +793,14 @@ def source_directional_bin_size_plan(fixture, *, amount_in):
     singleton=source_single_output_boundary(fixture,evidence,bins,amount_in=amount_in) if not candidates else None
     prefix=(source_contextual_mm_prefix_candidates(fixture,evidence,bins,amount_in=amount_in)
             if not candidates and singleton is None else None)
+    order_plan=None
+    if not candidates and singleton is None and not (prefix and prefix["candidates"]) and evidence["matching_orders_blocked"]:
+        order_plan=source_directional_order_capacity(fixture,0,amount_in=amount_in)
     return {**evidence,"status":"SOURCE_DLMM_DIRECTIONAL_SIZE_HINT_ONLY",
         "input_base_units":amount_in,"candidate_amounts":[c["amount"] for c in candidates]+
             ([singleton["amount"]] if singleton is not None else [])+
-            ([c["amount"] for c in prefix["candidates"]] if prefix is not None else []),
+            ([c["amount"] for c in prefix["candidates"]] if prefix is not None else [])+
+            (order_plan["candidate_amounts"] if order_plan is not None else []),
         "candidate_fee_endpoint_models":candidates,"single_output_boundary_model":singleton,
-        "contextual_prefix_model":prefix}
+        "contextual_prefix_model":prefix,
+        **({"contextual_order_capacity_model":order_plan} if order_plan is not None else {})}

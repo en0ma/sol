@@ -65,7 +65,7 @@ class RaydiumCrossTickSourceNativeTests(unittest.TestCase):
         state["authenticated_tick_array_starts"]=[0,-120]
         source=[{"tick_index":0,"liquidity_net":0,
                  "liquidity_gross":10_000_000_000},
-                {"tick_index":-121,"liquidity_net":0,
+                {"tick_index":-120,"liquidity_net":0,
                  "liquidity_gross":10_000_000_000}]
         with self.assertRaisesRegex(ValueError,"unobserved gap"):
             quote_across_initialized_ticks(state,"mint0",100_000_000,

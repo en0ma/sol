@@ -162,3 +162,30 @@ class DirectionalCapacitySizingTests(unittest.TestCase):
             directional_mm_capacity([{**bins[0],"amount_x":True}],x_to_y=False,limit_order_support=False)
 
 if __name__=="__main__":unittest.main()
+
+
+class OrderAwareCapacityTests(unittest.TestCase):
+    def test_per_layer_integer_capacity_and_source_repricing(self):
+        from arb.meteora_dlmm_source_bin_decoder import order_aware_size_candidates
+        q=1<<64
+        bins=[{"bin_id":0,"price_q64":3*q,"amount_x":0,"amount_y":5,
+            "open_order_amount":7,"processed_order_remaining_amount":4,"limit_order_ask_side":0}]
+        rates=[{"bin_id":0,"effective_fee_rate":100000000}]
+        result=order_aware_size_candidates(bins,rates,amount_in=100,x_to_y=True,
+            fee_on_input=True,bin_step=1,bin_range=(-10,10),protocol_share=1000)
+        self.assertEqual([b["cumulative_input_capacity"] for b in result["boundaries"]],["3","5","8"])
+        self.assertEqual(result["gross_input_capacity"],"8")
+        self.assertEqual(result["candidate_amounts"][0],8)
+        self.assertEqual(result["candidates"][0]["output"],16)
+        self.assertTrue(result["candidates"][0]["matching_orders_consumed"])
+        self.assertFalse(result["protocol_exact_verified"])
+        self.assertEqual(order_aware_size_candidates(bins,rates,amount_in=8,x_to_y=True,
+            fee_on_input=True,bin_step=1,bin_range=(-10,10),protocol_share=1000)["candidate_amounts"],[])
+    def test_no_matching_direction_is_not_order_capacity(self):
+        from arb.meteora_dlmm_source_bin_decoder import order_aware_capacity_boundaries
+        bins=[{"bin_id":0,"price_q64":1<<64,"amount_x":0,"amount_y":0,
+            "open_order_amount":7,"processed_order_remaining_amount":4,"limit_order_ask_side":1}]
+        r=order_aware_capacity_boundaries(bins,[{"bin_id":0,"effective_fee_rate":0}],
+            x_to_y=True,fee_on_input=True,bin_step=1,bin_range=(-10,10))
+        self.assertEqual(r["gross_input_capacity"],"0")
+        self.assertEqual(r["matching_order_bins"],0)

@@ -464,6 +464,7 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
     timestamp=clock["clock"]["unix_timestamp"]
     samples=[];candidates=[];prefix_candidates=[]
     capacity=None
+    order_capacity=None
     divisors=(10,100,1000,10000)
     if failed_venue=="meteora_dlmm":
         from arb.meteora_dlmm_source_bin_decoder import source_directional_mm_coverage
@@ -476,8 +477,15 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
             raise ValueError("later-leg DLMM capacity source binding differs")
         # No invented depth. Even a complete smaller-route model must not
         # override a known empty/matching-order-blocked captured MM window.
-        divisors=(2,3,5,10,30,100,300,1000,3000,10000) if (
-            capacity["funded_bins"]>0 and not capacity["matching_orders_blocked"]) else ()
+        if capacity["matching_orders_blocked"]:
+            from arb.meteora_dlmm_source_bin_decoder import source_directional_order_capacity
+            order_capacity=source_directional_order_capacity(fixture,failed_leg,amount_in=amount_in)
+        has_depth=(capacity["funded_bins"]>0 and not capacity["matching_orders_blocked"])
+        if order_capacity is not None:
+            if any(order_capacity.get(k)!=capacity.get(k) for k in ("pool","source_slot","manifest_sha256","input_mint")):
+                raise ValueError("later-leg order capacity source identity differs")
+            has_depth=order_capacity["capacity"]["funded_bins"]>0
+        divisors=(2,3,5,10,30,100,300,1000,3000,10000) if has_depth else ()
     probes=list(dict.fromkeys(amount_in//f for f in divisors))
     # A funded singleton may require just one net input unit. Dividing a
     # 100k control by powers of ten stops at 10, missing that discontinuity.
@@ -543,6 +551,7 @@ def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="me
                      else "SOURCE_DLMM_LATER_LEG_CAPACITY_SIZE_HINT_ONLY",
         **({"directional_capacity":capacity,"singleton_micro_input_grid":micro_probes}
            if capacity is not None else {}),
+        **({"directional_order_capacity":order_capacity} if order_capacity is not None else {}),
         "pool":pools[failed_leg],"failed_leg_index":failed_leg,
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],
