@@ -279,7 +279,7 @@ def positive_peak_proposal(samples,upper):
     """
     amounts=[s["amount"] for s in samples]
     if (type(upper) is not int or not 0<=upper<2**64 or not amounts
-            or len(amounts)>46 or amounts!=sorted(set(amounts))
+            or len(amounts)>52 or amounts!=sorted(set(amounts))
             or any(type(a) is not int or not 0<a<2**64 for a in amounts)):
         raise ValueError("invalid positive economic neighborhood")
     best=best_positive_sample(samples)
@@ -326,9 +326,9 @@ def merge_economic_sample_plans(base,refined):
 def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
                        capacity_refinement=False):
     """Reuse only decoded source rows; all amounts still use native models."""
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
     if (type(optimize_positive) is not bool or (type(capacity_refinement) is not bool
-            and capacity_refinement!=DUST_CAPACITY_REFINEMENT_POLICY)):
+            and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY))):
         raise ValueError("explicit economic refinement policies required")
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
     with fixture_decode_scope(fixture):
@@ -362,8 +362,8 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*amounts}),
                 retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY
-    if capacity_refinement==DUST_CAPACITY_REFINEMENT_POLICY:
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
+    if capacity_refinement in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY):
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         dust=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy)
@@ -372,6 +372,17 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
         if dust["additional_amounts"]:
             refined=primary_economic_size_plan(fixture,amount_in=BASE,
                 amounts=sorted({BASE,*dust["additional_amounts"]}),retain_blocked_prefix=True,**options)
+            plan=merge_economic_sample_plans(plan,refined)
+    if capacity_refinement==RANGE_CAPACITY_REFINEMENT_POLICY:
+        from arb.m5_source_indicative_route_chain import source_native_dust_refinement
+        ranges=source_native_dust_refinement(fixture,plan["samples"],
+            upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
+            range_only=True)
+        if ranges["eligible_blocked_legs"]:
+            meta["native_range_refinement"]=ranges
+        if ranges["additional_amounts"]:
+            refined=primary_economic_size_plan(fixture,amount_in=BASE,
+                amounts=sorted({BASE,*ranges["additional_amounts"]}),retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
     rounds=[]
     if optimize_positive:
@@ -385,7 +396,7 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             rounds.append(proposal)
     if rounds:
         meta["positive_peak_rounds"]=rounds
-    return plan,meta if extras or rounds or "dlmm_capacity_refinement" in meta or "native_dust_refinement" in meta else None
+    return plan,meta if extras or rounds or "dlmm_capacity_refinement" in meta or "native_dust_refinement" in meta or "native_range_refinement" in meta else None
 
 
 def economic_fee_acquisition_research(fixture,plan):
@@ -496,7 +507,7 @@ def validate_refined_grid(row,base_grid):
         expected["dlmm_capacity_refinement"]=capacity
     dust=meta.get("native_dust_refinement")
     if dust is not None:
-        from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY
+        from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
         amounts=dust.get("additional_amounts");legs=dust.get("legs")
         if (dust.get("policy")!=DUST_CAPACITY_REFINEMENT_POLICY
                 or dust.get("source_slot")!=row["source_slot"]
@@ -512,6 +523,24 @@ def validate_refined_grid(row,base_grid):
             raise ValueError("native dust measured grid coverage differs")
         known.update(amounts)
         expected["native_dust_refinement"]=dust
+    ranges=meta.get("native_range_refinement")
+    if ranges is not None:
+        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
+        amounts=ranges.get("additional_amounts");legs=ranges.get("legs")
+        if (ranges.get("policy")!=RANGE_CAPACITY_REFINEMENT_POLICY
+                or ranges.get("source_slot")!=row["source_slot"]
+                or ranges.get("manifest_sha256")!=row["manifest_sha256"]
+                or ranges.get("pricing_clock")!=plan["pricing_clock"]
+                or ranges.get("upper_start_input")!=row["size_grid"]["additional_size_bound_base_units"]
+                or any(ranges.get(k) is not False for k in (*SAFE,"interpolated_prices_used","net_profit_verified"))
+                or not isinstance(amounts,list) or len(amounts)>6 or amounts!=sorted(set(amounts))
+                or any(type(n) is not int or not 0<n<=ranges["upper_start_input"] or n in known for n in amounts)
+                or not isinstance(legs,list) or len(legs)>2):
+            raise ValueError("native range refinement metadata differs")
+        if sorted(m["amount"] for leg in legs for m in leg.get("selected_amounts",[]))!=amounts:
+            raise ValueError("native range measured grid coverage differs")
+        known.update(amounts)
+        expected["native_range_refinement"]=ranges
     for proposal in rounds:
         prior=[s for s in samples if s["amount"] in known]
         if (not isinstance(proposal,dict) or len(prior)!=len(known)
@@ -520,7 +549,7 @@ def validate_refined_grid(row,base_grid):
         known.update(proposal["additional_amounts"])
     if rounds:
         expected["positive_peak_rounds"]=rounds
-    if meta!=expected or (not expected["additional_amounts"] and not rounds and capacity is None and dust is None):
+    if meta!=expected or (not expected["additional_amounts"] and not rounds and capacity is None and dust is None and ranges is None):
         raise ValueError("economic refinement selection differs")
     return sorted(known)
 
@@ -2707,8 +2736,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False):
     import os
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY
-    if ((type(capacity_refinement) is not bool and capacity_refinement!=DUST_CAPACITY_REFINEMENT_POLICY)
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
+    if ((type(capacity_refinement) is not bool and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY))
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or (historical_baseline and (native_pricing_policy is not None or capacity_refinement))):
         raise ValueError("invalid fresh economic pricing policy")
@@ -2770,8 +2799,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             report["native_pricing_policy"]=native_pricing_policy
         if capacity_refinement:
             from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
-            report["capacity_refinement_policy"]=(DUST_CAPACITY_REFINEMENT_POLICY
-                if capacity_refinement==DUST_CAPACITY_REFINEMENT_POLICY else DLMM_CAPACITY_REFINEMENT_POLICY)
+            report["capacity_refinement_policy"]=(DLMM_CAPACITY_REFINEMENT_POLICY
+                if capacity_refinement is True else capacity_refinement)
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if historical is not None:
         report["historical_source_identity"]=historical
@@ -2908,11 +2937,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     native_pricing_policy=report.get("native_pricing_policy")
     from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
     capacity_policy=report.get("capacity_refinement_policy")
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY
-    if capacity_policy not in (None,DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY) or (historical is not None and capacity_policy is not None):
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
+    if capacity_policy not in (None,DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY) or (historical is not None and capacity_policy is not None):
         raise ValueError("invalid audited DLMM capacity refinement policy")
-    capacity_refinement=(DUST_CAPACITY_REFINEMENT_POLICY if capacity_policy==DUST_CAPACITY_REFINEMENT_POLICY
-                         else capacity_policy is not None)
+    capacity_refinement=(capacity_policy if capacity_policy in
+        (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY) else capacity_policy is not None)
     if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY) or (
             historical is not None and native_pricing_policy is not None):
         raise ValueError("invalid audited economic native pricing policy")
