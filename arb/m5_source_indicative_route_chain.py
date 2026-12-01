@@ -711,6 +711,190 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
     return result
 
 
+
+DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2"
+DUST_REASONS={
+    "raydium_cpmm":("no swap output","fee exceeds swap input"),
+    "raydium_amm_v4":("AMM v4 native quote dust/empty pool","AMM v4 rounded swap fee leaves no output"),
+    "orca":("dust at tick crossing","dust output","input consumed by fees","all adaptive exact input consumed by fees"),
+    "raydium_clmm":("CLMM input entirely exhausted by swap fees","CLMM zero price movement or unverified tick crossing"),
+}
+
+
+def native_dust_probe_amounts(observed,upper):
+    """Bounded integers, not an inferred price or minimum fill."""
+    if (type(observed) is not int or type(upper) is not int
+            or not 0<observed<=upper<2**64):
+        raise ValueError("invalid native dust probe bounds")
+    return sorted({min(upper,observed*f) for f in (2,4,16,64,256,1024)
+                   if min(upper,observed*f)>observed})
+
+
+def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=None):
+    """Reprice native dust failures on the retained Clock, then the full route.
+
+    CPMM's existing integer inverse model provides direct per-leg targets.
+    Other supported venues provide measured nonzero-output probes using their
+    existing quote adapters. No interpolation or monotonic route assumption.
+    Preserve all original samples; only complete native chains add candidates.
+    """
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (type(upper) is not int or not 0<=upper<2**64
+            or not isinstance(samples,list) or not 1<=len(samples)<=30
+            or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
+            or any(fixture.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid native dust refinement request")
+    existing=[s["amount"] for s in samples]
+    if existing!=sorted(set(existing)) or any(type(a) is not int or not 0<a<2**64 for a in existing):
+        raise ValueError("native dust refinement original grid differs")
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"];mints=fixture["route_mints"]
+    slot=fixture["state_accounts_observed_slot"];manifest=fixture["state_account_manifest_sha256"]
+    groups={}
+    for sample in samples:
+        prefix=sample.get("blocked_native_prefix")
+        if not isinstance(prefix,dict):
+            continue
+        venue=prefix.get("blocked_venue")
+        if prefix.get("native_reason") not in DUST_REASONS.get(venue,()):
+            continue
+        i=prefix.get("completed_legs")
+        if (sample.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+                or type(i) is not int or not 0<=i<len(venues) or venues[i]!=venue
+                or prefix.get("blocked_pool")!=pools[i] or prefix.get("blocked_leg_input_mint")!=mints[i]
+                or type(prefix.get("blocked_leg_input")) is not int
+                or not 0<prefix["blocked_leg_input"]<2**64
+                or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
+            raise ValueError("native dust blocked sample source identity differs")
+        groups.setdefault(i,[]).append((sample["amount"],prefix["blocked_leg_input"]))
+    clock=contextual_pricing_clock(fixture)
+    result={"policy":DUST_CAPACITY_REFINEMENT_POLICY,"source_slot":slot,"manifest_sha256":manifest,
+        "pricing_clock":clock,"upper_start_input":upper,"eligible_blocked_legs":sorted(groups),
+        "legs":[],"additional_amounts":[],"interpolated_prices_used":False,
+        "net_profit_verified":False,**SAFE}
+    if clock is None or upper<2 or not groups:
+        return result
+    unix=clock["clock"]["unix_timestamp"];clock_slot=clock["clock"]["slot"]
+    rows=extract_pool_states(fixture)
+    if len(rows)!=len(venues):
+        raise ValueError("native dust route pool inventory differs")
+    cache={};chosen=set()
+    def chain(amount):
+        if amount in cache:
+            return cache[amount]
+        try:
+            c=research_chain(fixture,amount_in=amount,observed_unix=unix,
+                pricing_clock_slot=clock_slot,allow_modeled_dlmm=True,allow_modeled_pumpswap=True,
+                allow_non_wsol_flat_pumpswap=native_pricing_policy==FRESH_PUMP_FLAT_NATIVE_POLICY)
+        except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+            cache[amount]=None
+            return None
+        if any(c.get(k) is not False for k in (*SAFE,"net_profit_verified","signed_simulation_verified")):
+            raise ValueError("unsafe native dust chain")
+        trace=c.get("quoted_legs")
+        if not isinstance(trace,list) or len(trace)>len(venues):
+            raise ValueError("native dust trace inventory differs")
+        current=amount
+        for j,leg in enumerate(trace):
+            out=leg.get("output_base_units")
+            if (leg.get("index")!=j or leg.get("pool")!=pools[j] or leg.get("venue")!=venues[j]
+                    or leg.get("source_slot")!=slot or leg.get("input_base_units")!=current
+                    or type(out) is not int or not 0<out<2**64):
+                raise ValueError("native dust chain continuity differs")
+            current=out
+        complete=c.get("status") in ("SOURCE_BOUND_MODELED_CHAIN_NOT_EXECUTION_VERIFIED",
+                                      "SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED")
+        if complete and (len(trace)!=len(venues) or c.get("output_base_units")!=current
+                or c.get("gross_delta_start_mint_base_units")!=current-amount):
+            raise ValueError("native dust chain terminal differs")
+        cache[amount]=(trace,current if complete else None)
+        return cache[amount]
+    for i in sorted(groups,key=lambda j:(-len(groups[j]),j))[:2]:
+        venue=venues[i];source_row=rows[i]
+        if (source_row["venue"]!=venue or source_row["address"]!=pools[i]
+                or source_row["snapshot_slot"]!=slot):
+            raise ValueError("native dust leg source differs")
+        # For later legs the observed input is in a different mint. Never
+        # impose a start-mint bound directly on that amount.
+        low=min(v for _,v in groups[i]);high=max(v for _,v in groups[i])
+        leg_upper=upper if i==0 else min(2**64-1,high*1024)
+        row={"leg_index":i,"venue":venue,"pool":pools[i],"observed_leg_inputs":sorted({v for _,v in groups[i]}),
+             "native_probes":[],"target_searches":[],"selected_amounts":[]}
+        result["legs"].append(row)
+        if leg_upper<=low:
+            continue
+        proposed=set(native_dust_probe_amounts(low,leg_upper))
+        if high<leg_upper:
+            proposed.update(native_dust_probe_amounts(high,leg_upper))
+        if venue=="raydium_cpmm":
+            from arb.fixture_config_quote_projection import source_cpmm_output_boundaries
+            try:
+                boundaries=source_cpmm_output_boundaries(fixture,leg_index=i,observed_unix=unix,
+                    targets=(1,16,128),maximum_input=leg_upper)
+            except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                boundaries=None
+            if boundaries is not None:
+                if (boundaries.get("pool")!=pools[i] or boundaries.get("source_slot")!=slot
+                        or boundaries.get("manifest_sha256")!=manifest or boundaries.get("leg_index")!=i
+                        or boundaries.get("input_mint")!=mints[i] or boundaries.get("output_mint")!=mints[i+1]
+                        or any(boundaries.get(k) is not False for k in (*SAFE,"protocol_exact_verified"))):
+                    raise ValueError("native CPMM dust boundary identity differs")
+                row["cpmm_boundaries"]=boundaries
+                proposed.update(boundaries["candidate_amounts"])
+        # At most three actual positive per-leg measurements, sampled in
+        # ascending integer order. No assumed minimum or exact executable size.
+        targets=[]
+        for amount in sorted(proposed):
+            if type(amount) is not int or not 0<amount<=leg_upper:
+                raise ValueError("invalid native dust target input")
+            try:
+                quote=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=unix)
+                status,out,modeled=source_model_output(fixture,source_row,i,amount,unix,quote)
+            except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                row["native_probes"].append({"input":amount,"output":None,"status":"NATIVE_PROBE_BLOCKED"})
+                continue
+            if (quote.get("pool") not in (None,pools[i]) or quote.get("venue") not in (None,venue)
+                    or quote.get("source_slot")!=slot):
+                raise ValueError("native dust probe quote identity differs")
+            if status!="SOURCE_BOUND_INDICATIVE" or modeled or type(out) is not int or not 0<out<2**64:
+                row["native_probes"].append({"input":amount,"output":None,"status":"NATIVE_PROBE_BLOCKED"})
+                continue
+            row["native_probes"].append({"input":amount,"output":out,"status":"SOURCE_NATIVE_LEG_MODELED"})
+            targets.append(amount)
+            if len(targets)==3:
+                break
+        for target in targets:
+            if i==0:
+                candidates=[target]
+            else:
+                def measure(amount):
+                    obs=chain(amount)
+                    return obs[0][i-1]["output_base_units"] if obs is not None and len(obs[0])>=i else None
+                seeds=sorted({1,upper,*[a for a in existing if a<=upper]})
+                search=bounded_native_prefix_target_probes(seeds,target=target,upper=upper,
+                    measure=measure,max_probes=8,probe_unknown_edges=True)
+                row["target_searches"].append(search)
+                measured=[o for o in search["observations"] if o["leg_input"] is not None
+                    and o["start_input"] not in existing and o["start_input"] not in chosen]
+                measured.sort(key=lambda o:(abs(o["leg_input"]-target),o["start_input"]))
+                candidates=[o["start_input"] for o in measured[:3]]
+            for amount in candidates:
+                if amount in existing or amount in chosen or not 0<amount<=upper:
+                    continue
+                obs=chain(amount)
+                if obs is None or obs[1] is None:
+                    continue
+                trace,terminal=obs
+                chosen.add(amount)
+                row["selected_amounts"].append({"amount":amount,"target_leg_input":target,
+                    "measured_leg_input":trace[i]["input_base_units"],
+                    "measured_leg_output":trace[i]["output_base_units"],"native_terminal":terminal,**SAFE})
+                break
+    result["additional_amounts"]=sorted(chosen)
+    return result
+
+
 def source_range_route_size_plan(fixture,*,amount_in,failed_leg,failed_venue="meteora_damm_v2"):
     """Reprice the whole closed route for a later-leg native capacity rejection.
 

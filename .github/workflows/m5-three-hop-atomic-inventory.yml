@@ -654,7 +654,7 @@ jobs:
           from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
           report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900,
                          primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
-                         capacity_refinement=True)
+                         capacity_refinement="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2")
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
           PY

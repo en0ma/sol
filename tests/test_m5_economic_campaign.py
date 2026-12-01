@@ -945,3 +945,13 @@ class Archived331ReplayPartitionTests(unittest.TestCase):
                     {"packet_signatures":invalid})})
         with self.assertRaises(ValueError):
             reserve_replay_partition(originals,{"EC-00032":pairs["EC-00032"]})
+
+
+class NativeDustProbeTests(unittest.TestCase):
+    def test_bounded_integer_probes(self):
+        from arb.m5_source_indicative_route_chain import native_dust_probe_amounts
+        self.assertEqual(native_dust_probe_amounts(2,35),[4,8,32,35])
+        self.assertEqual(native_dust_probe_amounts(10,10),[])
+        self.assertEqual(native_dust_probe_amounts(2**64-2,2**64-1),[2**64-1])
+        for a,b in ((0,10),(10,9),(True,10),(1,2**64)):
+            with self.assertRaises(ValueError):native_dust_probe_amounts(a,b)
