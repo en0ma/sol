@@ -1978,27 +1978,55 @@ def audit_experimental_pump_flat_controls(source_directory,results_directory,aud
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
-def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory):
+def archived_capacity_inputs(source_directory,results_directory,audit_directory,*,baseline_run):
+    """Resolve only digest-pinned historical inputs, never a fresh source."""
+    if baseline_run==PUMP_FLAT_329_PINNED_RUN:
+        originals,report,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+        return originals,report,prior,PUMP_FLAT_329_DIGESTS
+    from arb.m5_primary_331_replay import RUN,SOURCE_HASH,REPORT_HASH,AUDIT_HASH
+    if baseline_run!=RUN:
+        raise ValueError("unknown archived native capacity baseline")
+    digests={"economic-source-inventory.json":SOURCE_HASH,
+        "economic-offline-report.json":REPORT_HASH,"economic-independent-audit.json":AUDIT_HASH}
+    for root,name in zip((source_directory,results_directory,audit_directory),digests):
+        if hashlib.sha256((Path(root)/name).read_bytes()).hexdigest()!=digests[name]:
+            raise ValueError("archived #331 native capacity source digest differs: "+name)
+    originals,binding,report,prior=fresh_coverage_inputs(source_directory,results_directory,audit_directory)
+    if len(originals)!=215 or len(prior)!=4 or binding["original_distinct_packets"]!=4:
+        raise ValueError("archived #331 native capacity population differs")
+    return originals,report,prior,digests
+
+
+def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN):
     """Replay only archived DLMM-blocked rows, retaining original grid coverage.
 
     This uses the same fresh grid refinement, source-byte decoder and rank
     as the live-source research pipeline. Historical result bytes are
     unchanged; newly observed complete samples are an isolated experiment.
     """
-    from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
-    originals,report,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    from arb.m5_source_indicative_route_chain import (
+        DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS)
+    originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
+        baseline_run=baseline_run)
+    dust_mode=baseline_run!=PUMP_FLAT_329_PINNED_RUN
+    native_policy=report.get("native_pricing_policy") if dust_mode else None
     rows=[];recovered=[];blocked_samples=0
     for old in report["pricing_rows"]:
         old_plan=old.get("size_plan")
-        blocked=[s for s in (old_plan or {}).get("samples",[])
-            if (s.get("blocked_native_prefix") or {}).get("blocked_venue")=="meteora_dlmm"]
+        def eligible(sample):
+            prefix=sample.get("blocked_native_prefix") or {}
+            venue=prefix.get("blocked_venue")
+            return (prefix.get("native_reason") in DUST_REASONS.get(venue,()) if dust_mode
+                    else venue=="meteora_dlmm")
+        blocked=[s for s in (old_plan or {}).get("samples",[]) if eligible(s)]
         if not blocked:
             continue
         blocked_samples+=len(blocked)
         original=originals[old["id"]]
         f=_fixture(Path(source_directory),original)
         grid=source_size_grid(f)
-        plan,meta=economic_size_plan(f,grid,optimize_positive=True,capacity_refinement=True)
+        plan,meta=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
+            capacity_refinement=DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True)
         old_by_size={s["amount"]:s for s in old_plan["samples"]}
         for sample in plan["samples"]:
             if sample["amount"] in old_by_size and sample!=old_by_size[sample["amount"]]:
@@ -2006,7 +2034,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         row={**original,"size_grid":grid,"size_plan":plan,"net_profit_verified":False,
              **({"size_refinement":meta} if meta is not None else {})}
         rows.append(row)
-        capacity=(meta or {}).get("dlmm_capacity_refinement") or {}
+        capacity=(meta or {}).get("native_dust_refinement" if dust_mode else "dlmm_capacity_refinement") or {}
         amounts=set(capacity.get("additional_amounts",[]))
         for sample in plan["samples"]:
             if sample["amount"] not in amounts:
@@ -2019,7 +2047,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 "start_mint":original["start_mint"],"source_slot":original["source_slot"],
                 "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
                 "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
-                "estimated_net":sample["estimated_net"],"original_route_complete":any(
+                "estimated_net":sample["estimated_net"],
+                **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
+                   if sample.get("campaign_native_pricing_policy") is not None else {}),
+                "original_route_complete":any(
                     s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in old_plan["samples"]),
                 "net_profit_verified":False,**SAFE})
     ranked=rank_positive(rows)
@@ -2039,8 +2070,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
-        "policy":DLMM_CAPACITY_REFINEMENT_POLICY,"baseline_run":PUMP_FLAT_329_PINNED_RUN,
-        "baseline_artifact_digests":PUMP_FLAT_329_DIGESTS,"original_packets":sorted(prior),
+        "policy":DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY,
+        "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
         "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
         "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
         "previously_unpriced_routes_recovered":len({r["id"] for r in recovered if not r["original_route_complete"]}),
@@ -2050,9 +2081,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
 
 
 def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
-    originals,_,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
+    originals,_,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
+        baseline_run=plan.get("baseline_run"))
     if (plan.get("original_packets")!=sorted(prior)
-            or plan.get("baseline_artifact_digests")!=PUMP_FLAT_329_DIGESTS
+            or plan.get("baseline_artifact_digests")!=digests
             or any(plan.get(k) is not False for k in (*SAFE,"fresh_source_capture","net_profit_verified"))):
         raise ValueError("DLMM archive control baseline differs")
     matches=[s for s in plan["selected"] if s["control"]==control]
@@ -2060,9 +2092,11 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
         raise ValueError("DLMM archive control selection differs")
     selected=matches[0];original=originals[selected["id"]]
     fixture=_fixture(Path(source_directory),original)
-    from arb.m5_source_indicative_route_chain import contextual_economic_model
-    model=contextual_economic_model(fixture,amount_in=selected["amount"])
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
+        native_pricing_policy=selected.get("campaign_native_pricing_policy"))
     if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("campaign_native_pricing_policy")!=selected.get("campaign_native_pricing_policy")
             or model.get("source_slot")!=selected["source_slot"]
             or model.get("manifest_sha256")!=selected["manifest_sha256"]
             or model.get("output_base_units")!=selected["output"]
@@ -2079,7 +2113,7 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
 def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prior):
     from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
     from arb.dlmm_offline_clock import audit_contextual_replay_clock
-    from arb.m5_source_indicative_route_chain import compare_signed_time_models
+    from arb.m5_source_indicative_route_chain import compare_campaign_signed_time_models
     from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
     amount=selected["amount"];seen=set(prior)
     if receipt.get("status")=="SIGNED_PREFIX_REJECTED_NOT_ATOMIC_ACCEPTANCE":
@@ -2096,10 +2130,12 @@ def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prio
     if len(seen)!=len(prior)+2:
         raise ValueError("DLMM archive control packet coverage differs")
     clock=audit_contextual_replay_clock(fixture,receipt)
-    comparison=compare_signed_time_models(fixture,receipt,core,model)
+    comparison=compare_campaign_signed_time_models(fixture,receipt,core,model)
+    policy_options=({"native_pricing_policy":model["campaign_native_pricing_policy"]}
+                    if model.get("campaign_native_pricing_policy") is not None else {})
     costs=signed_net_economics(receipt,start_mint=original["start_mint"],source_slot=original["source_slot"],
-        fixture=fixture,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"])
-    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
+        fixture=fixture,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"],**policy_options)
+    sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core,**policy_options)
     return {"status":"INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED","new_packets":sorted(seen-set(prior)),
         "core":core,"clock":clock,"comparison":comparison,"economics":costs,"priority_sensitivity":sensitivity,
         "source_terminal_matches":core["positive_post_balances"][-1]==model["output_base_units"],
@@ -2139,7 +2175,8 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
 
 
 def audit_archived_dlmm_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
-    rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory)
+    rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
+        baseline_run=plan.get("baseline_run"))
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)
