@@ -31,6 +31,8 @@ def _restricted_dlmm_states(fixture):
         record=accounts.get(pool)
         if not isinstance(record,dict) or record.get("owner")!=PROGRAM:
             raise ValueError("source DLMM owner missing or mismatched")
+        if record.get("executable") is True:
+            raise ValueError("source DLMM pool data cannot be executable")
         raw=base64.b64decode(record["data"][0],validate=True)
         state=decode(raw)
         if state["pair_type"] not in (1,2):

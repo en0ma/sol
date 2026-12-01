@@ -247,7 +247,8 @@ class EconomicCampaignTests(unittest.TestCase):
         target={"clock":{"slot":100,"unix_timestamp":42},"source_slot":99,**SAFE}
         with patch("arb.dlmm_offline_clock.contextual_replay_target",return_value=target),patch(
                 "arb.dlmm_offline_clock.audit_contextual_replay_clock",
-                return_value={"source_pricing_clock":target}) as audit:
+                return_value={"source_pricing_clock":target}) as audit,patch(
+                "arb.dlmm_offline_clock.contextual_dlmm_activation_requirements",return_value=[]):
             f={}
             forward=economic_clock_selection(f,{"slot":99,"unix_timestamp":100})
             self.assertTrue(forward["use_contextual_replay"])
@@ -261,6 +262,36 @@ class EconomicCampaignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"selection differs"):
                 verify_economic_clock_selection(f,{"clock_selection":{**ahead,"use_contextual_replay":True}},{})
     
+
+    def test_nonaligned_timestamp_control_rechecks_retained_and_actual_clock(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import economic_clock_selection,verify_economic_clock_selection
+        target={"clock":{"slot":100,"unix_timestamp":42},"source_slot":99,**SAFE}
+        requirement=[{"pool":"D","activation_type":1,"activation_point":40}]
+        actual={"slot":101,"unix_timestamp":43}
+        with patch("arb.dlmm_offline_clock.contextual_replay_target",return_value=target),patch(
+                "arb.dlmm_offline_clock.contextual_dlmm_activation_requirements",return_value=requirement):
+            claim=economic_clock_selection({},actual)
+            alignment={"status":"TIMESTAMP_ACTIVATED_DLMM_ACTUAL_CLOCK_RECHECKED",
+                "source_pricing_clock":target,"offline_before":actual,"offline_after":actual,
+                "requirements":requirement,"source_clock_timestamp_parity_claimed":False,**SAFE}
+            attempt={"clock_selection":claim,"offline_clock_alignment":alignment}
+            receipt={"recorded_n_leg_audit_evidence":{"positive_execution_clock_before":actual,
+                "positive_execution_clock_after":actual}}
+            self.assertEqual(verify_economic_clock_selection({},attempt,receipt),claim)
+            with self.assertRaisesRegex(ValueError,"nonaligned evidence differs"):
+                verify_economic_clock_selection({},{"clock_selection":claim},receipt)
+            before_activation={"slot":101,"unix_timestamp":39}
+            bad={"recorded_n_leg_audit_evidence":{"positive_execution_clock_before":before_activation,
+                "positive_execution_clock_after":before_activation}}
+            with self.assertRaisesRegex(ValueError,"predates activation"):
+                verify_economic_clock_selection({},attempt,bad)
+            changed={"slot":102,"unix_timestamp":43}
+            bad={"recorded_n_leg_audit_evidence":{"positive_execution_clock_before":changed,
+                "positive_execution_clock_after":changed}}
+            with self.assertRaisesRegex(ValueError,"changed after selection"):
+                verify_economic_clock_selection({},attempt,bad)
+
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):
