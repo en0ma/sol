@@ -2045,6 +2045,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     native_policy=report.get("native_pricing_policy") if dust_mode else None
     rows=[];recovered=[];blocked_samples=0
     blocked_by_venue=defaultdict(int)
+    dlmm_blockers=defaultdict(int)
+    dlmm_observations=[]
     for old in report["pricing_rows"]:
         old_plan=old.get("size_plan")
         def eligible(sample):
@@ -2063,6 +2065,38 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 blocked_by_venue[sample["blocked_native_prefix"]["blocked_venue"]]+=1
         original=originals[old["id"]]
         f=_fixture(Path(source_directory),original)
+        if extended_range:
+            from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+            from arb.fixture_all_venue_signed_quotes import quote_leg
+            from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+            clock=contextual_pricing_clock(f)
+            if clock is None or old_plan.get("pricing_clock")!=clock:
+                raise ValueError("extended native blocker source Clock differs")
+            with fixture_decode_scope(f):
+                for sample in blocked:
+                    prefix=sample["blocked_native_prefix"]
+                    if prefix["blocked_venue"]!="meteora_dlmm":
+                        continue
+                    index=prefix["completed_legs"];amount=prefix["blocked_leg_input"]
+                    q=quote_leg(f,leg_index=index,amount_in=amount,
+                        observed_unix=clock["clock"]["unix_timestamp"],
+                        pricing_clock_slot=clock["clock"]["slot"])
+                    if (q.get("pool")!=prefix["blocked_pool"] or q.get("venue")!="meteora_dlmm"
+                            or q.get("source_slot")!=original["source_slot"]
+                            or any(q.get(k) is not False for k in SAFE)):
+                        raise ValueError("archived DLMM blocker quote identity differs")
+                    envelope=q.get("native_fee_envelope") or {}
+                    effective=envelope.get("source_derived_dynamic_fee_quote") or {}
+                    if type(effective.get("amount_out")) is int:
+                        raise ValueError("archived blocked DLMM leg now has complete native output")
+                    reason=effective.get("reason") or envelope.get("status") or q.get("reason")
+                    if not isinstance(reason,str) or not reason:
+                        raise ValueError("missing underlying archived DLMM native blocker")
+                    dlmm_blockers[reason]+=1
+                    dlmm_observations.append({"id":old["id"],"start_input":sample["amount"],
+                        "leg_index":index,"leg_input":amount,"pool":prefix["blocked_pool"],
+                        "source_slot":original["source_slot"],"manifest_sha256":original["manifest_sha256"],
+                        "reason":reason,**SAFE})
         grid=source_size_grid(f)
         plan,meta=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
             capacity_refinement=(RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
@@ -2123,6 +2157,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         "policy":(RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
             DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY),
         **({"original_blocked_samples_by_venue":dict(sorted(blocked_by_venue.items())),
+            "dlmm_blocker_counts":dict(sorted(dlmm_blockers.items())),
+            "dlmm_blocker_observations":dlmm_observations,
             "recovered_by_refinement":{key:sum(r["refinement_source"]==key for r in recovered)
                 for key in ("dlmm_capacity_refinement","native_range_refinement")}} if extended_range else {}),
         "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
@@ -2356,7 +2392,7 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
             "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
         **({"timestamp_observations":rebuilt["observations"]}
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else {}),
-        **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","recovered_by_refinement")}
+        **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","recovered_by_refinement","dlmm_blocker_counts","dlmm_blocker_observations")}
             if "recovered_by_refinement" in rebuilt else {}),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],

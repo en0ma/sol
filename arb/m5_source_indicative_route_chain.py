@@ -871,10 +871,10 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
             proposed.update(native_range_probe_amounts(high,leg_upper,ambiguous_dust=ambiguous))
             # Retain existing full-fill observations as measured target anchors;
             # they are not newly priced samples or a proof of a continuous range.
-            for sample in samples:
-                if sample.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
-                    continue
-                obs=chain(sample["amount"])
+            anchors=[s["amount"] for s in samples if s.get("status")=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"]
+            anchor_sizes=sorted({anchors[0],anchors[-1],min(anchors,key=lambda a:abs(a-groups[i][0][0]))}) if anchors else []
+            for anchor in anchor_sizes:
+                obs=chain(anchor)
                 if obs is not None and len(obs[0])>i:
                     target=obs[0][i]["input_base_units"]
                     if 0<target<=leg_upper:

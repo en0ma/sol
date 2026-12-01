@@ -967,3 +967,41 @@ class NativeRangeProbeTests(unittest.TestCase):
         self.assertFalse(native_range_blocked("meteora_damm_v2","unsupported source owner"))
         with self.assertRaises(ValueError):
             native_range_probe_amounts(0,8)
+
+    def test_range_refinement_requires_complete_native_chain(self):
+        from unittest.mock import patch
+        from arb.m5_source_indicative_route_chain import source_native_dust_refinement
+        safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+        fixture={"route_venues":["orca","raydium_cpmm"],"route_pool_addresses":["p","q"],
+            "route_mints":["A","B","A"],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"a"*64,**safe}
+        sample={"amount":100,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+            "blocked_native_prefix":{"blocked_venue":"orca","completed_legs":0,"blocked_pool":"p",
+            "blocked_leg_input_mint":"A","blocked_leg_input":100,
+            "native_reason":"Orca source arrays exhausted before exact input","full_route_quoted":False,**safe}}
+        clock={"source_slot":42,"clock":{"slot":42,"unix_timestamp":100},**safe}
+        rows=[{"venue":"orca","address":"p","snapshot_slot":42},
+            {"venue":"raydium_cpmm","address":"q","snapshot_slot":42}]
+        def leg_quote(fixture,*,leg_index,amount_in,observed_unix):
+            return {"pool":"p","venue":"orca","source_slot":42,
+                "quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":amount_in//2,**safe}
+        def native_chain(fixture,*,amount_in,**kwargs):
+            output=amount_in//2
+            trace=[{"index":0,"venue":"orca","pool":"p","source_slot":42,
+                "input_base_units":amount_in,"output_base_units":output}]
+            common={"quoted_legs":trace,"net_profit_verified":False,"signed_simulation_verified":False,**safe}
+            if amount_in!=50:
+                return {"status":"NATIVE_ROUTE_INDICATIVE_BLOCKED",**common}
+            trace.append({"index":1,"venue":"raydium_cpmm","pool":"q","source_slot":42,
+                "input_base_units":output,"output_base_units":output-1})
+            return {"status":"SOURCE_BOUND_INDICATIVE_CHAIN_NOT_EXECUTION_VERIFIED","output_base_units":output-1,
+                "gross_delta_start_mint_base_units":output-1-amount_in,**common}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock),patch(
+                "arb.m5_source_indicative_route_chain.extract_pool_states",return_value=rows),patch(
+                "arb.m5_source_indicative_route_chain.quote_leg",side_effect=leg_quote),patch(
+                "arb.m5_source_indicative_route_chain.research_chain",side_effect=native_chain):
+            plan=source_native_dust_refinement(fixture,[sample],upper=100,range_only=True)
+            self.assertEqual(plan["additional_amounts"],[50])
+            self.assertEqual(plan["legs"][0]["selected_amounts"][0]["native_terminal"],24)
+            self.assertFalse(plan["net_profit_verified"])
