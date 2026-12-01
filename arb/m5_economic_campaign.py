@@ -2080,6 +2080,89 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
 
 
+TIMESTAMP_ACTIVATION_REPLAY_POLICY="ARCHIVED_SOURCE_CLOCK_DLMM_TIMESTAMP_ACTIVATION_V1"
+
+
+def archived_timestamp_activation_plan(source_directory,results_directory,audit_directory):
+    """Select independently priced timestamp-activated controls, not new profit.
+
+    Reopen every DLMM-bearing original fixture from the pinned inventory.
+    Retain unavailable Clock and native model outcomes, never infer activation
+    from wall time or choose a different route to make an experiment pass.
+    """
+    from arb.m5_primary_331_replay import RUN
+    from arb.fixture_quote_execution_pipeline import extract_pool_states
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.dlmm_offline_clock import contextual_dlmm_activation_requirements
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
+        baseline_run=RUN)
+    by_id={r["id"]:r for r in report["pricing_rows"]}
+    observations=[];selected=[]
+    for rid,original in sorted(originals.items()):
+        if not any(l["venue"]=="meteora_dlmm" for l in original["legs"]):
+            continue
+        fixture=_fixture(Path(source_directory),original)
+        timestamp_pools=[]
+        for row in extract_pool_states(fixture):
+            if row["venue"]!="meteora_dlmm":
+                continue
+            state=row["decoded_pool_state"]
+            if state["pair_type"] in (1,2) and state["activation_type"]==1:
+                timestamp_pools.append({"pool":row["address"],"pair_type":state["pair_type"],
+                    "activation_point":state["activation_point"],"pool_status":state["status"]})
+        if not timestamp_pools:
+            continue
+        clock=contextual_pricing_clock(fixture)
+        old=by_id[rid];plan=old.get("size_plan") or {}
+        observation={"id":rid,"source_slot":original["source_slot"],
+            "fixture_sha256":original["fixture_sha256"],"manifest_sha256":original["manifest_sha256"],
+            "timestamp_pools":timestamp_pools,"pricing_clock":clock,"status":"CLOCK_UNAVAILABLE",**SAFE}
+        observations.append(observation)
+        if clock is None:
+            continue
+        if plan.get("pricing_clock")!=clock:
+            raise ValueError("timestamp activation original pricing Clock differs")
+        try:
+            activation=contextual_dlmm_activation_requirements(fixture,clock)
+        except ValueError as exc:
+            observation.update(status="SOURCE_ACTIVATION_BLOCKED",diagnostic=str(exc))
+            continue
+        observation["activation_evidence"]=activation
+        samples=[s for s in plan.get("samples",[]) if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            and type(s.get("estimated_net")) is int and s["estimated_net"]<=0]
+        observation["costed_nonpositive_samples"]=len(samples)
+        observation["status"]="NO_COSTED_NONPOSITIVE_CONTROL"
+        if not samples or original["hops"] not in (4,5,6):
+            continue
+        sample=min(samples,key=lambda s:(abs(s["amount"]-BASE),s["amount"]))
+        model=campaign_contextual_economic_model(fixture,amount_in=sample["amount"],
+            native_pricing_policy=sample.get("campaign_native_pricing_policy"))
+        if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                or model.get("pricing_clock")!=clock
+                or model.get("output_base_units")!=sample["output"]
+                or model.get("gross_delta")!=sample["gross"]
+                or model.get("estimated_net_delta")!=sample["estimated_net"]):
+            raise ValueError("timestamp activation source quote differs from original control")
+        selected.append({"control":"timestamp-"+rid,"id":rid,"hops":original["hops"],
+            "start_mint":original["start_mint"],"source_slot":original["source_slot"],
+            "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
+            "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
+            "estimated_net":sample["estimated_net"],"nonpositive":True,
+            **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
+                if sample.get("campaign_native_pricing_policy") is not None else {}),
+            "net_profit_verified":False,**SAFE})
+        observation["status"]="SOURCE_COSTED_TIMESTAMP_CONTROL_SELECTED"
+    return {"status":"ARCHIVED_TIMESTAMP_ACTIVATION_CONTROLS_ONLY",
+        "policy":TIMESTAMP_ACTIVATION_REPLAY_POLICY,"baseline_run":RUN,
+        "baseline_artifact_digests":digests,"original_packets":sorted(prior),
+        "observations":observations,"selected":selected,
+        "timestamp_routes":len(observations),"new_complete_samples":0,"new_complete_routes":0,
+        "previously_unpriced_routes_recovered":0,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
+
+
 def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
     originals,_,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
         baseline_run=plan.get("baseline_run"))
@@ -2175,8 +2258,11 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
 
 
 def audit_archived_dlmm_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
-    rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
-        baseline_run=plan.get("baseline_run"))
+    if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY:
+        rebuilt=archived_timestamp_activation_plan(source_directory,results_directory,audit_directory)
+    else:
+        rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
+            baseline_run=plan.get("baseline_run"))
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)
@@ -2210,7 +2296,11 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         rows.append(row)
     accepted=[r for r in rows if r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
     matched=[r for r in accepted if r["source_terminal_matches"] and r["comparison"]["all_execution_leg_outputs_match"] is True]
-    return {"status":"ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED",
+    return {"status":("ARCHIVED_TIMESTAMP_ACTIVATION_PACKETS_INDEPENDENTLY_RECHECKED"
+            if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else
+            "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
+        **({"timestamp_observations":rebuilt["observations"]}
+            if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else {}),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),

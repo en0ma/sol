@@ -49,8 +49,8 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
          "output_mint":m[leg_index+1]}
     try:
         if v=="meteora_dlmm" and pricing_clock_slot is not None:
-            from arb.meteora_dlmm import authenticated_swap_activation
-            activation=authenticated_swap_activation(fixture,pool,slot=pricing_clock_slot,
+            from arb.meteora_dlmm import swap_activation_evidence
+            activation=swap_activation_evidence(row["decoded_pool_state"],slot=pricing_clock_slot,
                 unix_timestamp=observed_unix)
             if activation["swap_eligible"] is not True:
                 raise ValueError("DLMM native quote activation blocked: "+activation["reason"])
