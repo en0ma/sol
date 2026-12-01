@@ -82,7 +82,8 @@ def research_chain(fixture, *, amount_in, observed_unix, allow_modeled_dlmm=Fals
     modeled_legs=0
     for index,row in enumerate(rows):
         clock_options=({"pricing_clock_slot":pricing_clock_slot}
-                       if row["venue"]=="meteora_damm_v2" and pricing_clock_slot is not None else {})
+                       if row["venue"] in ("meteora_damm_v2","meteora_dlmm")
+                       and pricing_clock_slot is not None else {})
         result=quote_leg(fixture,leg_index=index,amount_in=current,
                          observed_unix=observed_unix,**clock_options)
         if not isinstance(result,dict) or any(result.get(k) is not False for k in SAFE):
@@ -203,6 +204,13 @@ def compare_signed_time_models(fixture,receipt,core,source_model,*,allow_non_wso
                         sample[label]={"status":"EXECUTION_SLOT_NOT_USABLE","output":None,
                                        "delta":None,"modeled":False}
                         continue
+                elif venues[i]=="meteora_dlmm":
+                    # Keep legacy timestamp-only replay semantics when no
+                    # stable slot was retained; do not invent execution slots.
+                    observed_slot=clock["clock"]["slot"] if label=="source" else (
+                        execution_clock["slot"] if execution_clock is not None else None)
+                    if observed_slot is not None and observed_slot>0:
+                        options["pricing_clock_slot"]=observed_slot
                 q=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=t,**options)
             except (RuntimeError,OSError) as exc:
                 sample[label]={"status":"NATIVE_RUNTIME_UNAVAILABLE","output":None,"error_class":type(exc).__name__}

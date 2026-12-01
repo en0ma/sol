@@ -48,6 +48,12 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
     leg={"venue":v,"pool":pool,"input_mint":m[leg_index],
          "output_mint":m[leg_index+1]}
     try:
+        if v=="meteora_dlmm" and pricing_clock_slot is not None:
+            from arb.meteora_dlmm import authenticated_swap_activation
+            activation=authenticated_swap_activation(fixture,pool,slot=pricing_clock_slot,
+                unix_timestamp=observed_unix)
+            if activation["swap_eligible"] is not True:
+                raise ValueError("DLMM native quote activation blocked: "+activation["reason"])
         if v=="raydium_cpmm":
             result=quote_cpmm_creator_fee_source(fixture,observed_unix=observed_unix,
                  leg=leg,amount_in=amount_in)

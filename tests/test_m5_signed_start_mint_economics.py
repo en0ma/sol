@@ -412,6 +412,9 @@ class PrimaryPreSignSizeTests(unittest.TestCase):
             self.assertEqual(fee_conversion_clock_options(f,"meteora_damm_v2",100),
                 {"pricing_clock_slot":43})
             self.assertEqual(fee_conversion_clock_options(f,"orca",100),{})
+            self.assertEqual(fee_conversion_clock_options(f,"meteora_dlmm",100),
+                {"pricing_clock_slot":43})
+            self.assertEqual(fee_conversion_clock_options(f,"meteora_dlmm",101),{})
             with self.assertRaisesRegex(ValueError,"matching retained Clock"):
                 fee_conversion_clock_options(f,"meteora_damm_v2",101)
         self.assertEqual(fee_conversion_clock_options({},"meteora_damm_v2",100),{})

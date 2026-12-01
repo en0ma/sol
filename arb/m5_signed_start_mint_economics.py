@@ -196,11 +196,15 @@ def fee_conversion_clock_options(parent,venue,observed_unix):
     A present divergent or different-timestamp observation never becomes
     a claimed slot-attested fee valuation.
     """
-    if venue!="meteora_damm_v2" or parent.get("contextual_source_clock") is None:
+    if venue not in ("meteora_damm_v2","meteora_dlmm") or parent.get("contextual_source_clock") is None:
         return {}
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     clock=contextual_pricing_clock(parent)
     if clock is None or clock["clock"]["unix_timestamp"]!=observed_unix:
+        if venue=="meteora_dlmm":
+            # A historical nonaligned signed timestamp is not a retained
+            # source slot. Preserve that existing valuation scenario.
+            return {}
         raise ValueError("DAMM fee valuation requires matching retained Clock")
     return {"pricing_clock_slot":clock["clock"]["slot"]}
 
