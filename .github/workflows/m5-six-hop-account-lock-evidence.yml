@@ -1,0 +1,114 @@
+name: M5 Six Hop Account Lock Evidence
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths: [".github/workflows/m5-six-hop-account-lock-evidence.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46527899399
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46527899399
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46548215074
+          github-token: ${{ github.token }}
+          name: hop-signed-6
+          path: ${{ runner.temp }}/signed
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46548215074
+          github-token: ${{ github.token }}
+          name: hop-audit-6
+          path: ${{ runner.temp }}/audit
+      - name: Recheck retained account-lock signatures and calibrate source-only key counts
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os,hashlib
+          from pathlib import Path
+          from arb.m5_economic_campaign import (_fixture,validate_source_inventory,validate_candidate_manifest,
+              verify_capture_journal,coverage_scope,coverage_source_footprint,
+              audit_economic_account_lock,verified_economic_packet_partition,SAFE)
+          from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
+          root=Path(os.environ["RUNNER_TEMP"])
+          def pin(path,digest):
+              raw=path.read_bytes()
+              if hashlib.sha256(raw).hexdigest()!=digest:
+                  raise ValueError("pinned artifact differs: "+str(path))
+              return json.loads(raw)
+          source=pin(root/"source/economic-source-inventory.json","bc580563847ec48d46acdb29267b3824c64a297e99b18e45a3f297f451a15ea7")
+          primary=pin(root/"primary/three-hop-inventory.json","4584f756733638645b629edb25e931a41ca9fa7dd6253d7b8b538acfed7d38c9")
+          report=pin(root/"signed/economic-offline-report.json","ab9d5c3e88c5f532ba1f5a9a13a3693d84f519b4d015b4bc128ecd426357f237")
+          audit=pin(root/"audit/economic-independent-audit.json","e8b2bef226f21712ce8045447e74191c7766fda02a379e6f998abbbd721da60e")
+          validate_candidate_manifest(source,primary["routes"])
+          verify_capture_journal(root/"source",source)
+          captured,scope=coverage_scope(validate_source_inventory(source),6,200)
+          if report["hop_coverage_scope"]!=scope or audit["hop_coverage"]["scope"]!=scope:
+              raise ValueError("archived scope differs")
+          original={r["id"]:r for r in captured}
+          seen=verified_economic_packet_partition(report,audit)
+          if audit["offline_report_sha256"]!="ab9d5c3e88c5f532ba1f5a9a13a3693d84f519b4d015b4bc128ecd426357f237":
+              raise ValueError("archived report binding differs")
+          rows=[];accepted=set();rejected=set()
+          attempts={r["id"]:r for r in report["attempts"]}
+          for row in captured:
+              f=_fixture(root/"source",row)
+              ev=coverage_source_footprint(f)
+              item={"id":row["id"],"source_slot":row["source_slot"],"manifest_sha256":row["manifest_sha256"],
+                  "source_account_footprint":ev,**SAFE}
+              a=attempts.get(row["id"])
+              if a is not None:
+                  raw=(root/"signed"/("receipt-"+row["id"]+".json")).read_bytes()
+                  if hashlib.sha256(raw).hexdigest()!=a["receipt_sha256"]:
+                      raise ValueError("receipt digest differs")
+                  r=json.loads(raw)
+                  item["actual_resolved_keys"]=r["resolved_account_key_count"]
+                  item["status"]=a["status"]
+                  if a["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED":
+                      core=audit_signed_core(r,f,row,a["amount"])
+                      if core!=a["audit"]: raise ValueError("prior accepted core differs")
+                      reserve_receipt_signatures(r,accepted)
+                  elif a["status"]=="SIGNED_RECEIPT_NOT_ACCEPTED":
+                      proof=audit_economic_account_lock(r,f,row,a["amount"])
+                      sig=proof["signature"]
+                      if sig in seen or sig in rejected: raise ValueError("rejected signature collision")
+                      rejected.add(sig);item["account_lock_audit"]=proof
+                  else: raise ValueError("unexpected archived attempt status")
+                  count=ev.get("resolved_account_key_estimate")
+                  item["source_estimate_matches_actual"]=None if count is None else count==item["actual_resolved_keys"]
+              rows.append(item)
+          if accepted!=seen or len(accepted)!=34 or len(rejected)!=4 or len(rows)!=27:
+              raise ValueError("archived six-hop packet partition differs")
+          result={"status":"SIX_HOP_ACCOUNT_LOCK_REJECTIONS_INDEPENDENTLY_RECHECKED","rows":rows,
+              "source_routes":len(rows),"accepted_routes":len(accepted)//2,"rejected_routes":len(rejected),
+              "distinct_packets":len(accepted|rejected),"known_estimate_matches":sum(r.get("source_estimate_matches_actual") is True for r in rows),
+              "known_estimates_compared":sum(r.get("source_estimate_matches_actual") is not None for r in rows),
+              "accepted_signatures":sorted(accepted),"rejected_signatures":sorted(rejected),
+              "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+          (root/"account-lock-evidence.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in result.items() if k not in ("rows","accepted_signatures","rejected_signatures")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: six-hop-account-lock-evidence
+          path: ${{ runner.temp }}/account-lock-evidence.json
+          if-no-files-found: error
