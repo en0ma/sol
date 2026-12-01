@@ -1026,3 +1026,23 @@ class CoverageFootprintTests(unittest.TestCase):
         rows[2]["source_account_footprint"]["within_preferred_key_budget"]=False
         with self.assertRaises(ValueError):
             coverage_signing_order(scoped,[],scope)
+
+
+class BitmapFootprintAuthenticationTests(unittest.TestCase):
+    def test_signer_and_footprint_share_source_reauthentication(self):
+        from unittest.mock import patch
+        from arb.next_ten_signed_atomic_offline import reauthenticate_dlmm_builder_evidence
+        from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE
+        state={"token_x_mint":"X"}
+        proof={"bitmap_extension_source":{},"directional_bin_source":{
+            "mode":BITMAP_PATH_MODE,"bitmap_extension_address":None,"input_is_x":True,"bin_arrays":["b"]}}
+        fixture={"state_account_addresses":["p","b"],"accounts":{"p":{},"b":{}}}
+        with patch("arb.meteora_dlmm_bin_preflight.verified_bitmap_extension_address",return_value=None),patch(
+            "arb.meteora_dlmm_bin_preflight.verify_initialized_bitmap_snapshot",return_value=True) as check:
+            result=reauthenticate_dlmm_builder_evidence("p",state,"X",dict(proof),fixture)
+            self.assertTrue(result["bitmap_path_reauthenticated"])
+            check.assert_called_once_with("p",proof["directional_bin_source"],fixture["accounts"])
+            with self.assertRaises(ValueError):
+                reauthenticate_dlmm_builder_evidence("p",state,"Y",dict(proof),fixture)
+            with self.assertRaises(ValueError):
+                reauthenticate_dlmm_builder_evidence("p",state,"X",dict(proof),{**fixture,"state_account_addresses":["p"]})

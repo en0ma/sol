@@ -31,8 +31,10 @@ def instruction_footprint(instructions,payer):
         raise ValueError("unsigned compiler and instruction key union disagree")
     return len(keys)
 
-def source_footprint(fixture):
+def source_footprint(fixture,*,reauthenticate_bitmap=False):
     verify(fixture)
+    if type(reauthenticate_bitmap) is not bool:
+        raise ValueError("explicit footprint bitmap reauthentication policy required")
     if any(fixture.get(k) is not False for k in SAFE):
         raise ValueError("unsafe source footprint fixture")
     rows=extract_pool_states(fixture)
@@ -69,15 +71,23 @@ def source_footprint(fixture):
         state=row["decoded_pool_state"]
         aux=dict(proof["auxiliary"])
         if venue=="meteora_dlmm":
-            from arb.meteora_dlmm_bin_preflight import verified_bitmap_extension_address
-            extension=verified_bitmap_extension_address(pool,aux,fixture)
-            if extension is not None:
-                aux["authenticated_bitmap_extension"]=extension
+            if reauthenticate_bitmap:
+                from arb.next_ten_signed_atomic_offline import reauthenticate_dlmm_builder_evidence
+                reauthenticate_dlmm_builder_evidence(pool,state,mints[i],aux,fixture)
+            else:
+                from arb.meteora_dlmm_bin_preflight import verified_bitmap_extension_address
+                extension=verified_bitmap_extension_address(pool,aux,fixture)
+                if extension is not None:
+                    aux["authenticated_bitmap_extension"]=extension
         if venue=="raydium_clmm":
             aux.update(clmm_direction_evidence(state,mints[i],
                 aux.get("tick_arrays_by_direction"),fixture["accounts"]))
-            from arb.raydium_clmm_ticks import verify_extended_direction
-            extension=verify_extended_direction(pool,mints[i],aux,fixture)
+            if reauthenticate_bitmap:
+                from arb.raydium_clmm_ticks import verify_captured_direction
+                extension,_=verify_captured_direction(pool,mints[i],aux,fixture)
+            else:
+                from arb.raydium_clmm_ticks import verify_extended_direction
+                extension=verify_extended_direction(pool,mints[i],aux,fixture)
             if extension is not None:
                 aux["authenticated_clmm_bitmap_extension"]=extension
         states[key]=state;evidence[key]=aux

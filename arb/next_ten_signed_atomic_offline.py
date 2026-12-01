@@ -180,6 +180,31 @@ def preflight_first_leg_output(rpc,ix1,signer,keys,mints,owner,before):
             "standalone_compute_units":simulation.get("unitsConsumed"),
             "standalone_signed":True,**SAFETY}
 
+def reauthenticate_dlmm_builder_evidence(pool,state,input_mint,proof,fixture):
+    """Derive the same bitmap proof for signing and unsigned key footprints."""
+    from arb.meteora_dlmm_bin_preflight import (
+        verified_bitmap_extension_address,verify_initialized_bitmap_snapshot,
+        BITMAP_PATH_MODE)
+    # These flags are derived here, never trusted from source metadata.
+    proof.pop("authenticated_bitmap_extension",None)
+    proof.pop("bitmap_path_reauthenticated",None)
+    extension=verified_bitmap_extension_address(pool,proof,fixture)
+    if extension is not None:
+        proof["authenticated_bitmap_extension"]=extension
+    directional=proof.get("directional_bin_source")
+    if isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE:
+        if (proof.get("bitmap_extension_source") is None
+                or directional.get("bitmap_extension_address")!=extension
+                or pool not in fixture["state_account_addresses"]
+                or directional.get("input_is_x") is not (input_mint==state["token_x_mint"])
+                or any(a not in fixture["state_account_addresses"]
+                       for a in directional.get("bin_arrays",[]))):
+            raise ValueError("DLMM bitmap source direction or manifest mismatch")
+        verify_initialized_bitmap_snapshot(pool,directional,fixture["accounts"])
+        proof["bitmap_path_reauthenticated"]=True
+    return proof
+
+
 def authenticate_captured_pumpswap_fee_recipient(fixture,proof,addresses,quote_mint):
     """Recheck fresh optional recipient selection against final source bytes.
 
@@ -671,26 +696,7 @@ def run_four_to_six_venue(rpc,fixture,*,amount_in=100_000,program_cache=None,
             raise ValueError("four-to-six-hop source venue builder evidence missing")
         proof.update(aux)
         if venue=="meteora_dlmm":
-            from arb.meteora_dlmm_bin_preflight import (
-                verified_bitmap_extension_address,verify_initialized_bitmap_snapshot,
-                BITMAP_PATH_MODE)
-            # These flags are derived here, never trusted from source metadata.
-            proof.pop("authenticated_bitmap_extension",None)
-            proof.pop("bitmap_path_reauthenticated",None)
-            extension=verified_bitmap_extension_address(pool,proof,fixture)
-            if extension is not None:
-                proof["authenticated_bitmap_extension"]=extension
-            directional=proof.get("directional_bin_source")
-            if isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE:
-                if (proof.get("bitmap_extension_source") is None
-                        or directional.get("bitmap_extension_address")!=extension
-                        or pool not in fixture["state_account_addresses"]
-                        or directional.get("input_is_x") is not (mints[i]==state["token_x_mint"])
-                        or any(a not in fixture["state_account_addresses"]
-                               for a in directional.get("bin_arrays",[]))):
-                    raise ValueError("DLMM bitmap source direction or manifest mismatch")
-                verify_initialized_bitmap_snapshot(pool,directional,fixture["accounts"])
-                proof["bitmap_path_reauthenticated"]=True
+            reauthenticate_dlmm_builder_evidence(pool,state,mints[i],proof,fixture)
         if venue=="raydium_clmm":
             proof.update(clmm_direction_evidence(
                 state,mints[i],proof.get("tick_arrays_by_direction"),fixture["accounts"]))

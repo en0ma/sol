@@ -2735,16 +2735,19 @@ def coverage_scope(captured,hop,limit):
         "source_target":200,"signed_target":100,**SAFE}
 
 
-SOURCE_FOOTPRINT_COVERAGE_POLICY="SOURCE_BOUND_UNSIGNED_KEY_PRESSURE_SELECTION_V1"
+LEGACY_SOURCE_FOOTPRINT_COVERAGE_POLICY="SOURCE_BOUND_UNSIGNED_KEY_PRESSURE_SELECTION_V1"
+SOURCE_FOOTPRINT_COVERAGE_POLICY="SOURCE_BOUND_UNSIGNED_KEY_PRESSURE_SELECTION_V2"
 
 
-def coverage_source_footprint(fixture):
+def coverage_source_footprint(fixture,*,policy=SOURCE_FOOTPRINT_COVERAGE_POLICY):
     """Use existing unsigned venue builders, never approximate runtime metas."""
     from arb.blockzilla_source_footprint import source_footprint,PREFERRED_KEYS
     from arb.source_snapshot_manifest import verify
     verify(fixture)
+    if policy not in (LEGACY_SOURCE_FOOTPRINT_COVERAGE_POLICY,SOURCE_FOOTPRINT_COVERAGE_POLICY):
+        raise ValueError("unknown coverage footprint policy")
     try:
-        evidence=source_footprint(fixture)
+        evidence=source_footprint(fixture,reauthenticate_bitmap=policy==SOURCE_FOOTPRINT_COVERAGE_POLICY)
     except (ValueError,KeyError,TypeError,RuntimeError,OverflowError,OSError) as exc:
         evidence={"status":"SOURCE_FOOTPRINT_BUILDER_UNAVAILABLE",
             "error_class":type(exc).__name__,"reason":str(exc)[:180],
@@ -2780,9 +2783,9 @@ def coverage_footprint_priority(evidence):
     return (0,count) if count<=PREFERRED_KEYS else (2,count)
 
 
-def audit_coverage_footprint_binding(row,fixture):
+def audit_coverage_footprint_binding(row,fixture,*,policy=SOURCE_FOOTPRINT_COVERAGE_POLICY):
     evidence=row.get("source_account_footprint")
-    if evidence!=coverage_source_footprint(fixture):
+    if evidence!=coverage_source_footprint(fixture,policy=policy):
         raise ValueError("independent economic source footprint differs")
     if (evidence["source_slot"]!=row["source_slot"]
             or evidence["manifest_sha256"]!=row["manifest_sha256"]):
@@ -2790,7 +2793,7 @@ def audit_coverage_footprint_binding(row,fixture):
     return evidence
 
 
-def coverage_footprint_summary(rows,attempts):
+def coverage_footprint_summary(rows,attempts,*,policy=SOURCE_FOOTPRINT_COVERAGE_POLICY):
     from collections import Counter
     by_id={r["id"]:r.get("source_account_footprint") for r in rows}
     priorities=Counter(coverage_footprint_priority(ev)[0] for ev in by_id.values())
@@ -2805,7 +2808,7 @@ def coverage_footprint_summary(rows,attempts):
             actual=a["audit"].get("resolved_account_key_count")
             if type(estimate) is int and type(actual) is int:
                 known_accepted+=1;matched+=int(estimate==actual)
-    return {"policy":SOURCE_FOOTPRINT_COVERAGE_POLICY,"preferred":priorities[0],
+    return {"policy":policy,"preferred":priorities[0],
         "unknown":priorities[1],"above_preferred":priorities[2],
         "signed_outcomes_by_estimate_band":{k:dict(v) for k,v in sorted(outcomes.items())},
         "accepted_known_estimates_compared":known_accepted,
@@ -2939,7 +2942,7 @@ def aggregate_signed_hop_coverage(audits,*,fresh_source_capture):
             **({"independently_audited_account_lock_rejections":audit["independently_audited_account_lock_rejections"]}
                if audit.get("account_lock_audit_policy")==ACCOUNT_LOCK_AUDIT_POLICY else {}),
             **({"source_footprint_coverage":audit["source_footprint_coverage"]}
-               if audit.get("source_footprint_coverage_policy")==SOURCE_FOOTPRINT_COVERAGE_POLICY else {})}
+               if audit.get("source_footprint_coverage_policy") in (LEGACY_SOURCE_FOOTPRINT_COVERAGE_POLICY,SOURCE_FOOTPRINT_COVERAGE_POLICY) else {})}
         for k in ("source_captured","native_complete","costed","signed_attempts",
                   "independently_accepted_distinct_routes","exact_native_parity","accepted_rollback_verified"):
             totals[k]+=coverage[k]
@@ -3175,7 +3178,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     if lock_policy not in (None,ACCOUNT_LOCK_AUDIT_POLICY) or (lock_policy is not None and scope is None):
         raise ValueError("invalid independent account lock audit policy")
     footprint_policy=report.get("source_footprint_coverage_policy")
-    if footprint_policy not in (None,SOURCE_FOOTPRINT_COVERAGE_POLICY) or (footprint_policy is not None and scope is None):
+    if footprint_policy not in (None,LEGACY_SOURCE_FOOTPRINT_COVERAGE_POLICY,SOURCE_FOOTPRINT_COVERAGE_POLICY) or (footprint_policy is not None and scope is None):
         raise ValueError("invalid independent source footprint coverage policy")
     if (not isinstance(report,dict)
             or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
@@ -3243,7 +3246,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if priced is None:
             continue
         if footprint_policy is not None:
-            audit_coverage_footprint_binding(priced,f)
+            audit_coverage_footprint_binding(priced,f,policy=footprint_policy)
         elif "source_account_footprint" in priced:
             raise ValueError("unsigned footprint missing coverage policy")
         recorded=priced.get("size_plan")
@@ -3401,7 +3404,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise ValueError("independent signed hop coverage differs")
         result["hop_coverage"]=summary
     if footprint_policy is not None:
-        footprint_summary=coverage_footprint_summary(rows,attempts)
+        footprint_summary=coverage_footprint_summary(rows,attempts,policy=footprint_policy)
         if report.get("source_footprint_coverage")!=footprint_summary:
             raise ValueError("independent source footprint coverage summary differs")
         result["source_footprint_coverage_policy"]=footprint_policy
