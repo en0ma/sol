@@ -149,5 +149,29 @@ class SigningClockSelectionTests(unittest.TestCase):
             self.assertEqual(attempt["clock_selection"]["reason"],"FORWARD_REACHABLE")
             align.assert_not_called()
 
+class ContextualTimestampActivationTests(unittest.TestCase):
+    def test_timestamp_activation_uses_retained_clock_not_account_slot(self):
+        from arb.dlmm_offline_clock import contextual_replay_target,contextual_dlmm_activation_requirements
+        f=fixture(pair_type=2,activation_type=1,activation_point=1787586095,source_slot=475989803)
+        f["state_account_addresses"]=[POOL]
+        f["state_account_manifest_sha256"]="a"*64
+        f["accounts"][POOL]["executable"]=False
+        pricing={"source_slot":475989803,"clock":{"slot":475989804,"unix_timestamp":1796091385},
+            "actionable":False,"broadcast":False,"live_execution_approved":False}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=pricing):
+            self.assertEqual(contextual_replay_target(f),pricing)
+            evidence=contextual_dlmm_activation_requirements(f,pricing)[0]
+            self.assertTrue(evidence["swap_eligible"])
+            self.assertEqual(evidence["activation_type"],1)
+            pricing["clock"]["unix_timestamp"]=1787586094
+            with self.assertRaisesRegex(ValueError,"ACTIVATION_PENDING"):
+                contextual_replay_target(f)
+            pricing["clock"]["unix_timestamp"]=1787586095
+            self.assertEqual(contextual_replay_target(f),pricing)
+            f["accounts"][POOL]["owner"]="wrong"
+            with self.assertRaisesRegex(ValueError,"identity differs"):
+                contextual_replay_target(f)
+
 if __name__=="__main__":
     unittest.main()

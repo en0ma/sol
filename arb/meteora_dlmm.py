@@ -47,6 +47,33 @@ def swap_activation_evidence(state, *, slot, unix_timestamp, swap_initiator=None
             "source_slot":slot,"source_unix_timestamp":unix_timestamp,
             "activation_type":activation_type,"activation_point":point}
 
+def authenticated_swap_activation(fixture,pool,*,slot,unix_timestamp):
+    """Evaluate ordinary, non-privileged activation on manifest-bound LbPair bytes.
+
+    The caller supplies a contextual source or observed stable execution Clock,
+    never an assumed wall-clock value. Early-swap authority is not available
+    to the ephemeral research signer.
+    """
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (not isinstance(pool,str) or pool not in fixture["state_account_addresses"]
+            or pool not in fixture["route_pool_addresses"]):
+        raise ValueError("DLMM activation pool is not in source manifest")
+    record=fixture["accounts"].get(pool)
+    if (not isinstance(record,dict) or record.get("owner")!=PROGRAM
+            or record.get("executable") is not False
+            or not isinstance(record.get("data"),list)
+            or len(record["data"])!=2 or record["data"][1]!="base64"):
+        raise ValueError("DLMM activation source account identity differs")
+    state=decode(base64.b64decode(record["data"][0],validate=True))
+    evidence=swap_activation_evidence(state,slot=slot,unix_timestamp=unix_timestamp)
+    return {"pool":pool,"pair_type":state["pair_type"],"pool_status":state["status"],
+        "activation_type":state["activation_type"],"activation_point":state["activation_point"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "source_account_slot":fixture["state_accounts_observed_slot"],**evidence,
+        "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
 def decode(raw):
     if len(raw)!=SIZE or raw[:8]!=DISC:raise ValueError("invalid Meteora LbPair account")
     key=lambda off:b58(raw[off:off+32])

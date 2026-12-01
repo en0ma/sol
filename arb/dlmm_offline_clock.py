@@ -63,6 +63,35 @@ def align_permissioned_dlmm_clock(rpc,fixture):
             "source_clock_timestamp_parity_claimed":False}
 
 
+def contextual_dlmm_activation_requirements(fixture,pricing):
+    """Recheck all DLMM activation modes at the retained authenticated Clock."""
+    from arb.meteora_dlmm import authenticated_swap_activation
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (not isinstance(pricing,dict) or pricing.get("source_slot")!=fixture["state_accounts_observed_slot"]
+            or any(pricing.get(k) is not False for k in SAFE)):
+        raise ValueError("DLMM activation contextual source identity differs")
+    clock=pricing["clock"]
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
+    if len(venues)!=len(pools):
+        raise ValueError("DLMM activation route identity differs")
+    observations=[]
+    for venue,pool in zip(venues,pools):
+        if venue!="meteora_dlmm":
+            continue
+        evidence=authenticated_swap_activation(fixture,pool,slot=clock["slot"],
+            unix_timestamp=clock["unix_timestamp"])
+        if evidence["swap_eligible"] is not True:
+            raise ValueError("DLMM source Clock activation blocked: "+evidence["reason"])
+        # A restricted slot-activated pool must also be past activation in the
+        # original account context, not merely the one-slot-ahead model.
+        if (evidence["pair_type"] in (1,2) and evidence["activation_type"]==0
+                and evidence["activation_point"]>pricing["source_slot"]):
+            raise ValueError("source snapshot predates permissioned DLMM activation")
+        observations.append(evidence)
+    return observations
+
+
 CLOCK_REPLAY_POLICY="EXPLICIT_CONTEXTUAL_SLOT_AND_TIMESTAMP_OFFLINE_REPLAY_V1"
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 
@@ -71,16 +100,15 @@ def contextual_replay_target(fixture):
     from arb.source_snapshot_manifest import verify
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     verify(fixture)
-    _,pools=permissioned_dlmm_slot_requirement(fixture)
     pricing=contextual_pricing_clock(fixture)
     if pricing is None:
         raise ValueError("contextual replay requires retained usable source Clock")
     clock=pricing["clock"]
     if (type(clock.get("slot")) is not int or not 0<clock["slot"]<2**64
             or type(clock.get("unix_timestamp")) is not int
-            or not 0<clock["unix_timestamp"]<=(2**64-1)//1000
-            or any(clock["slot"]<p["activation_point"] for p in pools)):
+            or not 0<clock["unix_timestamp"]<=(2**64-1)//1000):
         raise ValueError("contextual replay Clock target invalid")
+    contextual_dlmm_activation_requirements(fixture,pricing)
     return pricing
 
 
