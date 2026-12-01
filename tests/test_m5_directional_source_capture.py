@@ -83,6 +83,31 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
                 read_accounts=lambda keys:read(keys))[1],second)
             read.assert_called_once()
 
+    def test_multiple_clock_recaptures_keep_only_complete_snapshot(self):
+        from arb.m5_four_to_six_source_capture import read_pricing_context
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR
+        keys=["p",CLOCK_SYSVAR]
+        def response(slot,delta):
+            raw=bytearray(40);raw[:8]=(slot+delta).to_bytes(8,"little")
+            raw[32:40]=(100).to_bytes(8,"little",signed=True)
+            return {"context":{"slot":slot},"value":[{"slot":slot},{
+                "owner":"Sysvar1111111111111111111111111111111111111","executable":False,
+                "data":[base64.b64encode(raw).decode(),"base64"]}]}
+        first=response(42,2);second=response(43,2);third=response(44,2);fourth=response(45,1)
+        with patch("arb.m5_four_to_six_source_capture.call",side_effect=[first,second,third,fourth]) as read:
+            _,selected,_,evidence=read_pricing_context(keys,None,required_addresses={"p"},
+                max_recaptures=3,read_accounts=lambda keys:read(keys))
+            self.assertEqual(selected,fourth)
+            self.assertEqual(read.call_count,4)
+            self.assertEqual([r["clock_slot_delta"] for r in evidence["recapture_observations"]],[2,2,1])
+            self.assertFalse(evidence["mixed_context_bytes"])
+        with patch("arb.m5_four_to_six_source_capture.call",side_effect=[first,second,third,response(45,2)]) as read:
+            _,selected,_,evidence=read_pricing_context(keys,None,required_addresses={"p"},
+                max_recaptures=3,read_accounts=lambda keys:read(keys))
+            self.assertEqual(selected,first)
+            self.assertFalse(evidence["recapture_selected"])
+            self.assertEqual(read.call_count,4)
+
     def test_single_fresh_header_drives_companion_authentication_and_direction(self):
         from arb.next_ten_pair_fixture_export import authenticate_preliminary_header
         from arb.next_ten_fork_pool_probe import DECODERS,SAFETY

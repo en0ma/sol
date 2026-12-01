@@ -127,8 +127,8 @@ def source_leg_preflight(rpc,graph,leg):
     return proof,tuple(extras),aux
 
 
-def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts):
-    """Retry a divergent Clock once using an entirely new contextual read.
+def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts,max_recaptures=1):
+    """Retry a divergent Clock using bounded entirely new contextual reads.
 
     Preserve the existing route-only fallback, 100-key maximum and pricing
     tolerance. Never borrow Clock bytes from a later RPC or replace a
@@ -137,6 +137,8 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
     """
     from arb.m5_fee_conversion_source import read_contextual_accounts
     from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,decode_source_clock_account
+    if type(max_recaptures) is not int or not 1<=max_recaptures<=3:
+        raise ValueError("invalid source Clock recapture budget")
     first=read_contextual_accounts(route_addresses,prepared,read_accounts=read_accounts)
     keys,response,selected=first
     def clock_delta(keys,response):
@@ -157,22 +159,38 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
     if delta is None or delta in (0,1) or not intact(keys,response):
         return (*first,evidence)
     evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_BLOCKED",recapture_attempted=True)
-    try:
-        # Repeat the actual selected key inventory. If the fee path was
-        # already discarded, it is not reintroduced on the second read.
-        second=read_contextual_accounts(route_addresses,selected,read_accounts=read_accounts)
-        new_keys,new_response,new_selected=second
-        new_delta=clock_delta(new_keys,new_response)
-    except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
-        evidence["recapture_diagnostic"]=str(exc)[:240]
-        return (*first,evidence)
-    evidence.update(recapture_slot=new_response["context"]["slot"],recapture_clock_slot_delta=new_delta)
-    if (new_delta not in (0,1) or not intact(new_keys,new_response)
-            or new_response["context"]["slot"]<response["context"]["slot"]):
-        return (*first,evidence)
-    evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED",recapture_selected=True,
-        selected_slot=new_response["context"]["slot"],selected_clock_slot_delta=new_delta)
-    return (*second,evidence)
+    observations=[]
+    next_prepared=selected
+    prior_slot=response["context"]["slot"]
+    for _ in range(max_recaptures):
+        try:
+            # Once fee-only accounts have been discarded, never reintroduce
+            # them on a later recapture. Every candidate is a whole read.
+            second=read_contextual_accounts(route_addresses,next_prepared,read_accounts=read_accounts)
+            new_keys,new_response,new_selected=second
+            new_delta=clock_delta(new_keys,new_response)
+        except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+            evidence["recapture_diagnostic"]=str(exc)[:240]
+            observations.append({"status":"READ_FAILED","error_class":type(exc).__name__})
+            break
+        new_slot=new_response["context"]["slot"]
+        complete=intact(new_keys,new_response)
+        evidence.update(recapture_slot=new_slot,recapture_clock_slot_delta=new_delta)
+        observations.append({"status":"READ_COMPLETE" if complete else "REQUIRED_ACCOUNTS_MISSING",
+            "slot":new_slot,"clock_slot_delta":new_delta})
+        if new_slot<prior_slot or not complete or new_delta is None:
+            break
+        if new_delta in (0,1):
+            evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED",recapture_selected=True,
+                selected_slot=new_slot,selected_clock_slot_delta=new_delta)
+            if max_recaptures>1:
+                evidence["recapture_observations"]=observations
+            return (*second,evidence)
+        next_prepared=new_selected
+        prior_slot=new_slot
+    if max_recaptures>1:
+        evidence["recapture_observations"]=observations
+    return (*first,evidence)
 
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
@@ -278,6 +296,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 if leg["venue"]=="meteora_dlmm" else [])
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
         route_addresses,fee_prepared,required_addresses=required_addresses,
+        max_recaptures=3 if capture_context_clock else 1,
         read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
             [keys,{"encoding":"base64","commitment":"confirmed"}]))
     slot=response.get("context",{}).get("slot")
