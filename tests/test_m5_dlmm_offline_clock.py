@@ -78,7 +78,8 @@ class OfflineClockTests(unittest.TestCase):
             align_permissioned_dlmm_clock("http://127.0.0.1:8899",fixture())
 
 class ExplicitContextualClockReplayTests(unittest.TestCase):
-    def test_contextual_clock_replay_binds_exact_slot_and_millisecond_request(self):
+    @patch("arb.dlmm_offline_clock.contextual_dlmm_activation_requirements",return_value=[])
+    def test_contextual_clock_replay_binds_exact_slot_and_millisecond_request(self,activation):
         from arb.dlmm_offline_clock import align_contextual_replay_clock,audit_contextual_replay_clock
         safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
         f=fixture(source_slot=200)

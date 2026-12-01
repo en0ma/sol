@@ -68,8 +68,13 @@ def contextual_dlmm_activation_requirements(fixture,pricing):
     from arb.meteora_dlmm import authenticated_swap_activation
     from arb.source_snapshot_manifest import verify
     verify(fixture)
-    if (not isinstance(pricing,dict) or pricing.get("source_slot")!=fixture["state_accounts_observed_slot"]
-            or any(pricing.get(k) is not False for k in SAFE)):
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    if (fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL"
+            or fixture.get("fixture_kind")!="AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE"
+            or any(fixture.get(k) is not False for k in SAFE)
+            or not isinstance(pricing,dict) or pricing.get("source_slot")!=fixture["state_accounts_observed_slot"]
+            or any(pricing.get(k) is not False for k in SAFE)
+            or pricing!=contextual_pricing_clock(fixture)):
         raise ValueError("DLMM activation contextual source identity differs")
     clock=pricing["clock"]
     venues=fixture["route_venues"];pools=fixture["route_pool_addresses"]
@@ -136,7 +141,12 @@ def align_contextual_replay_clock(rpc,fixture):
     after=source_clock(rpc)
     if after!=target:
         raise ValueError("contextual replay Clock readback differs")
+    # Only new timestamp-restricted cases carry the new evidence field;
+    # keep the older slot-only receipt schema stable.
+    activation=contextual_dlmm_activation_requirements(fixture,pricing)
+    timestamp=[r for r in activation if r["pair_type"] in (1,2) and r["activation_type"]==1]
     return {"policy":CLOCK_REPLAY_POLICY,"source_slot":fixture["state_accounts_observed_slot"],
+        **({"timestamp_activation_evidence":timestamp} if timestamp else {}),
         "manifest_sha256":fixture["state_account_manifest_sha256"],
         "source_pricing_clock":pricing,"before":before,"after":after,
         "requested_time_travel":request if before!=target else None,
@@ -190,6 +200,10 @@ def audit_contextual_replay_clock(fixture,receipt):
     expected={"absoluteSlotAt":{"slot":target["slot"],"timestamp":target["unix_timestamp"]*1000}}
     if claim.get("requested_time_travel")!=(expected if before!=target else None):
         raise ValueError("contextual replay Clock request differs")
+    activation=contextual_dlmm_activation_requirements(fixture,pricing)
+    timestamp=[r for r in activation if r["pair_type"] in (1,2) and r["activation_type"]==1]
+    if claim.get("timestamp_activation_evidence",[])!=timestamp:
+        raise ValueError("contextual replay timestamp activation evidence differs")
     actual=stable_execution_clock(receipt["recorded_n_leg_audit_evidence"])
     if actual!=target:
         raise ValueError("signed contextual replay Clock was not stable at target")

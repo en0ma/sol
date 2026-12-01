@@ -190,7 +190,7 @@ def source_fee_acquisition_scenario(fixture,*,start_mint,source_slot,fee_lamport
 
 
 def fee_conversion_clock_options(parent,venue,observed_unix):
-    """Use retained Clock.slot for the DAMM reference, including fee-only paths.
+    """Use retained Clock.slot for DAMM and DLMM, including fee-only paths.
 
     Historical fixtures lacking contextual Clock retain their old scenario.
     A present divergent or different-timestamp observation never becomes
