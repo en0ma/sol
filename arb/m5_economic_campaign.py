@@ -2205,6 +2205,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
             or report.get("historical_source_identity") is not None
             or audit.get("historical_source_identity") is not None
             or audit.get("native_pricing_policy")!=report.get("native_pricing_policy")
+            or audit.get("capacity_refinement_policy")!=report.get("capacity_refinement_policy")
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or report.get("primary_exclusion_rechecked") is not True
             or report.get("source_inventory_sha256")!=source_digest
@@ -2230,20 +2231,26 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     if audit.get("size_plans_recomputed")!=sum(r.get("size_plan") is not None for r in report["pricing_rows"]):
         raise ValueError("fresh long-hop independently recomputed plan count differs")
     seen=verified_economic_packet_partition(report,audit)
-    from arb.blockzilla_source_footprint import source_footprint
-    positives={r["id"] for r in report["ranked_positive"]}
-    six_hop_footprints={}
-    for row in report["pricing_rows"]:
-        if (row.get("hops")!=6 or row["id"] in positives or row.get("size_plan") is None
-                or not any(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
-                           and type(s["estimated_net"]) is int and s["estimated_net"]<=0
-                           for s in row["size_plan"]["samples"])):
-            continue
-        original=originals[row["id"]]
-        fixture=pinned_coverage_fixture(source_directory,original,row)
-        six_hop_footprints[row["id"]]=source_footprint(fixture,contextual_v2=True)
-    selection=select_nonpositive_coverage_controls(report["pricing_rows"],
-        six_hop_footprints=six_hop_footprints)
+    # Preserve the historical #327 all-seven rehearsal exactly. Only the
+    # immutable source/report pair is eligible for the historical policy;
+    # ordinary fresh artifacts always use source-bound footprint selection.
+    if (source_digest,report_digest)==(PRIMARY_327_SOURCE_SHA256,PRIMARY_327_REPORT_SHA256):
+        selection=select_nonpositive_coverage_controls(report["pricing_rows"])
+    else:
+        from arb.blockzilla_source_footprint import source_footprint
+        positives={r["id"] for r in report["ranked_positive"]}
+        six_hop_footprints={}
+        for row in report["pricing_rows"]:
+            if (row.get("hops")!=6 or row["id"] in positives or row.get("size_plan") is None
+                    or not any(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                               and type(s["estimated_net"]) is int and s["estimated_net"]<=0
+                               for s in row["size_plan"]["samples"])):
+                continue
+            original=originals[row["id"]]
+            fixture=pinned_coverage_fixture(source_directory,original,row)
+            six_hop_footprints[row["id"]]=source_footprint(fixture,contextual_v2=True)
+        selection=select_nonpositive_coverage_controls(report["pricing_rows"],
+            six_hop_footprints=six_hop_footprints)
     # Only original source fixtures with the exact recomputed plan and
     # contextual Clock are eligible. Reopen each selected fixture before
     # exposing it to the signer, even though the earlier audit did so.

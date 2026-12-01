@@ -742,7 +742,7 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
     from arb.source_snapshot_manifest import verify
     verify(fixture)
     if (type(upper) is not int or not 0<=upper<2**64
-            or not isinstance(samples,list) or not 1<=len(samples)<=30
+            or not isinstance(samples,list) or not 1<=len(samples)<=40
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or any(fixture.get(k) is not False for k in SAFE)):
         raise ValueError("invalid native dust refinement request")
