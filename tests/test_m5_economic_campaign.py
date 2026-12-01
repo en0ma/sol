@@ -292,6 +292,24 @@ class EconomicCampaignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"changed after selection"):
                 verify_economic_clock_selection({},attempt,bad)
 
+    def test_single_hop_search_retains_all_pools_and_explicit_scope(self):
+        calls=[]
+        def search(pools,**kw):
+            calls.append((pools,kw))
+            h=kw["max_hops"]
+            yield "A",[route("A",h,str(h))],{"stop_reason":"CYCLE_LIMIT"}
+        pools=[{"address":"untouched"}]
+        selected,stats=candidate_routes(pools,[],search=search,anchors=["A"],deadline=1,
+            now=lambda:0,hop_counts=[6])
+        self.assertEqual([r["hops"] for r in selected],[6])
+        self.assertEqual(stats["requested_hops"],[6])
+        self.assertEqual(len(calls),1)
+        self.assertIs(calls[0][0],pools)
+        self.assertIsNone(calls[0][1]["maximum_pools"])
+        self.assertEqual(stats["per_length"]["2"]["routes"],0)
+        with self.assertRaises(ValueError):
+            candidate_routes(pools,[],search=search,anchors=["A"],deadline=1,hop_counts=[6,6])
+
     def test_deadline_and_empty_anchors(self):
         calls=[]
         def search(*a,**k):

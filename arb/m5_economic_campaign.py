@@ -570,8 +570,16 @@ def diverse_capture_order(routes,primary_rows):
 
 
 def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time.monotonic,
-                     diversify_capture=False):
+                     diversify_capture=False,hop_counts=None):
     """Share all eligible pools; independent bounded searches per anchor/length."""
+    if hop_counts is None:
+        selected_hops=tuple(range(2,7))
+    elif (not isinstance(hop_counts,(list,tuple)) or not hop_counts
+            or any(type(h) is not int or not 2<=h<=6 for h in hop_counts)
+            or len(set(hop_counts))!=len(hop_counts)):
+        raise ValueError("invalid economic hop partition")
+    else:
+        selected_hops=tuple(sorted(hop_counts))
     if type(diversify_capture) is not bool:
         raise ValueError("explicit economic capture ordering policy required")
     if not isinstance(pools, list) or not isinstance(primary_rows, list):
@@ -590,7 +598,7 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
     ordered_anchors=sorted(anchors,key=lambda m:(m!=WSOL,m in known_starts,m))
     streams = {h: iter(search(pools, anchors=anchors, anchor_order=ordered_anchors, min_hops=h, max_hops=h,
         max_cycles=4, max_edge_visits=10000, truncate=True,
-        maximum_pools=None, per_anchor=True)) for h in by_length} if anchors else {}
+        maximum_pools=None, per_anchor=True)) for h in selected_hops} if anchors else {}
     while streams and now() < deadline:
         for h in list(streams):
             if now() >= deadline:
@@ -657,7 +665,8 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
         "capture_order":DIVERSE_CAPTURE_ORDER if diversify_capture else
             "ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
-        "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
+        "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000,
+        **({"requested_hops":list(selected_hops)} if hop_counts is not None else {}),**SAFE}
 
 
 def rank_positive(rows):
@@ -953,6 +962,12 @@ def validate_candidate_manifest(source, primary_rows=None):
             lengths[str(h)]["routes"]!=sum(r["hops"]==h for r in canonical)
             for h in range(2,7)):
         raise ValueError("economic candidate length coverage mismatch")
+    requested=search.get("requested_hops")
+    if requested is not None and (not isinstance(requested,list) or not requested
+            or any(type(h) is not int or not 2<=h<=6 for h in requested)
+            or requested!=sorted(set(requested)) or any(r["hops"] not in requested for r in canonical)
+            or any(lengths[str(h)]["anchors_searched"]!=0 for h in range(2,7) if h not in requested)):
+        raise ValueError("economic source hop partition differs")
     if primary_rows is not None:
         if not isinstance(primary_rows,list):
             raise ValueError("invalid original primary inventory")
@@ -1005,7 +1020,7 @@ def pricing_coverage(captured,rows):
 
 
 
-def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
+def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,hop_counts=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1013,7 +1028,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     from arb.opportunity_graph import cycles
     from arb.pumpswap_local_simulation import local_rpc_only
     local_rpc_only(rpc)
-    if type(seconds) is not int or not 60 <= seconds <= 1800:
+    if type(seconds) is not int or not 60 <= seconds <= (7200 if hop_counts is not None else 1800):
         raise ValueError("invalid economic capture runtime budget")
     if type(workers) is not int or not 1<=workers<=4:
         raise ValueError("invalid economic source worker count")
@@ -1043,7 +1058,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     root = Path(directory); root.mkdir(parents=True,exist_ok=True)
     start = time.monotonic(); deadline = start+seconds
     routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
-        anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
+        anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True,
+        **({"hop_counts":hop_counts} if hop_counts is not None else {}))
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
         "full_pool_discovery":{"pool_count_limit":None},
