@@ -951,3 +951,25 @@ class FreshCoveragePartitionTests(unittest.TestCase):
         self.assertEqual(result["fresh_long_hop_accepted_packet_count"],2)
         with self.assertRaisesRegex(ValueError,"reuses primary"):
             audit_signature_partition(primary,economic,{**coverage,"packet_signatures":["a0","c2"]})
+
+
+class HopCoverageScopeTests(unittest.TestCase):
+    def test_coverage_orders_measured_costed_and_negative_gross_only(self):
+        from arb.m5_economic_campaign import coverage_scope,coverage_signing_order
+        def r(i,h,slot,gross,net):
+            return {"id":i,"hops":h,"start_mint":"A","source_slot":slot,
+                "size_plan":{"pricing_clock":{"clock":{"slot":slot}},
+                "samples":[{"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","amount":100,
+                    "gross":gross,"estimated_net":net,"estimated_message_fee":None if net is None else gross-net}]}}
+        rows=[r("a",5,15,-3,-4),r("b",5,10,-3,None),r("c",5,11,3,None),r("d",5,20,4,1),r("e",4,5,-1,-2)]
+        scoped,scope=coverage_scope(rows,5,2)
+        ranked=[{"id":"d","amount":100,"modeled_net":1}]
+        plan=coverage_signing_order(scoped,ranked,scope)
+        self.assertEqual([x["id"] for x in plan],["b","a","d"])
+        self.assertTrue(plan[0]["uncosted_negative_gross"])
+        self.assertIsNone(plan[0]["modeled_net"])
+        self.assertFalse(plan[1]["uncosted_negative_gross"])
+        self.assertNotIn("nonpositive_coverage_control",plan[2])
+        self.assertEqual(scope["source_total_captured"],5)
+        self.assertEqual(scope["source_scope_captured"],4)
+        self.assertEqual([x["id"] for x in coverage_signing_order(scoped,ranked,{**scope,"signing_control_limit":1})],["a","d"])

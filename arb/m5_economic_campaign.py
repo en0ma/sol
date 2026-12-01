@@ -1336,9 +1336,17 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
     if len(samples)!=1:
         raise ValueError("economic signed model selected sample missing or duplicated")
     sample=samples[0]
-    if (candidate["start_mint"]!=plan["start_mint"]
-            or candidate["modeled_net"]!=sample.get("estimated_net")
-            or type(candidate["modeled_net"]) is not int or candidate["modeled_net"]<=0
+    control=candidate.get("nonpositive_coverage_control",False)
+    unknown=candidate.get("uncosted_negative_gross",False)
+    net=candidate["modeled_net"]
+    eligible=(type(net) is int and net<=0 and not unknown) or (
+        unknown and net is None and sample.get("estimated_message_fee") is None
+        and type(sample.get("gross")) is int and sample["gross"]<=0)
+    if (type(control) is not bool or type(unknown) is not bool
+            or (control and (not eligible or candidate.get("modeled_gross")!=sample.get("gross")))
+            or (not control and (unknown or type(net) is not int or net<=0))
+            or candidate["start_mint"]!=plan["start_mint"]
+            or net!=sample.get("estimated_net")
             or sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
             or plan["source_slot"]!=fixture["state_accounts_observed_slot"]
             or plan["manifest_sha256"]!=fixture["state_account_manifest_sha256"]
@@ -1372,7 +1380,9 @@ def reconcile_economic_signed_model(fixture,receipt,core,candidate,plan):
         "signed_terminal":observed,"signed_gross":observed-amount,
         "modeled_gross":sample["gross"],"terminal_delta":observed-sample["output"],
         "modeled_message_fee":sample["estimated_message_fee"],
-        "signed_gross_less_original_fee_scenario":observed-amount-sample["estimated_message_fee"],
+        "signed_gross_less_original_fee_scenario":(observed-amount-sample["estimated_message_fee"]
+            if sample["estimated_message_fee"] is not None else None),
+        **({"nonpositive_coverage_control":True,"uncosted_negative_gross":unknown} if control else {}),
         "source_execution_time_comparison":comparison,
         "paid_fee_verified":False,"net_profit_verified":False,"independent_svm_replay":False,**SAFE}
 
@@ -2681,12 +2691,107 @@ def campaign_native_parity_summary(attempts):
         "net_profit_verified":False,**SAFE}
 
 
+HOP_COVERAGE_POLICY="DISTINCT_ROUTE_NATIVE_SIGNED_COVERAGE_V1"
+
+
+def coverage_scope(captured,hop,limit):
+    if type(hop) is not int or not 2<=hop<=6 or type(limit) is not int or not 1<=limit<=1000:
+        raise ValueError("invalid economic signed hop coverage scope")
+    selected=[r for r in captured if r["hops"]==hop]
+    return selected,{"policy":HOP_COVERAGE_POLICY,"hop":hop,"signing_control_limit":limit,
+        "source_total_captured":len(captured),"source_scope_captured":len(selected),
+        "source_target":200,"signed_target":100,**SAFE}
+
+
+def coverage_signing_order(rows,ranked,scope):
+    """One genuine full native size per distinct directed route.
+
+    Preserve ordinary ranking separately. Costed controls precede unknown
+    cost negative-gross controls when allocating the finite control budget.
+    Run the selected set in source-slot order to avoid backwards Clock
+    travel. Never turn an unknown cost into a positive economic rank.
+    """
+    by_id={r["id"]:r for r in rows}
+    positive_ids={r["id"] for r in ranked}
+    if len(by_id)!=len(rows) or any(r["hops"]!=scope["hop"] for r in rows):
+        raise ValueError("invalid signed coverage pricing scope")
+    costed=[];uncosted=[]
+    for row in rows:
+        if row["id"] in positive_ids or row.get("size_plan") is None:
+            continue
+        plan=row["size_plan"]
+        if not isinstance(plan.get("pricing_clock"),dict):
+            continue
+        samples=[s for s in plan["samples"] if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"]
+        eligible=[s for s in samples if type(s.get("estimated_net")) is int and s["estimated_net"]<=0]
+        unknown=False
+        if not eligible:
+            eligible=[s for s in samples if s.get("estimated_net") is None
+                and s.get("estimated_message_fee") is None and type(s.get("gross")) is int and s["gross"]<=0]
+            unknown=True
+        if not eligible:
+            continue
+        # Choose a measured size with smallest relative loss, without
+        # comparing raw monetary amounts between different start mints.
+        from fractions import Fraction
+        sample=max(eligible,key=lambda s:(Fraction(s["gross"],s["amount"]),
+            s["amount"]==BASE,-s["amount"]))
+        control={"id":row["id"],"start_mint":row["start_mint"],"amount":sample["amount"],
+            "modeled_net":sample["estimated_net"],"nonpositive_coverage_control":True,
+            "uncosted_negative_gross":unknown,"modeled_gross":sample["gross"],
+            **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
+                if sample.get("campaign_native_pricing_policy") is not None else {}),**SAFE}
+        (uncosted if unknown else costed).append(control)
+    def slot_key(c):
+        r=by_id[c["id"]]
+        clock=r["size_plan"]["pricing_clock"]["clock"]
+        return (clock["slot"],r["source_slot"],r["id"])
+    controls=sorted(costed,key=slot_key)+sorted(uncosted,key=slot_key)
+    plan=[*ranked,*controls[:scope["signing_control_limit"]]]
+    return sorted(plan,key=slot_key)
+
+
+def signed_hop_coverage_summary(captured,rows,attempts,plan,scope):
+    from collections import Counter
+    expected={r["id"]:r for r in captured}
+    if len(expected)!=len(captured) or len({identity(r["legs"]) for r in captured})!=len(captured):
+        raise ValueError("signed hop coverage must use distinct directed source routes")
+    accepted=[a for a in attempts if a["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
+    parity=[a for a in accepted if a["source_signed_model_reconciliation"]["terminal_delta"]==0
+        and a["source_signed_model_reconciliation"]["source_execution_time_comparison"]["all_execution_leg_outputs_match"] is True]
+    coverage=pricing_coverage(captured,rows)
+    outcomes=Counter(a["status"] for a in attempts)
+    result={"scope":scope,"source_captured":len(captured),"pricing_attempted":len(rows),
+        "native_complete":coverage["priced_candidates"],"costed":coverage["costed_candidates"],
+        "selected_distinct_routes":len(plan),"signed_attempts":len(attempts),
+        "unattempted_selected_routes":len(plan)-len(attempts),
+        "independently_accepted_distinct_routes":len(accepted),"exact_native_parity":len(parity),
+        "accepted_coverage_controls":sum(a.get("nonpositive_coverage_control") is True for a in accepted),
+        "accepted_uncosted_controls":sum(a.get("uncosted_negative_gross") is True for a in accepted),
+        "accepted_ranked_positive":sum(a.get("nonpositive_coverage_control") is not True for a in accepted),
+        "distinct_accepted_start_mints":len({expected[a["id"]]["start_mint"] for a in accepted}),
+        "distinct_accepted_pools":len({l["pool"] for a in accepted for l in expected[a["id"]]["legs"]}),
+        "accepted_route_identities":[{"id":a["id"],"legs":expected[a["id"]]["legs"],
+            "source_slot":expected[a["id"]]["source_slot"],
+            "manifest_sha256":expected[a["id"]]["manifest_sha256"]} for a in accepted],
+        "outcomes":dict(sorted(outcomes.items())),
+        "source_target_met":len(captured)>=scope["source_target"],
+        "native_target_met":bool(captured) and 10*coverage["priced_candidates"]>=9*len(captured),
+        "costed_target_met":bool(captured) and 10*coverage["costed_candidates"]>=9*len(captured),
+        "signed_target_met":len(accepted)>=scope["signed_target"],
+        "parity_target_met":bool(accepted) and 100*len(parity)>=99*len(accepted),
+        "accepted_rollback_verified":len(accepted),"independent_svm_replay":False,
+        "net_profit_verified":False,**SAFE}
+    return result
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
-            historical_baseline=False,native_pricing_policy=None,capacity_refinement=False):
+            historical_baseline=False,native_pricing_policy=None,capacity_refinement=False,
+            coverage_hop=None,coverage_limit=200):
     import os
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     if (type(capacity_refinement) is not bool or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
-            or (historical_baseline and (native_pricing_policy is not None or capacity_refinement))):
+            or (historical_baseline and (native_pricing_policy is not None or capacity_refinement or coverage_hop is not None))):
         raise ValueError("invalid fresh economic pricing policy")
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan
@@ -2698,7 +2803,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     local_rpc_only(rpc)
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE") != "1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("economic campaign requires isolated offline fork")
-    if any(type(n) is not int or not 1 <= n <= 1800 for n in (pricing_seconds,signing_seconds)):
+    if any(type(n) is not int or not 1 <= n <= (7200 if coverage_hop is not None else 1800)
+           for n in (pricing_seconds,signing_seconds)):
         raise ValueError("invalid economic offline runtime budgets")
     root = Path(directory)
     raw = (root/"economic-source-inventory.json").read_bytes()
@@ -2707,6 +2813,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     captured = validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
     capture_journal=verify_capture_journal(root,source)
+    scope=None
+    if coverage_hop is not None:
+        captured,scope=coverage_scope(captured,coverage_hop,coverage_limit)
     rows = []; originals = {r["id"]:r for r in captured}
     if len(originals) != len(captured):
         raise ValueError("duplicate economic source candidate identity")
@@ -2731,6 +2840,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 row["fee_acquisition_research"]=scenario
         rows.append(row)
     ranked = rank_positive(rows)
+    signing_plan=ranked if scope is None else coverage_signing_order(rows,ranked,scope)
     report = {"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY", "source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
         "source_captured":len(captured),**pricing_coverage(captured,rows),
         "candidate_inventory_sha256":source["candidate_inventory_sha256"],
@@ -2739,6 +2849,9 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         "attempts":[],"excluded_from_primary_inventory":True,"net_profit_verified":False, **SAFE}
     if capture_journal is not None:
         report["capture_journal_audit"]=capture_journal
+    if scope is not None:
+        report["hop_coverage_scope"]=scope
+        report["hop_coverage_signing_plan"]=signing_plan
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
         report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
@@ -2756,7 +2869,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     deadline = time.monotonic()+signing_seconds
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     seen = set(); rejected_signatures=set(); prefix_signatures=set(); program_cache = {}
-    for candidate in ranked:
+    for candidate in signing_plan:
         if time.monotonic() >= deadline:
             break
         r = originals[candidate["id"]]
@@ -2793,6 +2906,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 receipt_path.read_bytes()).hexdigest(),rejected_prefix_audit=failure)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             attempt["error_class"] = type(exc).__name__
+            if scope is not None:
+                attempt["diagnostic"]=str(exc)[:450]
         else:
             receipt_path = root/("receipt-"+r["id"]+".json")
             _write(receipt_path,receipt)
@@ -2828,9 +2943,13 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     report.update(independently_accepted=len(accepted),distinct_packet_signatures=len(seen),
         packet_signatures=sorted(seen),rejected_packet_signatures=sorted(rejected_signatures),
         rejected_prefix_packet_signatures=sorted(prefix_signatures),
-        unattempted_positive_candidates=len(ranked)-len(report["attempts"]),
-        positive_estimated_net_accepted=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
+        unattempted_positive_candidates=len(ranked)-sum(a.get("nonpositive_coverage_control") is not True
+            for a in report["attempts"]),
+        positive_estimated_net_accepted=sum(a.get("nonpositive_coverage_control") is not True
+            and type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
             and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted))
+    if scope is not None:
+        report["hop_coverage"]=signed_hop_coverage_summary(captured,rows,report["attempts"],signing_plan,scope)
     if native_pricing_policy is not None:
         report["extended_native_parity"]=campaign_native_parity_summary(report["attempts"])
     if len(seen) != 2*len(accepted):
@@ -2852,7 +2971,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
     from arb.m5_signed_start_mint_economics import signed_net_economics
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
-    if type(audit_seconds) is not int or not 1<=audit_seconds<=1800:
+    if type(audit_seconds) is not int or not 1<=audit_seconds<=7200:
         raise ValueError("invalid economic independent audit budget")
     root=Path(directory)
     results=Path(results_directory) if results_directory is not None else root
@@ -2867,6 +2986,15 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     capture_journal=verify_capture_journal(root,source)
     if report.get("capture_journal_audit")!=capture_journal:
         raise ValueError("economic independent capture journal differs")
+    scope=report.get("hop_coverage_scope")
+    if scope is not None:
+        if historical is not None or not isinstance(scope,dict):
+            raise ValueError("invalid independent signed hop scope")
+        captured,expected_scope=coverage_scope(captured,scope.get("hop"),scope.get("signing_control_limit"))
+        if scope!=expected_scope:
+            raise ValueError("independent signed hop coverage scope differs")
+    elif audit_seconds>1800:
+        raise ValueError("extended audit runtime requires explicit hop scope")
     if (not isinstance(report,dict)
             or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
             or report.get("source_inventory_sha256")!=hashlib.sha256(source_raw).hexdigest()
@@ -2905,9 +3033,13 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise RuntimeError("economic independent artifact audit time budget exhausted")
     originals={r["id"]:r for r in captured}
     ranked=rank_positive(rows)
+    signing_plan=ranked if scope is None else coverage_signing_order(rows,ranked,scope)
+    if (scope is not None and report.get("hop_coverage_signing_plan")!=signing_plan):
+        raise ValueError("independent hop signing plan differs")
     if (report.get("ranked_positive")!=ranked or report.get("positive_modeled_candidates")!=len(ranked)
-            or len(attempts)>len(ranked)
-            or report.get("unattempted_positive_candidates")!=len(ranked)-len(attempts)):
+            or len(attempts)>len(signing_plan)
+            or report.get("unattempted_positive_candidates")!=len(ranked)-sum(
+                a.get("nonpositive_coverage_control") is not True for a in attempts)):
         raise ValueError("economic persisted ranking or signed attempt coverage differs")
     for row,original in zip(rows,captured):
         if any(row.get(k)!=v for k,v in original.items()):
@@ -2954,9 +3086,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     seen=set();rejected_signatures=set();rejected_packet_evidence=[]
     prefix_signatures=set();prefix_evidence=[]
     accepted=[];receipt_names=set();rejected=0;preparation_blocked=0
-    for attempt,candidate in zip(attempts,ranked):
+    for attempt,candidate in zip(attempts,signing_plan):
         check_time()
         if (not isinstance(attempt,dict) or any(attempt.get(k)!=v for k,v in candidate.items())
+                or attempt.get("nonpositive_coverage_control",False) is not candidate.get("nonpositive_coverage_control",False)
+                or attempt.get("uncosted_negative_gross",False) is not candidate.get("uncosted_negative_gross",False)
                 or attempt.get("net_profit_verified") is not False
                 or any(attempt.get(k) is not False for k in SAFE)):
             raise ValueError("economic signed attempt differs from ranked candidate")
@@ -3037,10 +3171,13 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
                          "start_mint":original["start_mint"],"amount":candidate["amount"],
                          "receipt_sha256":attempt["receipt_sha256"],"economics":economics,
                          "source_signed_model_reconciliation":reconciliation,
+                         **({"nonpositive_coverage_control":True,"uncosted_negative_gross":candidate.get("uncosted_negative_gross",False)}
+                            if candidate.get("nonpositive_coverage_control") is True else {}),
                          **({"priority_fee_sensitivity":sensitivity} if sensitivity is not None else {}),**SAFE})
     if {p.name for p in results.glob("receipt-EC-*.json")}!=receipt_names:
         raise ValueError("economic retained signed receipt inventory differs")
-    positive=sum(type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
+    positive=sum(a.get("nonpositive_coverage_control") is not True
+                 and type(a["economics"]["estimated_net_delta_start_mint_base_units"]) is int
                  and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted)
     if (report.get("independently_accepted")!=len(accepted)
             or report.get("distinct_packet_signatures")!=len(seen)
@@ -3071,6 +3208,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
     if capture_journal is not None:
         result["capture_journal_audit"]=capture_journal
+    if scope is not None:
+        summary=signed_hop_coverage_summary(captured,rows,attempts,signing_plan,scope)
+        if report.get("hop_coverage")!=summary or summary["independently_accepted_distinct_routes"]!=len(accepted):
+            raise ValueError("independent signed hop coverage differs")
+        result["hop_coverage"]=summary
     if native_pricing_policy is not None:
         result["native_pricing_policy"]=native_pricing_policy
         summary=campaign_native_parity_summary(attempts)
