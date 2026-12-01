@@ -721,6 +721,36 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
 
 
 DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2"
+RANGE_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3"
+RANGE_REASONS={
+    "orca":("Orca adaptive fee source model could not fully fill",
+            "Orca source arrays exhausted before exact input"),
+    "raydium_clmm":("CLMM source arrays cannot fully fill positive exact input",
+                    "CLMM next initialized tick missing from source account inventory"),
+    "meteora_damm_v2":("official Meteora SDK returned invalid amount",),
+}
+
+
+def native_range_blocked(venue,reason):
+    """Classify only known amount/retained-range failures; do not repair identity faults."""
+    if not isinstance(reason,str):
+        return False
+    return (reason in RANGE_REASONS.get(venue,()) or
+        (venue=="meteora_damm_v2" and reason.startswith(
+            "official Meteora SDK rejected source pool: official Meteora quote blocked: official Meteora quote rejected pool:")
+         and 'error_name: "PriceRangeViolation", error_code_number: 6015' in reason))
+
+
+def native_range_probe_amounts(observed,upper,*,ambiguous_dust=False):
+    """Probe the retained native window with integer sizes, not inferred depth."""
+    if (type(observed) is not int or type(upper) is not int
+            or not 0<observed<2**64 or not 0<upper<2**64
+            or type(ambiguous_dust) is not bool):
+        raise ValueError("invalid native range probe bounds")
+    seeds={min(upper,max(1,observed//f)) for f in (2,3,4,8,16,64,256,1024)}
+    if ambiguous_dust:
+        seeds.update(min(upper,observed*f) for f in (2,4,16,64,256))
+    return sorted(seeds-{observed})
 DUST_REASONS={
     "raydium_cpmm":("no swap output","fee exceeds swap input"),
     "raydium_amm_v4":("AMM v4 native quote dust/empty pool","AMM v4 rounded swap fee leaves no output"),
@@ -738,7 +768,8 @@ def native_dust_probe_amounts(observed,upper):
                    if min(upper,observed*f)>observed})
 
 
-def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=None):
+def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=None,
+                                  range_only=False):
     """Reprice native dust failures on the retained Clock, then the full route.
 
     CPMM's existing integer inverse model provides direct per-leg targets.
@@ -751,6 +782,7 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
     verify(fixture)
     if (type(upper) is not int or not 0<=upper<2**64
             or not isinstance(samples,list) or not 1<=len(samples)<=40
+            or type(range_only) is not bool
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or any(fixture.get(k) is not False for k in SAFE)):
         raise ValueError("invalid native dust refinement request")
@@ -765,7 +797,9 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
         if not isinstance(prefix,dict):
             continue
         venue=prefix.get("blocked_venue")
-        if prefix.get("native_reason") not in DUST_REASONS.get(venue,()):
+        reason=prefix.get("native_reason")
+        if not (native_range_blocked(venue,reason) if range_only else
+                reason in DUST_REASONS.get(venue,())):
             continue
         i=prefix.get("completed_legs")
         if (sample.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
@@ -777,7 +811,8 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
             raise ValueError("native dust blocked sample source identity differs")
         groups.setdefault(i,[]).append((sample["amount"],prefix["blocked_leg_input"]))
     clock=contextual_pricing_clock(fixture)
-    result={"policy":DUST_CAPACITY_REFINEMENT_POLICY,"source_slot":slot,"manifest_sha256":manifest,
+    result={"policy":RANGE_CAPACITY_REFINEMENT_POLICY if range_only else DUST_CAPACITY_REFINEMENT_POLICY,
+        "source_slot":slot,"manifest_sha256":manifest,
         "pricing_clock":clock,"upper_start_input":upper,"eligible_blocked_legs":sorted(groups),
         "legs":[],"additional_amounts":[],"interpolated_prices_used":False,
         "net_profit_verified":False,**SAFE}
@@ -830,11 +865,37 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
         row={"leg_index":i,"venue":venue,"pool":pools[i],"observed_leg_inputs":sorted({v for _,v in groups[i]}),
              "native_probes":[],"target_searches":[],"selected_amounts":[]}
         result["legs"].append(row)
-        if leg_upper<=low:
-            continue
-        proposed=set(native_dust_probe_amounts(low,leg_upper))
-        if high<leg_upper:
-            proposed.update(native_dust_probe_amounts(high,leg_upper))
+        if range_only:
+            ambiguous=venue=="meteora_damm_v2"
+            proposed=set(native_range_probe_amounts(low,leg_upper,ambiguous_dust=ambiguous))
+            proposed.update(native_range_probe_amounts(high,leg_upper,ambiguous_dust=ambiguous))
+            # Retain existing full-fill observations as measured target anchors;
+            # they are not newly priced samples or a proof of a continuous range.
+            for sample in samples:
+                if sample.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+                    continue
+                obs=chain(sample["amount"])
+                if obs is not None and len(obs[0])>i:
+                    target=obs[0][i]["input_base_units"]
+                    if 0<target<=leg_upper:
+                        proposed.add(target)
+            # Try closest lower samples first, alternating with upward probes
+            # for the ambiguous DAMM SDK zero-output failure.
+            lower=sorted((n for n in proposed if n<low),reverse=True)
+            upper_side=sorted(n for n in proposed if n>=low)
+            proposed_order=[]
+            for j in range(max(len(lower),len(upper_side))):
+                if j<len(lower):
+                    proposed_order.append(lower[j])
+                if j<len(upper_side):
+                    proposed_order.append(upper_side[j])
+        else:
+            if leg_upper<=low:
+                continue
+            proposed=set(native_dust_probe_amounts(low,leg_upper))
+            if high<leg_upper:
+                proposed.update(native_dust_probe_amounts(high,leg_upper))
+            proposed_order=None
         if venue=="raydium_cpmm":
             from arb.fixture_config_quote_projection import source_cpmm_output_boundaries
             try:
@@ -853,11 +914,12 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
         # At most three actual positive per-leg measurements, sampled in
         # ascending integer order. No assumed minimum or exact executable size.
         targets=[]
-        for amount in sorted(proposed):
+        for amount in (proposed_order if range_only else sorted(proposed)):
             if type(amount) is not int or not 0<amount<=leg_upper:
                 raise ValueError("invalid native dust target input")
             try:
-                quote=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=unix)
+                options={"pricing_clock_slot":clock_slot} if range_only and venue=="meteora_damm_v2" else {}
+                quote=quote_leg(fixture,leg_index=i,amount_in=amount,observed_unix=unix,**options)
                 status,out,modeled=source_model_output(fixture,source_row,i,amount,unix,quote)
             except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
                 row["native_probes"].append({"input":amount,"output":None,"status":"NATIVE_PROBE_BLOCKED"})

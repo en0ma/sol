@@ -955,3 +955,15 @@ class NativeDustProbeTests(unittest.TestCase):
         self.assertEqual(native_dust_probe_amounts(2**64-2,2**64-1),[2**64-1])
         for a,b in ((0,10),(10,9),(True,10),(1,2**64)):
             with self.assertRaises(ValueError):native_dust_probe_amounts(a,b)
+
+class NativeRangeProbeTests(unittest.TestCase):
+    def test_range_probes_stay_integer_and_bound_to_retained_input(self):
+        from arb.m5_source_indicative_route_chain import native_range_probe_amounts,native_range_blocked
+        self.assertEqual(native_range_probe_amounts(8,8),[1,2,4])
+        self.assertEqual(native_range_probe_amounts(1,1),[])
+        self.assertEqual(native_range_probe_amounts(1,8,ambiguous_dust=True),[2,4,8])
+        self.assertTrue(native_range_blocked("orca","Orca source arrays exhausted before exact input"))
+        self.assertFalse(native_range_blocked("orca","invalid source account owner"))
+        self.assertFalse(native_range_blocked("meteora_damm_v2","unsupported source owner"))
+        with self.assertRaises(ValueError):
+            native_range_probe_amounts(0,8)

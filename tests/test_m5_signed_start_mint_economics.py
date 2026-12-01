@@ -203,10 +203,12 @@ class SignedTimeComparisonTests(unittest.TestCase):
             "recorded_n_leg_audit_evidence":{"positive_execution_clock_before":{"slot":1,"unix_timestamp":200},
                 "positive_execution_clock_after":{"slot":1,"unix_timestamp":200}}}
         model={"source_slot":42,"manifest_sha256":"x"*64,"input_base_units":100,
-            "output_base_units":98,"pricing_clock":{"clock":{"unix_timestamp":100}},**SAFE}
+            "output_base_units":98,"pricing_clock":{"clock":{"slot":42,"unix_timestamp":100}},**SAFE}
         rows=[{"venue":v,"address":p} for v,p in zip(f["route_venues"],f["route_pool_addresses"])]
-        def quote(fixture,*,leg_index,amount_in,observed_unix):
+        def quote(fixture,*,leg_index,amount_in,observed_unix,pricing_clock_slot=None):
             self.assertEqual(amount_in,[100,50][leg_index])
+            self.assertEqual(pricing_clock_slot,(42 if observed_unix==100 else 1)
+                if leg_index==0 else None)
             output=([49,99] if observed_unix==100 else [50,99])[leg_index]
             return {"pool":rows[leg_index]["address"],"venue":rows[leg_index]["venue"],
                 "source_slot":42,"quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":output,**SAFE}
