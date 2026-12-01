@@ -1263,7 +1263,29 @@ def validate_source_inventory(source):
     return captured
 
 
-def audit_economic_rejected_packet(receipt,fixture,original,amount):
+ACCOUNT_LOCK_AUDIT_POLICY="SOURCE_BOUND_ACCOUNT_LOCK_REJECTIONS_V1"
+
+
+def audit_economic_account_lock(receipt,fixture,original,amount):
+    from arb.blockzilla_multihop import audit_account_lock_rejection
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    if (fixture["state_account_manifest_sha256"]!=original["manifest_sha256"]
+            or fixture["state_accounts_observed_slot"]!=original["source_slot"]
+            or type(amount) is not int or not 0<amount<2**64
+            or any(original.get(k) is not False for k in SAFE)):
+        raise ValueError("economic account lock rejection source differs")
+    evidence=audit_account_lock_rejection(receipt,fixture,original,amount)
+    signature=receipt.get("signed_transaction_signature")
+    if not isinstance(signature,str) or not signature:
+        raise ValueError("economic account lock rejection signature missing")
+    return {**evidence,"status":"ECONOMIC_ACCOUNT_LOCK_PACKET_RECHECKED",
+        "signature":signature,"source_slot":original["source_slot"],
+        "manifest_sha256":original["manifest_sha256"],"amount":amount,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
+def audit_economic_rejected_packet(receipt,fixture,original,amount,*,audit_account_locks=False):
     """Reuse the existing native ABI/ALT/signature and failure-trace audit.
 
     Return no custom-failure evidence for ordinary preparation/rollback-only
@@ -1278,6 +1300,12 @@ def audit_economic_rejected_packet(receipt,fixture,original,amount):
         raise ValueError("economic rejected packet source identity differs")
     if receipt.get("signed_atomic_simulation_verified") is True and receipt.get("rollback_failure_case_verified") is True:
         raise ValueError("accepted packet cannot enter economic rejection audit")
+    if type(audit_account_locks) is not bool:
+        raise ValueError("explicit account lock audit policy required")
+    if audit_account_locks and (receipt.get("runtime_account_lock_rejected") is True
+            or receipt.get("status")=="SIGNED_ACCOUNT_LOCK_LIMIT_REJECTED"
+            or receipt.get("positive_error")=="TooManyAccountLocks"):
+        return audit_economic_account_lock(receipt,fixture,original,amount)
     error=recorded_positive_failure(receipt,fixture,amount)
     if error is None:
         return None
@@ -2821,7 +2849,9 @@ def aggregate_signed_hop_coverage(audits,*,fresh_source_capture):
         by_hop[hop]={**coverage,"positive_modeled_candidates":audit["positive_modeled_candidates"],
             "positive_estimated_net_accepted":audit["positive_estimated_net_accepted"],
             "source_inventory_sha256":audit["source_inventory_sha256"],
-            "offline_report_sha256":audit["offline_report_sha256"]}
+            "offline_report_sha256":audit["offline_report_sha256"],
+            **({"independently_audited_account_lock_rejections":audit["independently_audited_account_lock_rejections"]}
+               if audit.get("account_lock_audit_policy")==ACCOUNT_LOCK_AUDIT_POLICY else {})}
         for k in ("source_captured","native_complete","costed","signed_attempts",
                   "independently_accepted_distinct_routes","exact_native_parity","accepted_rollback_verified"):
             totals[k]+=coverage[k]
@@ -2904,6 +2934,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     if scope is not None:
         report["hop_coverage_scope"]=scope
         report["hop_coverage_signing_plan"]=signing_plan
+        report["account_lock_audit_policy"]=ACCOUNT_LOCK_AUDIT_POLICY
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
         report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
@@ -2986,7 +3017,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                     priority_fee_sensitivity=sensitivity)
             else:
                 attempt["status"] = "SIGNED_RECEIPT_NOT_ACCEPTED"
-                failure=audit_economic_rejected_packet(receipt,f,r,amount)
+                failure=audit_economic_rejected_packet(receipt,f,r,amount,
+                    **({"audit_account_locks":True} if scope is not None else {}))
                 reserve_economic_rejected_signature(failure,seen|prefix_signatures,rejected_signatures)
                 attempt["rejected_packet_audit"]=failure
         report["attempts"].append(attempt)
@@ -3047,6 +3079,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             raise ValueError("independent signed hop coverage scope differs")
     elif audit_seconds>1800:
         raise ValueError("extended audit runtime requires explicit hop scope")
+    lock_policy=report.get("account_lock_audit_policy")
+    if lock_policy not in (None,ACCOUNT_LOCK_AUDIT_POLICY) or (lock_policy is not None and scope is None):
+        raise ValueError("invalid independent account lock audit policy")
     if (not isinstance(report,dict)
             or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
             or report.get("source_inventory_sha256")!=hashlib.sha256(source_raw).hexdigest()
@@ -3179,7 +3214,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
             if runner_accepted or "audit" in attempt or "economics" in attempt:
                 raise ValueError("economic rejected attempt contains acceptance evidence")
             f=load_fixture(original)
-            failure=audit_economic_rejected_packet(receipt,f,original,candidate["amount"])
+            failure=audit_economic_rejected_packet(receipt,f,original,candidate["amount"],
+                **({"audit_account_locks":True} if lock_policy is not None else {}))
             if failure!=attempt.get("rejected_packet_audit"):
                 raise ValueError("economic rejected packet evidence differs on recomputation")
             reserve_economic_rejected_signature(failure,seen|prefix_signatures,rejected_signatures)
@@ -3265,6 +3301,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if report.get("hop_coverage")!=summary or summary["independently_accepted_distinct_routes"]!=len(accepted):
             raise ValueError("independent signed hop coverage differs")
         result["hop_coverage"]=summary
+    if lock_policy is not None:
+        result["account_lock_audit_policy"]=lock_policy
+        result["independently_audited_account_lock_rejections"]=sum(
+            r["status"]=="ECONOMIC_ACCOUNT_LOCK_PACKET_RECHECKED" for r in rejected_packet_evidence)
     if native_pricing_policy is not None:
         result["native_pricing_policy"]=native_pricing_policy
         summary=campaign_native_parity_summary(attempts)

@@ -973,3 +973,30 @@ class HopCoverageScopeTests(unittest.TestCase):
         self.assertEqual(scope["source_total_captured"],5)
         self.assertEqual(scope["source_scope_captured"],4)
         self.assertEqual([x["id"] for x in coverage_signing_order(scoped,ranked,{**scope,"signing_control_limit":1})],["a","d"])
+
+
+class EconomicAccountLockAuditTests(unittest.TestCase):
+    def test_lock_rejection_enters_packet_partition_not_acceptance(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import audit_economic_rejected_packet,reserve_economic_rejected_signature
+        receipt={"status":"SIGNED_ACCOUNT_LOCK_LIMIT_REJECTED","runtime_account_lock_rejected":True,
+            "positive_error":"TooManyAccountLocks","signed_transaction_signature":"s",
+            "state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,**SAFE}
+        f={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64}
+        original={"source_slot":42,"manifest_sha256":"x"*64,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+            "arb.blockzilla_multihop.audit_account_lock_rejection",return_value={
+                "resolved_account_key_count":71,"signed_atomic_simulation_verified":False,
+                "rollback_failure_case_verified":False,**SAFE}) as audit:
+            ev=audit_economic_rejected_packet(receipt,f,original,100,audit_account_locks=True)
+            self.assertEqual(ev["signature"],"s")
+            self.assertEqual(ev["resolved_account_key_count"],71)
+            self.assertFalse(ev["rollback_failure_case_verified"])
+            audit.assert_called_once()
+            rejected=set()
+            reserve_economic_rejected_signature(ev,set(),rejected)
+            self.assertEqual(rejected,{"s"})
+            with self.assertRaises(ValueError):
+                reserve_economic_rejected_signature(ev,set(),rejected)
+            with self.assertRaises(ValueError):
+                audit_economic_rejected_packet(receipt,f,{**original,"source_slot":43},100,audit_account_locks=True)
