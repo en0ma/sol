@@ -1046,3 +1046,14 @@ class BitmapFootprintAuthenticationTests(unittest.TestCase):
                 reauthenticate_dlmm_builder_evidence("p",state,"Y",dict(proof),fixture)
             with self.assertRaises(ValueError):
                 reauthenticate_dlmm_builder_evidence("p",state,"X",dict(proof),{**fixture,"state_account_addresses":["p"]})
+
+
+class ArchivedCoverageIdentityTests(unittest.TestCase):
+    def test_cycle_rotation_is_not_an_extra_distinct_cycle(self):
+        from arb.m5_economic_campaign import rotation_independent_cycle_identity,identity
+        legs=route("A",4,"x")["legs"]
+        rotated=legs[2:]+legs[:2]
+        self.assertNotEqual(identity(legs),identity(rotated))
+        self.assertEqual(rotation_independent_cycle_identity(legs),rotation_independent_cycle_identity(rotated))
+        reverse=[{**l,"input":l["output"],"output":l["input"]} for l in reversed(legs)]
+        self.assertNotEqual(rotation_independent_cycle_identity(legs),rotation_independent_cycle_identity(reverse))

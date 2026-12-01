@@ -2958,6 +2958,102 @@ def aggregate_signed_hop_coverage(audits,*,fresh_source_capture):
         "net_profit_verified":False,"independent_svm_replay":False,**SAFE}
 
 
+ARCHIVED_HOP_SOURCE_INVENTORIES={
+    46527899399:"bc580563847ec48d46acdb29267b3824c64a297e99b18e45a3f297f451a15ea7",
+    46501401372:"3bd81d493365464f76c3d40d122147475fa40faacb3c1757b03d48cb8fbcf012",
+    46463513632:"a46e9abf9722937e7057d41842fac616cdf0f18aa6998f83669e5a784306afaf",
+    46428596952:"2d9d1372b6697f575c6af6fcdbe6d73599cdab15454e9a3fd65870f52e4374b5"}
+
+
+def rotation_independent_cycle_identity(legs):
+    """Count directed pool cycles without inflating diversity via rotation."""
+    route=identity(legs)
+    if not 2<=len(route)<=6:
+        raise ValueError("invalid coverage cycle length")
+    return min(route[i:]+route[:i] for i in range(len(route)))
+
+
+def aggregate_archived_hop_campaigns(campaigns):
+    """Union independently audited routes across pinned actual source runs.
+
+    Route IDs are local to each campaign. Repeated amounts, snapshots and
+    signatures are not additional route identities. Directed cycles with
+    another start mint are also reported separately from canonical cycles.
+    No archive is promoted to fresh source evidence.
+    """
+    if not isinstance(campaigns,dict) or set(campaigns)!=set(ARCHIVED_HOP_SOURCE_INVENTORIES):
+        raise ValueError("all four pinned source campaigns required")
+    seen_packets=set()
+    results={h:{"routes":{},"cycles":set(),"exact":set(),"positive":set(),"attempts":0,
+                "accepted_observations":0,"first_campaign_routes":set()} for h in range(2,7)}
+    per_run={}
+    for run,source_digest in ARCHIVED_HOP_SOURCE_INVENTORIES.items():
+        audits=campaigns[run]
+        group=aggregate_signed_hop_coverage(audits,fresh_source_capture=False)
+        per_run[str(run)]={"totals":group["totals"],"by_hops":{
+            h:{"captured":row["source_captured"],"native_complete":row["native_complete"],
+               "costed":row["costed"],"accepted":row["independently_accepted_distinct_routes"],
+               "exact":row["exact_native_parity"]} for h,row in group["by_hops"].items()}}
+        for audit in audits:
+            if audit["source_inventory_sha256"]!=source_digest:
+                raise ValueError("archived source campaign digest differs")
+            packets=verified_economic_packet_partition(audit,audit)
+            if seen_packets&packets:
+                raise ValueError("cross-campaign packet signature reuse")
+            seen_packets.update(packets)
+            coverage=audit["hop_coverage"];hop=coverage["scope"]["hop"];result=results[hop]
+            result["attempts"]+=coverage["signed_attempts"]
+            result["accepted_observations"]+=coverage["independently_accepted_distinct_routes"]
+            accepted={r["id"]:r for r in audit["accepted"]}
+            if len(accepted)!=len(coverage["accepted_route_identities"]):
+                raise ValueError("archived accepted identity coverage differs")
+            exact_count=positive_count=0
+            for item in coverage["accepted_route_identities"]:
+                key=identity(item["legs"]);row=accepted[item["id"]]
+                if (len(key)!=hop or row["source_slot"]!=item["source_slot"]
+                        or row["source_signed_model_reconciliation"]["manifest_sha256"]!=item["manifest_sha256"]
+                        or any(row.get(k) is not False for k in SAFE)):
+                    raise ValueError("archived accepted route binding differs")
+                comparison=row["source_signed_model_reconciliation"]
+                exact=comparison["terminal_delta"]==0 and comparison["source_execution_time_comparison"]["all_execution_leg_outputs_match"] is True
+                economic=row["economics"]["estimated_net_delta_start_mint_base_units"]
+                positive=row.get("nonpositive_coverage_control") is not True and type(economic) is int and economic>0
+                exact_count+=int(exact);positive_count+=int(positive)
+                if exact:
+                    result["exact"].add(key)
+                if positive and exact:
+                    result["positive"].add(key)
+                if run==46527899399:
+                    result["first_campaign_routes"].add(key)
+                result["cycles"].add(rotation_independent_cycle_identity(item["legs"]))
+                result["routes"].setdefault(key,[]).append({"source_run":run,
+                    "id":item["id"],"source_slot":item["source_slot"],"manifest_sha256":item["manifest_sha256"],
+                    "exact_native_parity":exact,"positive_estimated_net":positive})
+            if exact_count!=coverage["exact_native_parity"] or positive_count!=audit["positive_estimated_net_accepted"]:
+                raise ValueError("archived accepted parity or positive count differs")
+    by_hops={}
+    for hop,r in results.items():
+        keys=set(r["routes"])
+        by_hops[str(hop)]={"distinct_signed_routes":len(keys),"rotation_independent_directed_cycles":len(r["cycles"]),
+            "distinct_exact_native_routes":len(r["exact"]),"distinct_positive_estimated_net_exact_routes":len(r["positive"]),
+            "new_distinct_routes_vs_first_campaign":len(keys-r["first_campaign_routes"]),
+            "accepted_source_observations":r["accepted_observations"],"signed_attempts":r["attempts"],
+            "repeated_accepted_route_observations":r["accepted_observations"]-len(keys),
+            "distinct_signed_target_met":len(keys)>=100,
+            "route_evidence":[{"directed_identity":[list(x) for x in k],"observations":r["routes"][k]}
+                for k in sorted(keys)]}
+    total=lambda key:sum(r[key] for r in by_hops.values())
+    return {"status":"ARCHIVED_DISTINCT_HOP_COVERAGE_UNION_RECHECKED","by_hops":by_hops,
+        "campaigns":per_run,"distinct_signed_routes":total("distinct_signed_routes"),
+        "rotation_independent_directed_cycles":total("rotation_independent_directed_cycles"),
+        "distinct_exact_native_routes":total("distinct_exact_native_routes"),
+        "new_distinct_routes_vs_first_campaign":total("new_distinct_routes_vs_first_campaign"),
+        "accepted_source_observations":total("accepted_source_observations"),
+        "distinct_audited_packets":len(seen_packets),"fresh_source_capture":False,
+        "all_signed_targets_met":all(r["distinct_signed_target_met"] for r in by_hops.values()),
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False,
             coverage_hop=None,coverage_limit=200):
