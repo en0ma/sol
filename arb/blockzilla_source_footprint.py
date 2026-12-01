@@ -165,8 +165,11 @@ def source_footprint(fixture,*,contextual_v2=False):
         if venue=="raydium_clmm":
             aux.update(clmm_direction_evidence(state,mints[i],
                 aux.get("tick_arrays_by_direction"),fixture["accounts"]))
-            from arb.raydium_clmm_ticks import verify_extended_direction
-            extension=verify_extended_direction(pool,mints[i],aux,fixture)
+            from arb.raydium_clmm_ticks import verify_extended_direction,verify_captured_direction
+            if contextual_v2:
+                extension,_=verify_captured_direction(pool,mints[i],aux,fixture)
+            else:
+                extension=verify_extended_direction(pool,mints[i],aux,fixture)
             if extension is not None:
                 aux["authenticated_clmm_bitmap_extension"]=extension
         if contextual_v2 and venue=="pumpswap":

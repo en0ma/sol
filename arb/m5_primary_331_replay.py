@@ -153,7 +153,12 @@ def independent_audit(source,prior,audit_directory,replays,lock_directory):
             or rejection.get("resolved_account_key_count")!=68
             or rejection.get("signature") in seen):
         raise ValueError("archived #331 account lock packet identity differs")
+    from arb.m5_economic_campaign import fresh_coverage_inputs
+    _,binding,_,_=fresh_coverage_inputs(source,prior,audit_directory)
+    footprints=binding["selection"]["six_hop_footprints"]
     return {"status":"ARCHIVED_331_REPLAYS_INDEPENDENTLY_RECHECKED","baseline_run":RUN,
+        "archived_six_hop_footprint_selection":binding["selection"],
+        "archived_rejected_route_unsigned_estimate":footprints.get("EC-00034"),
         "results":results,"distinct_original_and_replay_packets":len(seen),
         "archived_account_lock_rejection":rejection,
         "distinct_packets_in_this_audit":len(seen)+1,
