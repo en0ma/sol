@@ -42,7 +42,7 @@ def source_footprint(fixture):
           "manifest_sha256":fixture["state_account_manifest_sha256"],
           "preferred_key_budget":PREFERRED_KEYS,"resolved_account_key_estimate":None,
           "signed_packet_verified":False,"runtime_acceptance_verified":False,**SAFE}
-    if len(rows)!=len(proofs) or not 3<=len(rows)<=6:
+    if len(rows)!=len(proofs) or not 2<=len(rows)<=6:
         raise ValueError("source footprint route identity mismatch")
     if any(r["venue"]=="pumpswap" for r in rows):
         return {**base,"status":"SOURCE_FOOTPRINT_RUNTIME_ACCOUNTS_UNAVAILABLE"}

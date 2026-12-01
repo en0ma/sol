@@ -2735,6 +2735,83 @@ def coverage_scope(captured,hop,limit):
         "source_target":200,"signed_target":100,**SAFE}
 
 
+SOURCE_FOOTPRINT_COVERAGE_POLICY="SOURCE_BOUND_UNSIGNED_KEY_PRESSURE_SELECTION_V1"
+
+
+def coverage_source_footprint(fixture):
+    """Use existing unsigned venue builders, never approximate runtime metas."""
+    from arb.blockzilla_source_footprint import source_footprint,PREFERRED_KEYS
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    try:
+        evidence=source_footprint(fixture)
+    except (ValueError,KeyError,TypeError,RuntimeError,OverflowError,OSError) as exc:
+        evidence={"status":"SOURCE_FOOTPRINT_BUILDER_UNAVAILABLE",
+            "error_class":type(exc).__name__,"reason":str(exc)[:180],
+            "source_slot":fixture["state_accounts_observed_slot"],
+            "manifest_sha256":fixture["state_account_manifest_sha256"],
+            "preferred_key_budget":PREFERRED_KEYS,"resolved_account_key_estimate":None,
+            "signed_packet_verified":False,"runtime_acceptance_verified":False,**SAFE}
+    coverage_footprint_priority(evidence)
+    return evidence
+
+
+def coverage_footprint_priority(evidence):
+    """Defer heavy known footprints under a finite signing budget.
+
+    Unknown and oversize estimates remain eligible. The actual simulator,
+    rather than this preference, decides runtime account-lock acceptance.
+    """
+    from arb.blockzilla_source_footprint import PREFERRED_KEYS
+    if evidence is None:
+        return (1,0)
+    if (not isinstance(evidence,dict) or evidence.get("preferred_key_budget")!=PREFERRED_KEYS
+            or any(evidence.get(k) is not False for k in (*SAFE,"signed_packet_verified","runtime_acceptance_verified"))):
+        raise ValueError("invalid coverage unsigned footprint")
+    count=evidence.get("resolved_account_key_estimate")
+    if count is None:
+        if evidence.get("status") not in ("SOURCE_FOOTPRINT_RUNTIME_ACCOUNTS_UNAVAILABLE","SOURCE_FOOTPRINT_BUILDER_UNAVAILABLE"):
+            raise ValueError("unknown source footprint lacks explicit reason")
+        return (1,0)
+    if (type(count) is not int or count<=0
+            or evidence.get("status")!="SOURCE_UNSIGNED_INSTRUCTION_KEY_UNION"
+            or evidence.get("within_preferred_key_budget") is not (count<=PREFERRED_KEYS)):
+        raise ValueError("invalid source footprint key union")
+    return (0,count) if count<=PREFERRED_KEYS else (2,count)
+
+
+def audit_coverage_footprint_binding(row,fixture):
+    evidence=row.get("source_account_footprint")
+    if evidence!=coverage_source_footprint(fixture):
+        raise ValueError("independent economic source footprint differs")
+    if (evidence["source_slot"]!=row["source_slot"]
+            or evidence["manifest_sha256"]!=row["manifest_sha256"]):
+        raise ValueError("economic source footprint route identity differs")
+    return evidence
+
+
+def coverage_footprint_summary(rows,attempts):
+    from collections import Counter
+    by_id={r["id"]:r.get("source_account_footprint") for r in rows}
+    priorities=Counter(coverage_footprint_priority(ev)[0] for ev in by_id.values())
+    outcomes=defaultdict(lambda:defaultdict(int))
+    known_accepted=0;matched=0
+    for a in attempts:
+        evidence=by_id[a["id"]]
+        band=("preferred","unknown","above_preferred")[coverage_footprint_priority(evidence)[0]]
+        outcomes[band][a["status"]]+=1
+        if a["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED" and evidence is not None:
+            estimate=evidence.get("resolved_account_key_estimate")
+            actual=a["audit"].get("resolved_account_key_count")
+            if type(estimate) is int and type(actual) is int:
+                known_accepted+=1;matched+=int(estimate==actual)
+    return {"policy":SOURCE_FOOTPRINT_COVERAGE_POLICY,"preferred":priorities[0],
+        "unknown":priorities[1],"above_preferred":priorities[2],
+        "signed_outcomes_by_estimate_band":{k:dict(v) for k,v in sorted(outcomes.items())},
+        "accepted_known_estimates_compared":known_accepted,
+        "accepted_exact_key_count_matches":matched,"runtime_limit_inferred":False,**SAFE}
+
+
 def coverage_signing_order(rows,ranked,scope):
     """One genuine full native size per distinct directed route.
 
@@ -2778,7 +2855,13 @@ def coverage_signing_order(rows,ranked,scope):
         r=by_id[c["id"]]
         clock=r["size_plan"]["pricing_clock"]["clock"]
         return (clock["slot"],r["source_slot"],r["id"])
-    controls=sorted(costed,key=slot_key)+sorted(uncosted,key=slot_key)
+    def allocation_key(c):
+        ev=by_id[c["id"]].get("source_account_footprint")
+        if ev is not None and (ev.get("source_slot")!=by_id[c["id"]]["source_slot"]
+                or ev.get("manifest_sha256")!=by_id[c["id"]]["manifest_sha256"]):
+            raise ValueError("unsigned footprint selection source identity differs")
+        return (*coverage_footprint_priority(ev),*slot_key(c))
+    controls=sorted(costed,key=allocation_key)+sorted(uncosted,key=allocation_key)
     plan=[*ranked,*controls[:scope["signing_control_limit"]]]
     return sorted(plan,key=slot_key)
 
@@ -2854,7 +2937,9 @@ def aggregate_signed_hop_coverage(audits,*,fresh_source_capture):
             "source_inventory_sha256":audit["source_inventory_sha256"],
             "offline_report_sha256":audit["offline_report_sha256"],
             **({"independently_audited_account_lock_rejections":audit["independently_audited_account_lock_rejections"]}
-               if audit.get("account_lock_audit_policy")==ACCOUNT_LOCK_AUDIT_POLICY else {})}
+               if audit.get("account_lock_audit_policy")==ACCOUNT_LOCK_AUDIT_POLICY else {}),
+            **({"source_footprint_coverage":audit["source_footprint_coverage"]}
+               if audit.get("source_footprint_coverage_policy")==SOURCE_FOOTPRINT_COVERAGE_POLICY else {})}
         for k in ("source_captured","native_complete","costed","signed_attempts",
                   "independently_accepted_distinct_routes","exact_native_parity","accepted_rollback_verified"):
             totals[k]+=coverage[k]
@@ -2910,6 +2995,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             break
         f = _fixture(root,r,historical=True) if historical is not None else _fixture(root,r)
         row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
+        if scope is not None:
+            row["source_account_footprint"]=coverage_source_footprint(f)
         try:
             row["size_grid"]=source_size_grid(f)
             row["size_plan"],refinement=economic_size_plan(f,row["size_grid"],
@@ -2938,6 +3025,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         report["hop_coverage_scope"]=scope
         report["hop_coverage_signing_plan"]=signing_plan
         report["account_lock_audit_policy"]=ACCOUNT_LOCK_AUDIT_POLICY
+        report["source_footprint_coverage_policy"]=SOURCE_FOOTPRINT_COVERAGE_POLICY
     if historical is None:
         report["economic_clock_policy"]=ECONOMIC_CLOCK_POLICY
         report["positive_peak_policy"]=PEAK_REFINEMENT_POLICY
@@ -3037,6 +3125,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in accepted))
     if scope is not None:
         report["hop_coverage"]=signed_hop_coverage_summary(captured,rows,report["attempts"],signing_plan,scope)
+        report["source_footprint_coverage"]=coverage_footprint_summary(rows,report["attempts"])
     if native_pricing_policy is not None:
         report["extended_native_parity"]=campaign_native_parity_summary(report["attempts"])
     if len(seen) != 2*len(accepted):
@@ -3085,6 +3174,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     lock_policy=report.get("account_lock_audit_policy")
     if lock_policy not in (None,ACCOUNT_LOCK_AUDIT_POLICY) or (lock_policy is not None and scope is None):
         raise ValueError("invalid independent account lock audit policy")
+    footprint_policy=report.get("source_footprint_coverage_policy")
+    if footprint_policy not in (None,SOURCE_FOOTPRINT_COVERAGE_POLICY) or (footprint_policy is not None and scope is None):
+        raise ValueError("invalid independent source footprint coverage policy")
     if (not isinstance(report,dict)
             or report.get("status")!="ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY"
             or report.get("source_inventory_sha256")!=hashlib.sha256(source_raw).hexdigest()
@@ -3150,6 +3242,10 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         priced=by_id.get(original["id"])
         if priced is None:
             continue
+        if footprint_policy is not None:
+            audit_coverage_footprint_binding(priced,f)
+        elif "source_account_footprint" in priced:
+            raise ValueError("unsigned footprint missing coverage policy")
         recorded=priced.get("size_plan")
         if recorded is None:
             blocked+=1
@@ -3304,6 +3400,12 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if report.get("hop_coverage")!=summary or summary["independently_accepted_distinct_routes"]!=len(accepted):
             raise ValueError("independent signed hop coverage differs")
         result["hop_coverage"]=summary
+    if footprint_policy is not None:
+        footprint_summary=coverage_footprint_summary(rows,attempts)
+        if report.get("source_footprint_coverage")!=footprint_summary:
+            raise ValueError("independent source footprint coverage summary differs")
+        result["source_footprint_coverage_policy"]=footprint_policy
+        result["source_footprint_coverage"]=footprint_summary
     if lock_policy is not None:
         result["account_lock_audit_policy"]=lock_policy
         result["independently_audited_account_lock_rejections"]=sum(

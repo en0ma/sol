@@ -1000,3 +1000,29 @@ class EconomicAccountLockAuditTests(unittest.TestCase):
                 reserve_economic_rejected_signature(ev,set(),rejected)
             with self.assertRaises(ValueError):
                 audit_economic_rejected_packet(receipt,f,{**original,"source_slot":43},100,audit_account_locks=True)
+
+
+class CoverageFootprintTests(unittest.TestCase):
+    def test_costed_controls_prefer_small_compiled_footprint_without_dropping_routes(self):
+        from arb.m5_economic_campaign import coverage_signing_order,coverage_scope
+        def row(rid,slot,count):
+            ev={"source_slot":slot,"manifest_sha256":"x"*64,"preferred_key_budget":64,
+                "resolved_account_key_estimate":count,"signed_packet_verified":False,
+                "runtime_acceptance_verified":False,**SAFE}
+            if count is None:
+                ev["status"]="SOURCE_FOOTPRINT_RUNTIME_ACCOUNTS_UNAVAILABLE"
+            else:
+                ev.update(status="SOURCE_UNSIGNED_INSTRUCTION_KEY_UNION",within_preferred_key_budget=count<=64)
+            return {"id":rid,"hops":6,"start_mint":"A","source_slot":slot,"manifest_sha256":"x"*64,
+                "source_account_footprint":ev,
+                "size_plan":{"pricing_clock":{"clock":{"slot":slot}},
+                "samples":[{"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","amount":100,
+                    "gross":-1,"estimated_message_fee":1,"estimated_net":-2}]}}
+        rows=[row("heavy",1,71),row("unknown",2,None),row("small",3,61)]
+        scoped,scope=coverage_scope(rows,6,1)
+        self.assertEqual([x["id"] for x in coverage_signing_order(scoped,[],scope)],["small"])
+        self.assertEqual([x["id"] for x in coverage_signing_order(scoped,[],{**scope,"signing_control_limit":3})],
+            ["heavy","unknown","small"])
+        rows[2]["source_account_footprint"]["within_preferred_key_budget"]=False
+        with self.assertRaises(ValueError):
+            coverage_signing_order(scoped,[],scope)
