@@ -624,6 +624,40 @@ class EconomicCampaignTests(unittest.TestCase):
         with patch("arb.m5_three_hop_atomic_inventory.recorded_positive_failure",return_value=None):
             self.assertIsNone(audit_economic_rejected_packet(receipt,fixture,original,100))
 
+    def test_account_lock_rejection_uses_existing_wire_and_source_auditors(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import audit_economic_rejected_packet,reserve_economic_rejected_signature
+        original={"source_slot":42,"manifest_sha256":"x"*64,"start_mint":"A","hops":2,
+            "legs":[{"venue":"orca","pool":"p","input":"A","output":"B"},
+                    {"venue":"raydium_cpmm","pool":"q","input":"B","output":"A"}]}
+        fixture={"route_mints":["A","B","A"],"route_pool_addresses":["p","q"],
+                 "route_venues":["orca","raydium_cpmm"]}
+        receipt={"state_accounts_observed_slot":42,"state_account_manifest_sha256":"x"*64,
+            "status":"SIGNED_ACCOUNT_LOCK_LIMIT_REJECTED","runtime_account_lock_rejected":True,
+            "positive_error":"TooManyAccountLocks","execution_environment":"ISOLATED_SURFPOOL_OFFLINE",
+            "signed_packet_crypto_bound":True,"initial_balances_base_units":[100,0,0],
+            "legs":2,"planned_inputs":[100,99],**SAFE}
+        with patch("arb.m5_independent_signed_wire_verifier._packet",return_value={
+                "signature":"lock","packet_sha256":"a"*64,"packet_length":672}) as wire:
+            with patch("arb.blockzilla_multihop.audit_account_lock_rejection",return_value={
+                    "runtime_error":"TooManyAccountLocks","resolved_account_key_count":68}) as source:
+                evidence=audit_economic_rejected_packet(receipt,fixture,original,100)
+                wire.assert_called_once_with(receipt,"positive")
+                source.assert_called_once_with(receipt,fixture,original,100)
+                self.assertEqual(evidence["signature"],"lock")
+                self.assertEqual(evidence["resolved_account_key_count"],68)
+                self.assertFalse(evidence["independent_svm_replay"])
+                reserved=set()
+                reserve_economic_rejected_signature(evidence,set(),reserved)
+                self.assertEqual(reserved,{"lock"})
+                with self.assertRaises(ValueError):
+                    reserve_economic_rejected_signature(evidence,set(),reserved)
+                with self.assertRaises(ValueError):
+                    audit_economic_rejected_packet({**receipt,"planned_inputs":[100,0]},fixture,original,100)
+                source.side_effect=ValueError("source binding")
+                with self.assertRaisesRegex(ValueError,"source binding"):
+                    audit_economic_rejected_packet(receipt,fixture,original,100)
+
     def test_economic_comparison_binds_audit_and_retains_all_samples(self):
         import hashlib,json
         from unittest.mock import patch
@@ -818,6 +852,41 @@ class NonpositiveCoverageSelectionTests(unittest.TestCase):
             self.assertEqual(len(result["covered_venues"]),7)
             self.assertFalse(result["cross_mint_net_ranked"])
             self.assertEqual(result,select_nonpositive_coverage_controls(rows[::-1]))
+
+
+    def test_six_hop_prefers_known_fit_preserves_all_candidates(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import select_nonpositive_coverage_controls,BASE
+        def row(rid):
+            mints=["A"]+[rid+str(i) for i in range(5)]+["A"]
+            return {"id":rid,"hops":6,"source_slot":100,"fixture_sha256":"a"*64,
+                "manifest_sha256":"b"*64,"start_mint":"A",
+                "legs":[{"venue":"orca","pool":rid+str(i),"input":mints[i],
+                         "output":mints[i+1]} for i in range(6)],
+                "size_plan":{"samples":[{"amount":BASE,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                                         "output":BASE-1,"estimated_net":-1}]}}
+        def fp(count):
+            return {"source_slot":100,"manifest_sha256":"b"*64,"preferred_key_budget":64,
+                "resolved_account_key_estimate":count,
+                "status":"SOURCE_UNSIGNED_INSTRUCTION_KEY_UNION" if count is not None else
+                    "SOURCE_FOOTPRINT_RUNTIME_ACCOUNTS_UNAVAILABLE",
+                **({"within_preferred_key_budget":count<=64} if count is not None else {}),**SAFE}
+        rows=[row("a"),row("b"),row("c")]
+        footprints={"a":fp(68),"b":fp(None),"c":fp(60)}
+        with patch("arb.m5_economic_campaign.rank_positive",return_value=[]):
+            result=select_nonpositive_coverage_controls(rows,six_hop_footprints=footprints)
+            self.assertEqual(result["selected"][0]["id"],"c")
+            self.assertEqual(result["eligible_counts_by_hops"]["6"],3)
+            self.assertEqual(set(result["six_hop_footprints"]),{"a","b","c"})
+            self.assertEqual(select_nonpositive_coverage_controls(rows[:2],
+                six_hop_footprints={k:footprints[k] for k in ("a","b")})["selected"][0]["id"],"b")
+            self.assertEqual(select_nonpositive_coverage_controls(rows[:1],
+                six_hop_footprints={"a":footprints["a"]})["selected"][0]["id"],"a")
+            with self.assertRaises(ValueError):
+                select_nonpositive_coverage_controls(rows,six_hop_footprints={"a":fp(68)})
+            with self.assertRaises(ValueError):
+                select_nonpositive_coverage_controls(rows,six_hop_footprints={
+                    **footprints,"c":{**fp(60),"manifest_sha256":"wrong"}})
 
 
 class FreshCoverageBindingTests(unittest.TestCase):

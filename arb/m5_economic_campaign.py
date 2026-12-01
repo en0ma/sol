@@ -734,7 +734,7 @@ def rank_positive(rows):
 COVERAGE_CONTROL_POLICY="NONPOSITIVE_COSTED_4_TO_6_HOP_VENUE_COVERAGE_V1"
 
 
-def select_nonpositive_coverage_controls(rows):
+def select_nonpositive_coverage_controls(rows,*,six_hop_footprints=None):
     """Select one control per 4–6 hop count without comparing mint-valued net.
 
     All original pricing rows must first satisfy the ordinary independent
@@ -773,6 +773,28 @@ def select_nonpositive_coverage_controls(rows):
                if sample.get("campaign_native_pricing_policy") is not None else {}),
             "venues":sorted({l["venue"] for l in legs}),"pools":sorted(l["pool"] for l in legs),
             "positive_economic_candidate":False,"net_profit_verified":False,**SAFE})
+    six_hop_preferred_ids={r["id"] for r in by_hops[6]}
+    if six_hop_footprints is not None:
+        from arb.blockzilla_source_footprint import PREFERRED_KEYS
+        if set(six_hop_footprints)!=six_hop_preferred_ids:
+            raise ValueError("six-hop footprint inventory differs from eligible controls")
+        def footprint_class(item):
+            evidence=six_hop_footprints[item["id"]]
+            if (any(evidence.get(k) is not False for k in SAFE)
+                    or evidence.get("source_slot")!=item["source_slot"]
+                    or evidence.get("manifest_sha256")!=item["manifest_sha256"]
+                    or evidence.get("preferred_key_budget")!=PREFERRED_KEYS):
+                raise ValueError("six-hop footprint source binding differs")
+            count=evidence.get("resolved_account_key_estimate")
+            if count is not None and (type(count) is not int or count<=0
+                    or evidence.get("status")!="SOURCE_UNSIGNED_INSTRUCTION_KEY_UNION"
+                    or evidence.get("within_preferred_key_budget") is not (count<=PREFERRED_KEYS)):
+                raise ValueError("invalid six-hop unsigned key estimate")
+            return 1 if count is None else (0 if count<=PREFERRED_KEYS else 2)
+        classes={r["id"]:footprint_class(r) for r in by_hops[6]}
+        if classes:
+            best=min(classes.values())
+            six_hop_preferred_ids={rid for rid,category in classes.items() if category==best}
     orders=[]
     def coverage(items):
         return (set(v for item in items for v in item["venues"]),
@@ -786,7 +808,8 @@ def select_nonpositive_coverage_controls(rows):
             def score(c):
                 return (-len(set(c["venues"])-venues),-int(c["start_mint"] not in mints),
                         -len(set(c["pools"])-pools),-len(c["venues"]),c["id"])
-            chosen.append(min(by_hops[h],key=score))
+            candidates=(r for r in by_hops[h] if h!=6 or r["id"] in six_hop_preferred_ids)
+            chosen.append(min(candidates,key=score))
         selected=sorted(chosen,key=lambda c:c["hops"])
         venues,pools,mints=coverage(selected)
         orders.append(((-len(venues),-len(mints),-len(pools),
@@ -796,6 +819,10 @@ def select_nonpositive_coverage_controls(rows):
     return {"status":"SEPARATE_NONPOSITIVE_SIGNED_COVERAGE_SELECTION",
         "policy":COVERAGE_CONTROL_POLICY,
         "eligible_counts_by_hops":{str(h):len(by_hops[h]) for h in by_hops},
+        **({"six_hop_footprint_policy":"PREFER_KNOWN_FIT_THEN_UNKNOWN_THEN_OVERSIZED_V1",
+            "six_hop_footprints":six_hop_footprints,
+            "six_hop_preferred_ids":sorted(six_hop_preferred_ids)}
+           if six_hop_footprints is not None else {}),
         "selected":selected,"covered_venues":sorted(venues),"distinct_pools":len(pools),
         "distinct_start_mints":len(mints),"missing_hop_counts":[h for h in by_hops if not by_hops[h]],
         "cross_mint_net_ranked":False,"excluded_from_positive_economic_inventory":True,
@@ -1237,14 +1264,36 @@ def audit_economic_rejected_packet(receipt,fixture,original,amount):
         raise ValueError("economic rejected packet source identity differs")
     if receipt.get("signed_atomic_simulation_verified") is True and receipt.get("rollback_failure_case_verified") is True:
         raise ValueError("accepted packet cannot enter economic rejection audit")
-    error=recorded_positive_failure(receipt,fixture,amount)
-    if error is None:
+    lock_rejected=(receipt.get("status")=="SIGNED_ACCOUNT_LOCK_LIMIT_REJECTED"
+                   or receipt.get("runtime_account_lock_rejected") is True
+                   or receipt.get("positive_error")=="TooManyAccountLocks"
+                   or (receipt.get("recorded_rejected_positive_response") or {}).get("err")=="TooManyAccountLocks")
+    error=None if lock_rejected else recorded_positive_failure(receipt,fixture,amount)
+    if not lock_rejected and error is None:
         return None
     legs=original["legs"]
     if (fixture.get("route_venues")!=[l["venue"] for l in legs]
             or fixture.get("route_pool_addresses")!=[l["pool"] for l in legs]
             or fixture.get("route_mints")!=[original["start_mint"]]+[l["output"] for l in legs]):
         raise ValueError("economic rejected packet original route differs")
+    if lock_rejected:
+        from arb.blockzilla_multihop import audit_account_lock_rejection
+        from arb.m5_independent_signed_wire_verifier import _packet
+        if (receipt.get("execution_environment")!="ISOLATED_SURFPOOL_OFFLINE"
+                or receipt.get("signed_packet_crypto_bound") is not True
+                or receipt.get("initial_balances_base_units")!=[amount]+[0]*len(legs)
+                or type(receipt.get("legs")) is not int or receipt["legs"]!=len(legs)
+                or not isinstance(receipt.get("planned_inputs"),list)
+                or len(receipt["planned_inputs"])!=len(legs)
+                or any(type(a) is not int or not 0<a<2**64 for a in receipt["planned_inputs"])):
+            raise ValueError("economic account lock rejection metadata differs")
+        packet=_packet(receipt,"positive")
+        audit=audit_account_lock_rejection(receipt,fixture,original,amount)
+        return {**audit,"status":"ECONOMIC_ACCOUNT_LOCK_FAILURE_PACKET_RECHECKED",
+            "signature":packet["signature"],"packet_sha256":packet["packet_sha256"],
+            "packet_bytes":packet["packet_length"],"source_slot":original["source_slot"],
+            "manifest_sha256":original["manifest_sha256"],"amount":amount,
+            "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
     context=failed_instruction_context({"venues":[l["venue"] for l in legs],
         "pools":[l["pool"] for l in legs]},str(error))
     if (type(context.get("failed_instruction_index")) is not int
@@ -2150,7 +2199,20 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     if audit.get("size_plans_recomputed")!=sum(r.get("size_plan") is not None for r in report["pricing_rows"]):
         raise ValueError("fresh long-hop independently recomputed plan count differs")
     seen=verified_economic_packet_partition(report,audit)
-    selection=select_nonpositive_coverage_controls(report["pricing_rows"])
+    from arb.blockzilla_source_footprint import source_footprint
+    positives={r["id"] for r in report["ranked_positive"]}
+    six_hop_footprints={}
+    for row in report["pricing_rows"]:
+        if (row.get("hops")!=6 or row["id"] in positives or row.get("size_plan") is None
+                or not any(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                           and type(s["estimated_net"]) is int and s["estimated_net"]<=0
+                           for s in row["size_plan"]["samples"])):
+            continue
+        original=originals[row["id"]]
+        fixture=pinned_coverage_fixture(source_directory,original,row)
+        six_hop_footprints[row["id"]]=source_footprint(fixture)
+    selection=select_nonpositive_coverage_controls(report["pricing_rows"],
+        six_hop_footprints=six_hop_footprints)
     # Only original source fixtures with the exact recomputed plan and
     # contextual Clock are eligible. Reopen each selected fixture before
     # exposing it to the signer, even though the earlier audit did so.
