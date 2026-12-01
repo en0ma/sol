@@ -2686,7 +2686,8 @@ def campaign_native_parity_summary(attempts):
             "source_execution_time_comparison",{}).get("all_execution_leg_outputs_match") is True]
     return {"expanded_mode_attempts":len(expanded),"expanded_mode_signed_rollback_accepted":len(accepted),
         "expanded_mode_exact_native_parity":len(matched),"expanded_mode_positive_estimated_net_with_parity":sum(
-            type(a.get("economics",{}).get("estimated_net_delta_start_mint_base_units")) is int
+            a.get("nonpositive_coverage_control") is not True
+            and type(a.get("economics",{}).get("estimated_net_delta_start_mint_base_units")) is int
             and a["economics"]["estimated_net_delta_start_mint_base_units"]>0 for a in matched),
         "net_profit_verified":False,**SAFE}
 
@@ -2783,6 +2784,57 @@ def signed_hop_coverage_summary(captured,rows,attempts,plan,scope):
         "accepted_rollback_verified":len(accepted),"independent_svm_replay":False,
         "net_profit_verified":False,**SAFE}
     return result
+
+
+def aggregate_signed_hop_coverage(audits,*,fresh_source_capture):
+    """Reconcile all five independently audited partitions, not sample counts."""
+    if type(fresh_source_capture) is not bool or not isinstance(audits,list) or len(audits)!=5:
+        raise ValueError("five independent hop audits required")
+    by_hop={};packets=set();route_keys=set();source_digests=set();totals=defaultdict(int)
+    for audit in audits:
+        if (audit.get("status")!="ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED"
+                or audit.get("independent_svm_replay") is not False
+                or any(audit.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+            raise ValueError("untrusted independent hop audit")
+        coverage=audit["hop_coverage"];scope=coverage["scope"];hop=scope["hop"]
+        if (type(hop) is not int or not 2<=hop<=6 or hop in by_hop
+                or scope["policy"]!=HOP_COVERAGE_POLICY or scope["source_target"]!=200
+                or scope["signed_target"]!=100 or any(coverage.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+                or coverage["independently_accepted_distinct_routes"]!=audit["independently_accepted"]
+                or coverage["signed_attempts"]!=audit["signed_attempts"]
+                or len(coverage["accepted_route_identities"])!=audit["independently_accepted"]
+                or coverage["accepted_rollback_verified"]!=audit["independently_accepted"]):
+            raise ValueError("independent hop coverage counts differ")
+        current=verified_economic_packet_partition(audit,audit)
+        if current&packets:
+            raise ValueError("signed hop partition reuses packet signatures")
+        packets.update(current)
+        accepted={r["id"]:r for r in audit["accepted"]}
+        for item in coverage["accepted_route_identities"]:
+            key=identity(item["legs"])
+            row=accepted[item["id"]]
+            if (key in route_keys or len(item["legs"])!=hop or item["source_slot"]!=row["source_slot"]
+                    or item["manifest_sha256"]!=row["source_signed_model_reconciliation"]["manifest_sha256"]):
+                raise ValueError("signed hop partition reuses or changes route identity")
+            route_keys.add(key)
+        source_digests.add(audit["source_inventory_sha256"])
+        by_hop[hop]={**coverage,"positive_modeled_candidates":audit["positive_modeled_candidates"],
+            "positive_estimated_net_accepted":audit["positive_estimated_net_accepted"],
+            "source_inventory_sha256":audit["source_inventory_sha256"],
+            "offline_report_sha256":audit["offline_report_sha256"]}
+        for k in ("source_captured","native_complete","costed","signed_attempts",
+                  "independently_accepted_distinct_routes","exact_native_parity","accepted_rollback_verified"):
+            totals[k]+=coverage[k]
+    if len(source_digests)!=(5 if fresh_source_capture else 1):
+        raise ValueError("unexpected source inventory partition binding")
+    if len(route_keys)!=totals["independently_accepted_distinct_routes"]:
+        raise ValueError("distinct audited route coverage differs")
+    target_keys=("source_target_met","native_target_met","costed_target_met","signed_target_met","parity_target_met")
+    return {"status":"ALL_FIVE_HOP_COVERAGE_PARTITIONS_INDEPENDENTLY_RECHECKED",
+        "by_hops":{str(h):by_hop[h] for h in range(2,7)},"totals":dict(totals),
+        "distinct_audited_packets":len(packets),"fresh_source_capture":fresh_source_capture,
+        "all_proposed_coverage_targets_met":all(all(by_hop[h][k] for k in target_keys) for h in range(2,7)),
+        "net_profit_verified":False,"independent_svm_replay":False,**SAFE}
 
 
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
