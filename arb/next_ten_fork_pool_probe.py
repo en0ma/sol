@@ -64,6 +64,55 @@ def source_clock(rpc):
     return decode_source_clock_account(info)
 
 
+def verify_extended_clock_recapture(fixture,clock):
+    """Check complete-read selection metadata against actual retained Clock."""
+    rec=fixture.get("contextual_clock_recapture")
+    if not isinstance(rec,dict) or "policy" not in rec:
+        return
+    if (rec["policy"]!="BOUNDED_COMPLETE_CONTEXT_RECAPTURE_V2"
+            or type(rec.get("max_recaptures")) is not int or not 2<=rec["max_recaptures"]<=3
+            or any(rec.get(k) is not False for k in (*SAFETY,"mixed_context_bytes"))
+            or type(rec.get("initial_slot")) is not int or rec["initial_slot"]<0
+            or rec.get("selected_slot")!=fixture["state_accounts_observed_slot"]
+            or rec.get("selected_clock_slot_delta")!=(None if clock is None else clock["slot"]-rec["selected_slot"])):
+        raise ValueError("extended Clock recapture source binding differs")
+    observations=rec.get("recapture_observations")
+    if (not isinstance(observations,list) or len(observations)>rec["max_recaptures"]
+            or rec.get("recapture_attempted") is not bool(observations)
+            or type(rec.get("recapture_selected")) is not bool):
+        raise ValueError("extended Clock recapture attempt inventory differs")
+    selected=[];latest=rec["initial_slot"]
+    for index,obs in enumerate(observations,1):
+        if (not isinstance(obs,dict) or obs.get("attempt")!=index
+                or type(obs.get("selected")) is not bool):
+            raise ValueError("extended Clock recapture order differs")
+        if "error_class" in obs:
+            if not isinstance(obs["error_class"],str) or obs["selected"]:
+                raise ValueError("failed Clock read cannot be selected")
+            continue
+        slot=obs.get("slot");delta=obs.get("clock_slot_delta")
+        if (type(slot) is not int or slot<0 or (delta is not None and type(delta) is not int)
+                or type(obs.get("required_accounts_present")) is not bool
+                or obs.get("nondecreasing_slot") is not (slot>=latest)
+                or obs["selected"] is not (delta in (0,1) and obs["required_accounts_present"] and slot>=latest)):
+            raise ValueError("extended Clock recapture read evidence differs")
+        latest=max(latest,slot)
+        if obs["selected"]:
+            selected.append(obs)
+    if rec["recapture_selected"]:
+        if (len(selected)!=1 or selected[0]!=observations[-1]
+                or rec["status"]!="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED"
+                or selected[0]["slot"]!=rec["selected_slot"]
+                or selected[0]["clock_slot_delta"]!=rec["selected_clock_slot_delta"]):
+            raise ValueError("extended Clock recapture selected read differs")
+    elif (selected or rec["selected_slot"]!=rec["initial_slot"]
+            or rec["selected_clock_slot_delta"]!=rec["initial_clock_slot_delta"]
+            or (observations and (len(observations)!=rec["max_recaptures"]
+                or rec["status"]!="SOURCE_CONTEXT_CLOCK_RECAPTURE_BLOCKED"))
+            or (not observations and rec["status"]!="SOURCE_CONTEXT_CLOCK_NO_RECAPTURE")):
+        raise ValueError("extended Clock recapture fallback differs")
+
+
 def contextual_route_clock(fixture,*,allow_one_slot_ahead_model=False):
     """Recompute contextual Clock from retained bytes, never hydrate a sysvar.
 
@@ -86,8 +135,10 @@ def contextual_route_clock(fixture,*,allow_one_slot_ahead_model=False):
     if proof.get("status")=="SOURCE_CONTEXT_CLOCK_UNAVAILABLE":
         if proof.get("account") is not None:
             raise ValueError("unavailable source Clock has account bytes")
+        verify_extended_clock_recapture(fixture,None)
         return None
     clock=decode_source_clock_account(proof["account"])
+    verify_extended_clock_recapture(fixture,clock)
     expected="SOURCE_CONTEXT_CLOCK_MATCHED" if clock["slot"]==proof["context_slot"] else "SOURCE_CONTEXT_CLOCK_SLOT_DIVERGED"
     if proof.get("status")!=expected or proof.get("decoded")!=clock:
         raise ValueError("source Clock claim differs from retained account")

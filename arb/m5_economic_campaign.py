@@ -1065,6 +1065,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,ho
         "full_pool_discovery":{"pool_count_limit":None},
         "reuse_authenticated_preliminary_headers":True,
         "canonical_orca_tick_arrays":True, **SAFE}
+    if hop_counts is not None:
+        from arb.m5_four_to_six_source_capture import CLOCK_RECAPTURE_POLICY
+        graph["clock_recapture_policy"]=CLOCK_RECAPTURE_POLICY
     if readiness.get("timestamp_research_admission_policy") is not None:
         if readiness["timestamp_research_admission_policy"]!="SOURCE_ELIGIBLE_CONTEXTUAL_CAPTURE_REQUIRED_V1":
             raise ValueError("unknown timestamp research discovery policy")

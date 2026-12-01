@@ -127,7 +127,10 @@ def source_leg_preflight(rpc,graph,leg):
     return proof,tuple(extras),aux
 
 
-def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts):
+CLOCK_RECAPTURE_POLICY="BOUNDED_COMPLETE_CONTEXT_RECAPTURE_V2"
+
+
+def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts,max_recaptures=1):
     """Retry a divergent Clock once using an entirely new contextual read.
 
     Preserve the existing route-only fallback, 100-key maximum and pricing
@@ -137,6 +140,8 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
     """
     from arb.m5_fee_conversion_source import read_contextual_accounts
     from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,decode_source_clock_account
+    if type(max_recaptures) is not int or not 1<=max_recaptures<=3:
+        raise ValueError("invalid complete context recapture budget")
     first=read_contextual_accounts(route_addresses,prepared,read_accounts=read_accounts)
     keys,response,selected=first
     def clock_delta(keys,response):
@@ -154,25 +159,47 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
         "initial_clock_slot_delta":delta,"selected_slot":response["context"]["slot"],
         "selected_clock_slot_delta":delta,"recapture_attempted":False,"recapture_selected":False,
         "mixed_context_bytes":False,**SAFE}
-    if delta is None or delta in (0,1) or not intact(keys,response):
+    extended=max_recaptures>1
+    if extended:
+        evidence.update(policy=CLOCK_RECAPTURE_POLICY,max_recaptures=max_recaptures,
+            recapture_observations=[])
+    if (delta in (0,1) or not intact(keys,response) or
+            (delta is None and (not extended or CLOCK_SYSVAR not in keys))):
         return (*first,evidence)
     evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_BLOCKED",recapture_attempted=True)
-    try:
-        # Repeat the actual selected key inventory. If the fee path was
-        # already discarded, it is not reintroduced on the second read.
-        second=read_contextual_accounts(route_addresses,selected,read_accounts=read_accounts)
-        new_keys,new_response,new_selected=second
-        new_delta=clock_delta(new_keys,new_response)
-    except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
-        evidence["recapture_diagnostic"]=str(exc)[:240]
-        return (*first,evidence)
-    evidence.update(recapture_slot=new_response["context"]["slot"],recapture_clock_slot_delta=new_delta)
-    if (new_delta not in (0,1) or not intact(new_keys,new_response)
-            or new_response["context"]["slot"]<response["context"]["slot"]):
-        return (*first,evidence)
-    evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED",recapture_selected=True,
-        selected_slot=new_response["context"]["slot"],selected_clock_slot_delta=new_delta)
-    return (*second,evidence)
+    latest_slot=response["context"]["slot"]
+    for index in range(1,max_recaptures+1):
+        observation={"attempt":index}
+        try:
+            # Only whole new snapshots are candidates. Once an optional fee
+            # path is dropped, do not resurrect it on subsequent retries.
+            second=read_contextual_accounts(route_addresses,selected,read_accounts=read_accounts)
+            new_keys,new_response,new_selected=second
+            new_delta=clock_delta(new_keys,new_response)
+            new_slot=new_response["context"]["slot"]
+            complete=intact(new_keys,new_response)
+            nondecreasing=new_slot>=latest_slot
+            observation.update(slot=new_slot,clock_slot_delta=new_delta,
+                required_accounts_present=complete,nondecreasing_slot=nondecreasing,
+                selected=bool(new_delta in (0,1) and complete and nondecreasing))
+            selected=new_selected
+            latest_slot=max(latest_slot,new_slot)
+        except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+            evidence["recapture_diagnostic"]=str(exc)[:240]
+            observation.update(error_class=type(exc).__name__,selected=False)
+            if extended:
+                evidence["recapture_observations"].append(observation)
+                continue
+            return (*first,evidence)
+        evidence.update(recapture_slot=new_slot,recapture_clock_slot_delta=new_delta)
+        if extended:
+            evidence["recapture_observations"].append(observation)
+        if not observation["selected"]:
+            continue
+        evidence.update(status="SOURCE_CONTEXT_CLOCK_RECAPTURE_SELECTED",recapture_selected=True,
+            selected_slot=new_slot,selected_clock_slot_delta=new_delta)
+        return (*second,evidence)
+    return (*first,evidence)
 
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
@@ -279,7 +306,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
         route_addresses,fee_prepared,required_addresses=required_addresses,
         read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
-            [keys,{"encoding":"base64","commitment":"confirmed"}]))
+            [keys,{"encoding":"base64","commitment":"confirmed"}]),
+        max_recaptures=3 if graph.get("clock_recapture_policy")==CLOCK_RECAPTURE_POLICY else 1)
     slot=response.get("context",{}).get("slot")
     values=response.get("value")
     if (type(slot)is not int or slot<0 or not isinstance(values,list) or
