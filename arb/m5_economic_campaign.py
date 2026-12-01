@@ -734,7 +734,7 @@ def rank_positive(rows):
 COVERAGE_CONTROL_POLICY="NONPOSITIVE_COSTED_4_TO_6_HOP_VENUE_COVERAGE_V1"
 
 
-def select_nonpositive_coverage_controls(rows):
+def select_nonpositive_coverage_controls(rows,*,allow_uncosted_negative_gross=False):
     """Select one control per 4–6 hop count without comparing mint-valued net.
 
     All original pricing rows must first satisfy the ordinary independent
@@ -744,8 +744,11 @@ def select_nonpositive_coverage_controls(rows):
     Try all six hop orders to diversify coverage greedily, with stable ties.
     """
     from itertools import permutations
+    if type(allow_uncosted_negative_gross) is not bool:
+        raise ValueError("explicit uncosted control policy required")
     positives={r["id"] for r in rank_positive(rows)}
     by_hops={h:[] for h in (4,5,6)}
+    uncosted_by_hops={h:[] for h in by_hops}
     for row in rows:
         hops=row.get("hops")
         if hops not in by_hops or row["id"] in positives or row.get("size_plan") is None:
@@ -762,17 +765,32 @@ def select_nonpositive_coverage_controls(rows):
         samples=[s for s in row["size_plan"]["samples"]
                  if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
                  and type(s["estimated_net"]) is int and s["estimated_net"]<=0]
+        uncosted=False
+        if not samples and allow_uncosted_negative_gross:
+            samples=[s for s in row["size_plan"]["samples"]
+                if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                and s.get("estimated_net") is None and s.get("estimated_message_fee") is None
+                and type(s.get("gross")) is int and s["gross"]<=0
+                and s["output"]-s["amount"]==s["gross"]]
+            uncosted=bool(samples)
         if not samples:
             continue
         sample=min(samples,key=lambda s:(abs(s["amount"]-BASE),s["amount"]))
-        by_hops[hops].append({"id":row["id"],"hops":hops,"source_slot":row["source_slot"],
+        target=uncosted_by_hops if uncosted else by_hops
+        target[hops].append({"id":row["id"],"hops":hops,"source_slot":row["source_slot"],
             "fixture_sha256":row["fixture_sha256"],"manifest_sha256":row["manifest_sha256"],
             "start_mint":row["start_mint"],"amount":sample["amount"],
             "original_output":sample["output"],"original_modeled_net":sample["estimated_net"],
+            **({"uncosted_negative_gross":True,"original_modeled_gross":sample["gross"]}
+               if uncosted else {}),
             **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
                if sample.get("campaign_native_pricing_policy") is not None else {}),
             "venues":sorted({l["venue"] for l in legs}),"pools":sorted(l["pool"] for l in legs),
             "positive_economic_candidate":False,"net_profit_verified":False,**SAFE})
+    if allow_uncosted_negative_gross:
+        for h in by_hops:
+            if not by_hops[h]:
+                by_hops[h]=uncosted_by_hops[h]
     orders=[]
     def coverage(items):
         return (set(v for item in items for v in item["venues"]),
@@ -795,6 +813,9 @@ def select_nonpositive_coverage_controls(rows):
     venues,pools,mints=coverage(selected)
     return {"status":"SEPARATE_NONPOSITIVE_SIGNED_COVERAGE_SELECTION",
         "policy":COVERAGE_CONTROL_POLICY,
+        **({"uncosted_negative_gross_fallback":True,
+            "uncosted_eligible_counts_by_hops":{str(h):len(uncosted_by_hops[h]) for h in uncosted_by_hops}}
+           if allow_uncosted_negative_gross else {}),
         "eligible_counts_by_hops":{str(h):len(by_hops[h]) for h in by_hops},
         "selected":selected,"covered_venues":sorted(venues),"distinct_pools":len(pools),
         "distinct_start_mints":len(mints),"missing_hop_counts":[h for h in by_hops if not by_hops[h]],
@@ -1390,7 +1411,7 @@ def verify_economic_clock_selection(fixture,attempt,receipt):
 
 def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
                                        retain_receipt,prior_signatures=(),
-                                       nonpositive_coverage_control=False):
+                                       nonpositive_coverage_control=False,uncosted_negative_gross=False):
     """Replay one independently priced candidate at its retained Clock.
 
     The caller supplies a durable receipt writer. Preserve the raw signed
@@ -1409,7 +1430,8 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     local_rpc_only(rpc)
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("economic contextual replay requires isolated offline fork")
-    if (type(nonpositive_coverage_control) is not bool
+    if (type(nonpositive_coverage_control) is not bool or type(uncosted_negative_gross) is not bool
+            or (uncosted_negative_gross and not nonpositive_coverage_control)
             or not callable(retain_receipt) or type(amount) is not int or not 0<amount<2**64
             or not isinstance(prior_signatures,(list,tuple,set,frozenset))
             or any(not isinstance(x,str) or not x for x in prior_signatures)
@@ -1430,9 +1452,13 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     if model!=recomputed:
         raise ValueError("contextual economic replay native model differs on recomputation")
     target=contextual_replay_target(fixture)
+    net=model.get("estimated_net_delta")
+    gross=model.get("gross_delta")
+    eligible=(net is None and model.get("estimated_message_fee_base_units") is None
+        and type(gross) is int and gross<=0 and gross==model["output_base_units"]-amount) if uncosted_negative_gross else (
+        type(net) is int and (net<=0 if nonpositive_coverage_control else net>0))
     if (model.get("pricing_clock")!=target or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
-            or type(model.get("estimated_net_delta")) is not int
-            or (model["estimated_net_delta"]>0 if nonpositive_coverage_control else model["estimated_net_delta"]<=0)
+            or not eligible
             or (nonpositive_coverage_control and len(pools) not in (4,5,6))
             or model.get("net_profit_verified") is not False
             or any(model.get(k) is not False for k in SAFE)):
@@ -1465,6 +1491,7 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
         "distinct_prior_and_replay_packets":len(seen),"packet_signatures":sorted(seen),
         "excluded_from_primary_inventory":True,"fresh_source_capture":False,
         "nonpositive_coverage_control":nonpositive_coverage_control,
+        **({"uncosted_negative_gross":True} if uncosted_negative_gross else {}),
         "excluded_from_positive_economic_inventory":nonpositive_coverage_control,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
@@ -2249,6 +2276,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
             or report.get("historical_source_identity") is not None
             or audit.get("historical_source_identity") is not None
             or audit.get("native_pricing_policy")!=report.get("native_pricing_policy")
+            or audit.get("capacity_refinement_policy")!=report.get("capacity_refinement_policy")
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or report.get("primary_exclusion_rechecked") is not True
             or report.get("source_inventory_sha256")!=source_digest
@@ -2274,7 +2302,12 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
     if audit.get("size_plans_recomputed")!=sum(r.get("size_plan") is not None for r in report["pricing_rows"]):
         raise ValueError("fresh long-hop independently recomputed plan count differs")
     seen=verified_economic_packet_partition(report,audit)
-    selection=select_nonpositive_coverage_controls(report["pricing_rows"])
+    from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
+    capacity_policy=report.get("capacity_refinement_policy")
+    if capacity_policy not in (None,DLMM_CAPACITY_REFINEMENT_POLICY):
+        raise ValueError("unknown fresh coverage size policy")
+    selection=select_nonpositive_coverage_controls(report["pricing_rows"],
+        allow_uncosted_negative_gross=capacity_policy==DLMM_CAPACITY_REFINEMENT_POLICY)
     # Only original source fixtures with the exact recomputed plan and
     # contextual Clock are eligible. Reopen each selected fixture before
     # exposing it to the signer, even though the earlier audit did so.
@@ -2300,11 +2333,18 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
 def selected_coverage_model(fixture,original,selected):
     """Recompute the chosen exact sample; never reinterpret a loss as profit."""
     from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    uncosted=selected.get("uncosted_negative_gross",False)
+    net=selected.get("original_modeled_net")
+    if type(uncosted) is not bool:
+        raise ValueError("invalid coverage cost policy")
     if (selected["id"]!=original["id"] or selected["hops"]!=original["hops"]
             or selected.get("positive_economic_candidate") is not False
             or any(selected.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or type(selected.get("amount")) is not int or not 0<selected["amount"]<2**64
-            or type(selected.get("original_modeled_net")) is not int or selected["original_modeled_net"]>0):
+            or (uncosted and (net is not None or type(selected.get("original_modeled_gross")) is not int
+                or selected["original_modeled_gross"]>0
+                or selected["original_modeled_gross"]!=selected["original_output"]-selected["amount"]))
+            or (not uncosted and (type(net) is not int or net>0))):
         raise ValueError("invalid selected fresh long-hop control")
     model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
         native_pricing_policy=selected.get("campaign_native_pricing_policy"))
@@ -2312,6 +2352,8 @@ def selected_coverage_model(fixture,original,selected):
             or model.get("campaign_native_pricing_policy")!=selected.get("campaign_native_pricing_policy")
             or model.get("output_base_units")!=selected["original_output"]
             or model.get("estimated_net_delta")!=selected["original_modeled_net"]
+            or (uncosted and (model.get("gross_delta")!=selected["original_modeled_gross"]
+                or model.get("estimated_message_fee_base_units") is not None))
             or model.get("net_profit_verified") is not False
             or any(model.get(k) is not False for k in SAFE)):
         raise ValueError("fresh long-hop exact sample changed during native recomputation")
@@ -2346,7 +2388,8 @@ def run_fresh_coverage_control(rpc,source_directory,results_directory,audit_dire
         _write(receipt_path,receipt)
     try:
         replay=signed_contextual_economic_replay(rpc,fixture,original,selected["amount"],
-            model=model,retain_receipt=retain,prior_signatures=seen,nonpositive_coverage_control=True)
+            model=model,retain_receipt=retain,prior_signatures=seen,nonpositive_coverage_control=True,
+            **({"uncosted_negative_gross":True} if selected.get("uncosted_negative_gross") is True else {}))
     except SignedPrefixFailure as exc:
         if not receipt_path.exists():
             raise ValueError("fresh long-hop rejected prefix receipt not retained") from exc
@@ -2449,6 +2492,7 @@ def audit_fresh_coverage_results(source_directory,results_directory,audit_direct
             match=core["positive_post_balances"][-1]==model["output_base_units"]
             replay=r["replay"]
             if (replay.get("nonpositive_coverage_control") is not True
+                    or replay.get("uncosted_negative_gross",False) is not item.get("uncosted_negative_gross",False)
                     or replay.get("excluded_from_positive_economic_inventory") is not True
                     or any(replay.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
                 raise ValueError("fresh long-hop replay promoted from control")

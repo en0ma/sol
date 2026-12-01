@@ -840,6 +840,26 @@ class NonpositiveCoverageSelectionTests(unittest.TestCase):
             self.assertFalse(result["cross_mint_net_ranked"])
             self.assertEqual(result,select_nonpositive_coverage_controls(rows[::-1]))
 
+    def test_uncosted_fallback_only_for_nonpositive_gross_and_missing_costed_class(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import select_nonpositive_coverage_controls,BASE
+        def row(rid,hops,gross,net):
+            mints=["A"]+[rid+str(i) for i in range(hops-1)]+["A"]
+            return {"id":rid,"hops":hops,"source_slot":100,"fixture_sha256":"a"*64,
+                "manifest_sha256":"b"*64,"start_mint":"A",
+                "legs":[{"venue":"orca","pool":rid+str(i),"input":mints[i],"output":mints[i+1]} for i in range(hops)],
+                "size_plan":{"samples":[{"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+                    "amount":BASE,"output":BASE+gross,"gross":gross,"estimated_net":net,
+                    "estimated_message_fee":None if net is None else gross-net}]}}
+        rows=[row("a",4,-1,-2),row("b",4,-1,None),row("c",5,2,None),row("d",6,-4,None)]
+        with patch("arb.m5_economic_campaign.rank_positive",return_value=[]):
+            self.assertEqual([r["id"] for r in select_nonpositive_coverage_controls(rows)["selected"]],["a"])
+            result=select_nonpositive_coverage_controls(rows,allow_uncosted_negative_gross=True)
+            self.assertEqual([r["id"] for r in result["selected"]],["a","d"])
+            self.assertTrue(result["selected"][1]["uncosted_negative_gross"])
+            self.assertIsNone(result["selected"][1]["original_modeled_net"])
+            self.assertEqual(result["missing_hop_counts"],[5])
+
 
 class FreshCoverageBindingTests(unittest.TestCase):
     def test_original_packet_groups_must_be_disjoint(self):
