@@ -1,0 +1,227 @@
+name: M5 Archived Multi Campaign Distinct Hop Coverage
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths: [".github/workflows/m5-archived-multi-campaign-coverage.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        hops: [2, 3, 4, 5, 6]
+        source_run: [46501401372, 46463513632, 46428596952]
+    env:
+      HOPS: ${{ matrix.hops }}
+      SOURCE_RUN: ${{ matrix.source_run }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned reference and packet decoder
+        run: |
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Start isolated Surfpool and sign distinct measured routes
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import json,os,time
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import offline
+          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+          root=Path(os.environ["RUNNER_TEMP"])
+          from hashlib import sha256
+          def pin(path,digest):
+              raw=path.read_bytes()
+              if sha256(raw).hexdigest()!=digest: raise ValueError("pinned source artifact differs: "+str(path))
+              return json.loads(raw)
+          from arb.m5_economic_campaign import ARCHIVED_HOP_SOURCE_INVENTORIES
+          run=int(os.environ["SOURCE_RUN"])
+          primary_digests={
+              46501401372:"a224742961ae2287717f9d9ca2072ad16e529f06f034ff0cd0d20494d90a789b",
+              46463513632:"8b5919d0ba7dcf0a8dc2a5b1885c58f6adfacbde865cb20f63d75469fbf97be4",
+              46428596952:"e4be4019c58838be67a40260b00727427eb4839413f67074ee8efbcf0999eb54"}
+          primary=pin(root/"primary/three-hop-inventory.json",primary_digests[run])
+          pin(root/"source/economic-source-inventory.json",ARCHIVED_HOP_SOURCE_INVENTORIES[run])
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError): time.sleep(1)
+          else: raise SystemExit("offline fork unavailable")
+          report=offline("http://127.0.0.1:8899",root/"source",primary_rows=primary["routes"],
+              pricing_seconds=1200,signing_seconds=1800,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
+              capacity_refinement=True,coverage_hop=int(os.environ["HOPS"]),coverage_limit=200)
+          print(json.dumps({k:v for k,v in report["hop_coverage"].items() if k!="accepted_route_identities"}))
+          print(json.dumps({"ranked_positive":report["ranked_positive"],
+              "positive_attempts":[a for a in report["attempts"] if a.get("nonpositive_coverage_control") is not True]}))
+          PY
+      - name: Retain original signed packets and pricing report
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          cp "$RUNNER_TEMP/offline.log" "$RUNNER_TEMP/results/" || true
+          cp "$RUNNER_TEMP/source/economic-offline-report.json" "$RUNNER_TEMP/results/" || true
+          find "$RUNNER_TEMP/source" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/results/" ';'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hop-signed-${{ matrix.source_run }}-${{ matrix.hops }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+  independent-audit:
+    needs: offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        hops: [2, 3, 4, 5, 6]
+        source_run: [46501401372, 46463513632, 46428596952]
+    env:
+      HOPS: ${{ matrix.hops }}
+      SOURCE_RUN: ${{ matrix.source_run }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          name: hop-signed-${{ matrix.source_run }}-${{ matrix.hops }}
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.source_run }}
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned reference and packet decoder
+        run: |
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Independently reprice and verify all retained signed packets
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign
+          root=Path(os.environ["RUNNER_TEMP"])
+          from hashlib import sha256
+          def pin(path,digest):
+              raw=path.read_bytes()
+              if sha256(raw).hexdigest()!=digest: raise ValueError("pinned source artifact differs: "+str(path))
+              return json.loads(raw)
+          from arb.m5_economic_campaign import ARCHIVED_HOP_SOURCE_INVENTORIES
+          run=int(os.environ["SOURCE_RUN"])
+          primary_digests={
+              46501401372:"a224742961ae2287717f9d9ca2072ad16e529f06f034ff0cd0d20494d90a789b",
+              46463513632:"8b5919d0ba7dcf0a8dc2a5b1885c58f6adfacbde865cb20f63d75469fbf97be4",
+              46428596952:"e4be4019c58838be67a40260b00727427eb4839413f67074ee8efbcf0999eb54"}
+          primary=pin(root/"primary/three-hop-inventory.json",primary_digests[run])
+          pin(root/"source/economic-source-inventory.json",ARCHIVED_HOP_SOURCE_INVENTORIES[run])
+          report=audit_economic_campaign(root/"source",primary_rows=primary["routes"],
+              results_directory=root/"results",audit_seconds=2400)
+          if report["hop_coverage"]["scope"]["hop"]!=int(os.environ["HOPS"]): raise ValueError("audit hop scope differs")
+          print(json.dumps({k:v for k,v in report["hop_coverage"].items() if k!="accepted_route_identities"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hop-audit-${{ matrix.source_run }}-${{ matrix.hops }}
+          path: ${{ runner.temp }}/results/economic-independent-audit.json
+          if-no-files-found: error
+  coverage-union:
+    needs: independent-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hop-audit-*
+          path: ${{ runner.temp }}/audits
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46548215074
+          github-token: ${{ github.token }}
+          pattern: hop-audit-*
+          path: ${{ runner.temp }}/baseline
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46548215074
+          github-token: ${{ github.token }}
+          name: all-hop-coverage
+          path: ${{ runner.temp }}/baseline-report
+      - name: Reconcile directed routes and canonical cycle identities across source campaigns
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import aggregate_signed_hop_coverage,aggregate_archived_hop_campaigns
+          root=Path(os.environ["RUNNER_TEMP"])
+          baseline=[json.loads((root/"baseline"/f"hop-audit-{h}"/"economic-independent-audit.json").read_bytes()) for h in range(2,7)]
+          baseline_raw=(root/"baseline-report/all-hop-coverage.json").read_bytes()
+          if hashlib.sha256(baseline_raw).hexdigest()!="69628200ca292cbdd83eb5902c3579ba6e07d086be72921a6a89d0fcd9124424":
+              raise ValueError("baseline coverage digest differs")
+          if aggregate_signed_hop_coverage(baseline,fresh_source_capture=False)!=json.loads(baseline_raw):
+              raise ValueError("baseline five-hop independent reconciliation differs")
+          campaigns={46527899399:baseline}
+          for run in (46501401372,46463513632,46428596952):
+              campaigns[run]=[json.loads((root/"audits"/f"hop-audit-{run}-{h}"/"economic-independent-audit.json").read_bytes()) for h in range(2,7)]
+          result=aggregate_archived_hop_campaigns(campaigns)
+          (root/"archived-hop-union.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({**result,"by_hops":{h:{k:v for k,v in r.items() if k!="route_evidence"} for h,r in result["by_hops"].items()}}))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("|Hops|Distinct accepted routes|New vs baseline|Distinct exact|Canonical directed cycles|\n|---:|---:|---:|---:|---:|\n")
+              for h,r in result["by_hops"].items():
+                  f.write(f"|{h}|{r['distinct_signed_routes']}|{r['new_distinct_routes_vs_first_campaign']}|{r['distinct_exact_native_routes']}|{r['rotation_independent_directed_cycles']}|\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archived-hop-union
+          path: ${{ runner.temp }}/archived-hop-union.json
+          if-no-files-found: error
