@@ -61,7 +61,7 @@ jobs:
           from arb.m5_economic_campaign import archived_dlmm_capacity_plan
           root=Path(os.environ["RUNNER_TEMP"])
           plan=archived_dlmm_capacity_plan(root/"source",root/"prior",root/"audit",baseline_run=46540030543)
-          assert plan["original_blocked_samples"]==282
+          assert plan["original_blocked_samples"]==290 and plan["original_blocked_routes"]==43
           (root/"experimental-plan.json").write_text(json.dumps(plan,indent=2)+"\n")
           matrix=[s["control"] for s in plan["selected"]]
           with open(os.environ["GITHUB_OUTPUT"],"a") as f:
