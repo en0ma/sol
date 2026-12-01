@@ -2026,7 +2026,8 @@ def archived_capacity_inputs(source_directory,results_directory,audit_directory,
     return originals,report,prior,digests
 
 
-def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN):
+def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN,
+                                extended_range=False):
     """Replay only archived DLMM-blocked rows, retaining original grid coverage.
 
     This uses the same fresh grid refinement, source-byte decoder and rank
@@ -2034,28 +2035,38 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     unchanged; newly observed complete samples are an isolated experiment.
     """
     from arb.m5_source_indicative_route_chain import (
-        DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS)
+        DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS,
+        RANGE_CAPACITY_REFINEMENT_POLICY,native_range_blocked)
+    if type(extended_range) is not bool or (extended_range and baseline_run!=46540030543):
+        raise ValueError("extended native range experiment requires pinned #331 source")
     originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
         baseline_run=baseline_run)
     dust_mode=baseline_run!=PUMP_FLAT_329_PINNED_RUN
     native_policy=report.get("native_pricing_policy") if dust_mode else None
     rows=[];recovered=[];blocked_samples=0
+    blocked_by_venue=defaultdict(int)
     for old in report["pricing_rows"]:
         old_plan=old.get("size_plan")
         def eligible(sample):
             prefix=sample.get("blocked_native_prefix") or {}
             venue=prefix.get("blocked_venue")
+            if extended_range:
+                return venue=="meteora_dlmm" or native_range_blocked(venue,prefix.get("native_reason"))
             return (prefix.get("native_reason") in DUST_REASONS.get(venue,()) if dust_mode
                     else venue=="meteora_dlmm")
         blocked=[s for s in (old_plan or {}).get("samples",[]) if eligible(s)]
         if not blocked:
             continue
         blocked_samples+=len(blocked)
+        if extended_range:
+            for sample in blocked:
+                blocked_by_venue[sample["blocked_native_prefix"]["blocked_venue"]]+=1
         original=originals[old["id"]]
         f=_fixture(Path(source_directory),original)
         grid=source_size_grid(f)
         plan,meta=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
-            capacity_refinement=DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True)
+            capacity_refinement=(RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
+                DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True))
         old_by_size={s["amount"]:s for s in old_plan["samples"]}
         for sample in plan["samples"]:
             if sample["amount"] in old_by_size and sample!=old_by_size[sample["amount"]]:
@@ -2065,6 +2076,15 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         rows.append(row)
         capacity=(meta or {}).get("native_dust_refinement" if dust_mode else "dlmm_capacity_refinement") or {}
         amounts=set(capacity.get("additional_amounts",[]))
+        range_amount_sources={}
+        if extended_range:
+            amounts=set()
+            for key in ("dlmm_capacity_refinement","native_range_refinement"):
+                for amount in ((meta or {}).get(key) or {}).get("additional_amounts",[]):
+                    if amount in range_amount_sources:
+                        raise ValueError("duplicate extended native refinement amount")
+                    range_amount_sources[amount]=key
+                    amounts.add(amount)
         for sample in plan["samples"]:
             if sample["amount"] not in amounts:
                 continue
@@ -2077,6 +2097,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
                 "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
                 "estimated_net":sample["estimated_net"],
+                **({"refinement_source":range_amount_sources[sample["amount"]]} if extended_range else {}),
                 **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
                    if sample.get("campaign_native_pricing_policy") is not None else {}),
                 "original_route_complete":any(
@@ -2099,7 +2120,11 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
-        "policy":DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY,
+        "policy":(RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
+            DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY),
+        **({"original_blocked_samples_by_venue":dict(sorted(blocked_by_venue.items())),
+            "recovered_by_refinement":{key:sum(r["refinement_source"]==key for r in recovered)
+                for key in ("dlmm_capacity_refinement","native_range_refinement")}} if extended_range else {}),
         "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
         "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
         "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
@@ -2290,8 +2315,9 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
     if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY:
         rebuilt=archived_timestamp_activation_plan(source_directory,results_directory,audit_directory)
     else:
+        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
-            baseline_run=plan.get("baseline_run"))
+            baseline_run=plan.get("baseline_run"),extended_range=plan.get("policy")==RANGE_CAPACITY_REFINEMENT_POLICY)
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)
@@ -2330,6 +2356,8 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
             "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
         **({"timestamp_observations":rebuilt["observations"]}
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else {}),
+        **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","recovered_by_refinement")}
+            if "recovered_by_refinement" in rebuilt else {}),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),
