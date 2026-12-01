@@ -930,3 +930,18 @@ class FreshCoveragePartitionTests(unittest.TestCase):
         self.assertEqual(result["fresh_long_hop_accepted_packet_count"],2)
         with self.assertRaisesRegex(ValueError,"reuses primary"):
             audit_signature_partition(primary,economic,{**coverage,"packet_signatures":["a0","c2"]})
+
+
+class Archived331ReplayPartitionTests(unittest.TestCase):
+    def test_all_replays_must_be_disjoint_from_both_originals(self):
+        from arb.m5_primary_331_replay import reserve_replay_partition
+        originals={"a","b","c","d"}
+        pairs={"EC-00032":({"a","b"},{"packet_signatures":["a","b","e","f"]}),
+               "EC-00094":({"c","d"},{"packet_signatures":["c","d","g","h"]})}
+        self.assertEqual(reserve_replay_partition(originals,pairs),set("abcdefgh"))
+        for invalid in (["c","d","a","h"],["c","d","e","h"],["c","d","g","g"]):
+            with self.assertRaises(ValueError):
+                reserve_replay_partition(originals,{**pairs,"EC-00094":({"c","d"},
+                    {"packet_signatures":invalid})})
+        with self.assertRaises(ValueError):
+            reserve_replay_partition(originals,{"EC-00032":pairs["EC-00032"]})

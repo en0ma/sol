@@ -2210,7 +2210,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
             continue
         original=originals[row["id"]]
         fixture=pinned_coverage_fixture(source_directory,original,row)
-        six_hop_footprints[row["id"]]=source_footprint(fixture)
+        six_hop_footprints[row["id"]]=source_footprint(fixture,contextual_v2=True)
     selection=select_nonpositive_coverage_controls(report["pricing_rows"],
         six_hop_footprints=six_hop_footprints)
     # Only original source fixtures with the exact recomputed plan and

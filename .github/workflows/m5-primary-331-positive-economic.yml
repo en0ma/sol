@@ -1,0 +1,140 @@
+name: M5 Primary 331 Positive Economic Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-primary-331-positive-economic.yml"
+      - "arb/m5_primary_331_replay.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-clock-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [EC-00032, EC-00094]
+    env:
+      REPLAY_ID: ${{ matrix.rid }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - name: Install pinned simulator and native SDK
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_m5_dlmm_offline_clock.py
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline fork unavailable")
+          PY
+      - name: Reproduce the pinned selected control in a separate isolated fork
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 -m arb.m5_primary_331_replay replay --source "$RUNNER_TEMP/source" --prior "$RUNNER_TEMP/prior" --audit-directory "$RUNNER_TEMP/audit" --output "$RUNNER_TEMP/replay" --rid "$REPLAY_ID"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: replay-${{ matrix.rid }}
+          path: ${{ runner.temp }}/replay/
+          if-no-files-found: error
+
+  independent-replay-audit:
+    needs: exact-clock-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: fresh-coverage-6
+          path: ${{ runner.temp }}/lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: replay-EC-00032
+          path: ${{ runner.temp }}/replays/replay-EC-00032
+      - uses: actions/download-artifact@v4
+        with:
+          name: replay-EC-00094
+          path: ${{ runner.temp }}/replays/replay-EC-00094
+      - name: Independently audit retained source, signed replays and original account-lock rejection
+        run: |
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m arb.m5_primary_331_replay audit --source "$RUNNER_TEMP/source" --prior "$RUNNER_TEMP/prior" --audit-directory "$RUNNER_TEMP/audit" --replays "$RUNNER_TEMP/replays" --lock-directory "$RUNNER_TEMP/lock" --output "$RUNNER_TEMP/independent.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-primary-331-independent-replay-audit
+          path: ${{ runner.temp }}/independent.json
+          if-no-files-found: error
