@@ -279,7 +279,7 @@ def positive_peak_proposal(samples,upper):
     """
     amounts=[s["amount"] for s in samples]
     if (type(upper) is not int or not 0<=upper<2**64 or not amounts
-            or len(amounts)>40 or amounts!=sorted(set(amounts))
+            or len(amounts)>42 or amounts!=sorted(set(amounts))
             or any(type(a) is not int or not 0<a<2**64 for a in amounts)):
         raise ValueError("invalid positive economic neighborhood")
     best=best_positive_sample(samples)
@@ -2006,6 +2006,17 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             item=min(choices,key=lambda r:(r["original_route_complete"],r["id"],abs(r["amount"]-BASE),r["amount"]))
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
+    # One independently recovered but formerly entirely unpriced route
+    # with nonpositive gross and unknown cost is a valid execution-only
+    # control. Prefer the longest route; never compare its net across mints.
+    # Keep it separate from the costed controls and the positive inventory.
+    uncosted=[r for r in recovered if r["id"] not in used and not r["original_route_complete"]
+        and r["hops"] in (4,5,6) and r["estimated_net"] is None and type(r["gross"]) is int
+        and r["gross"]<=0 and r["output"]-r["amount"]==r["gross"]]
+    if uncosted:
+        item=min(uncosted,key=lambda r:(-r["hops"],r["id"],abs(r["amount"]-BASE),r["amount"]))
+        selected.append({**item,"control":"uncosted-"+item["id"],"nonpositive":True,
+            "uncosted_negative_gross":True})
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
         "policy":DLMM_CAPACITY_REFINEMENT_POLICY,"baseline_run":PUMP_FLAT_329_PINNED_RUN,
         "baseline_artifact_digests":PUMP_FLAT_329_DIGESTS,"original_packets":sorted(prior),
@@ -2120,7 +2131,10 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
     model=contextual_economic_model(fixture,amount_in=selected["amount"],
         **({"allow_orca_zero_output_crossings":True} if orca_mode else {}))
     net=selected.get("estimated_net")
-    uncosted=orca_mode and selected.get("uncosted_negative_gross") is True
+    uncosted=selected.get("uncosted_negative_gross") is True
+    if uncosted and not orca_mode and (original["hops"] not in (4,5,6)
+            or selected.get("original_route_complete") is not False):
+        raise ValueError("archived uncosted DLMM control not a recovered long-hop route")
     if orca_mode:
         crossings=[{"index":leg["index"],"pool":leg["pool"],"input":leg["input_base_units"],
             "output":leg["output_base_units"],"ticks":leg["experimental_orca_zero_output_crossings"]}
@@ -2136,7 +2150,10 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
             or model.get("output_base_units")!=selected["output"]
             or model.get("gross_delta")!=selected["gross"]
             or model.get("estimated_net_delta")!=selected["estimated_net"]
-            or (uncosted and (net is not None or selected["gross"]>0 or selected["nonpositive"] is not True))
+            or (uncosted and (net is not None or type(selected["gross"]) is not int or selected["gross"]>0
+                or selected["gross"]!=selected["output"]-selected["amount"]
+                or model.get("estimated_message_fee_base_units") is not None
+                or selected["nonpositive"] is not True))
             or (not uncosted and (type(net) is not int or selected["nonpositive"] is not (net<=0)))
             or (not orca_mode and selected["nonpositive"] and original["hops"] not in (4,5,6))
             or any(model.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
@@ -2170,6 +2187,7 @@ def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prio
         fixture=fixture,observed_unix=model["pricing_clock"]["clock"]["unix_timestamp"])
     sensitivity=signed_priority_fee_sensitivity(fixture,receipt,core)
     return {"status":"INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED","new_packets":sorted(seen-set(prior)),
+        **({"uncosted_negative_gross":True} if selected.get("uncosted_negative_gross") is True else {}),
         "core":core,"clock":clock,"comparison":comparison,"economics":costs,"priority_sensitivity":sensitivity,
         "source_terminal_matches":core["positive_post_balances"][-1]==model["output_base_units"],
         "net_profit_verified":False,**SAFE}
@@ -2248,6 +2266,9 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),
+        **({"uncosted_negative_gross_controls":sum(s.get("uncosted_negative_gross") is True for s in rebuilt["selected"]),
+            "uncosted_negative_gross_accepted":sum(r.get("uncosted_negative_gross") is True for r in accepted)}
+           if any(s.get("uncosted_negative_gross") is True for s in rebuilt["selected"]) else {}),
         "positive_estimated_net_with_parity":sum(type(r["economics"]["estimated_net_delta_start_mint_base_units"]) is int
             and r["economics"]["estimated_net_delta_start_mint_base_units"]>0 for r in matched),
         "new_packets":sorted(seen-set(plan["original_packets"])),"rows":rows,
