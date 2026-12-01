@@ -431,10 +431,31 @@ def permissioned_dlmm_clock_parity_unverified(activation, *, offline_clock_attes
         raise ValueError("offline Clock attestation flag must be boolean")
     return activation["pair_type"]==1 and not offline_clock_attested
 
+def contextual_dlmm_discovery_gate(activation,clock,*,allow_timestamp_research=False):
+    """Source eligibility is separate from execution-clock evidence.
+
+    Timestamp-activated restricted pairs may enter the research graph
+    only under explicit capture-and-replay policy, never as executable
+    inventory. The final source fixture rechecks activation independently.
+    """
+    from arb.meteora_dlmm import swap_activation_evidence
+    if type(allow_timestamp_research) is not bool:
+        raise ValueError("explicit timestamp research discovery policy required")
+    ev=swap_activation_evidence(activation,slot=clock["slot"],unix_timestamp=clock["unix_timestamp"])
+    timestamp=activation["pair_type"] in (1,2) and activation["activation_type"]==1
+    if not allow_timestamp_research and permissioned_dlmm_clock_parity_unverified(activation) and timestamp:
+        return ev,"PERMISSIONED_DLMM_TIMESTAMP_CLOCK_PARITY_UNVERIFIED",False
+    if not ev["swap_eligible"]:
+        return ev,ev["reason"],False
+    return ev,None,allow_timestamp_research and timestamp
+
+
 def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
           require_dlmm_swap_eligible=False,prefer_start_mint_coverage=False,
-          historical_recovery=False,batch_pool_headers=False):
+          historical_recovery=False,batch_pool_headers=False,allow_timestamp_research=False):
     local_rpc_only(rpc)
+    if type(allow_timestamp_research) is not bool or (allow_timestamp_research and not require_dlmm_swap_eligible):
+        raise ValueError("timestamp research requires source activation gate")
     if type(batch_pool_headers) is not bool:
         raise ValueError("invalid source pool header batching option")
     if maximum_per_venue is not None and (type(maximum_per_venue) is not int
@@ -471,26 +492,17 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
                 if not batch_pool_headers:
                     authenticated=snapshot(rpc,pool,venue)
                 if require_dlmm_swap_eligible and venue=="meteora_dlmm":
-                    from arb.meteora_dlmm import swap_activation_evidence
                     activation=authenticated.get("source_swap_activation")
-                    result=swap_activation_evidence(activation,slot=clock["slot"],
-                        unix_timestamp=clock["unix_timestamp"])
-                    # Permissioned pools enforce Clock-based activation inside
-                    # the deployed swap. Source Clock is authenticated here,
-                    # but the source-disconnected offline Surfpool does not
-                    # attest that its Clock matches that source snapshot.
-                    # Never infer offline execution readiness from source time.
-                    if permissioned_dlmm_clock_parity_unverified(activation) and activation["activation_type"]!=0:
+                    result,rejection,requires_contextual_clock=contextual_dlmm_discovery_gate(
+                        activation,clock,allow_timestamp_research=allow_timestamp_research)
+                    if rejection is not None:
                         rejected_swap_pools.append({"venue":venue,"pool":pool,
-                            "reason":"PERMISSIONED_DLMM_TIMESTAMP_CLOCK_PARITY_UNVERIFIED",
-                            "source_swap_activation":result})
-                        continue
-                    if not result["swap_eligible"]:
-                        rejected_swap_pools.append({"venue":venue,"pool":pool,
-                            "reason":result["reason"],
-                            "source_swap_activation":result})
+                            "reason":rejection,"source_swap_activation":result})
                         continue
                     authenticated["source_swap_eligibility"]=result
+                    if requires_contextual_clock:
+                        authenticated["timestamp_activation_requires_contextual_capture_and_replay"]=True
+                        authenticated["offline_clock_parity_attested"]=False
                     if activation["pair_type"]==1:
                         authenticated["offline_slot_alignment_required"]=True
                 pools[venue].append(authenticated)
@@ -540,6 +552,10 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
             "route_candidates":routes,"failed_pool_checks":failures,
             "source_swap_eligibility_rejections":rejected_swap_pools,
             "source_clock_for_swap_gate":clock,
+            **({"timestamp_research_admission_policy":"SOURCE_ELIGIBLE_CONTEXTUAL_CAPTURE_REQUIRED_V1",
+                "timestamp_research_admitted_pools":sorted(p["pool"] for p in pools.get("meteora_dlmm",[])
+                    if p.get("timestamp_activation_requires_contextual_capture_and_replay") is True)}
+               if allow_timestamp_research else {}),
             "signed_atomic_simulation_verified":False,**SAFETY}
 
 def main():

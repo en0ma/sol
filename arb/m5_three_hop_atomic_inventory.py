@@ -160,6 +160,10 @@ def diversified_three_hop_graph(readiness, maximum=100, *,
         graph["fee_conversion_topology_pool_count"]=fee_index.pool_count
         graph["fee_conversion_topology_routes_with_candidates"]=sum(
             r["fee_conversion_path_candidates"]["candidate_count"]>0 for r in result)
+    if readiness.get("timestamp_research_admission_policy") is not None:
+        if readiness["timestamp_research_admission_policy"]!="SOURCE_ELIGIBLE_CONTEXTUAL_CAPTURE_REQUIRED_V1":
+            raise ValueError("unknown timestamp research discovery policy")
+        graph["timestamp_research_admission_policy"]=readiness["timestamp_research_admission_policy"]
     graph.update(routes=result,connected_cycles=len(result),
         cycle_budget=maximum,cycle_inventory_truncated=True,
         cycle_count_is_exhaustive=False,

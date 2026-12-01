@@ -389,6 +389,22 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         result["contextual_source_clock"]=clock_proof
         result["contextual_clock_recapture"]=clock_recapture
     verify(result)
+    if graph.get("timestamp_research_admission_policy") is not None:
+        if graph["timestamp_research_admission_policy"]!="SOURCE_ELIGIBLE_CONTEXTUAL_CAPTURE_REQUIRED_V1":
+            raise ValueError("unknown timestamp research capture policy")
+        from arb.dlmm_offline_clock import _restricted_dlmm_states,contextual_replay_target,contextual_dlmm_activation_requirements
+        _,restricted=_restricted_dlmm_states(result)
+        if any(state["activation_type"]==1 for _,state in restricted):
+            # Capture may observe different status/activation than discovery.
+            # Re-open the actual source bytes and retained usable Clock; do
+            # not admit an unsupported or pre-activation timestamp fixture.
+            pricing=contextual_replay_target(result)
+            requirements=contextual_dlmm_activation_requirements(result,pricing)
+            result["timestamp_dlmm_capture_activation"]={
+                "policy":graph["timestamp_research_admission_policy"],
+                "source_pricing_clock":pricing,"requirements":requirements,
+                "manifest_sha256":result["state_account_manifest_sha256"],
+                "source_bank_reproduced":False,"offline_clock_parity_attested":False,**SAFE}
     if allow_sparse_orca:
         from arb.whirlpool_ticks import verify_sparse_tick_fixture
         verify_sparse_tick_fixture(result)

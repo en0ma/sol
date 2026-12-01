@@ -257,7 +257,7 @@ jobs:
                         maximum_per_venue=None,
                         require_dlmm_swap_eligible=True,
                         prefer_start_mint_coverage=True,historical_recovery=True,
-                        batch_pool_headers=True)
+                        batch_pool_headers=True,allow_timestamp_research=True)
           assert readiness["source_pool_count_limit"] is None
           assert readiness["source_pool_per_venue_limit"] is None
           assert readiness["all_selected_pool_hints_attempted"] is True
@@ -281,6 +281,7 @@ jobs:
               "authentication_failures":len(readiness["failed_pool_checks"]),
               "source_pool_header_batch_metrics":readiness["source_pool_header_batch_metrics"],
               "activation_rejections":len(readiness["source_swap_eligibility_rejections"]),
+              "timestamp_research_admitted_pools":readiness["timestamp_research_admitted_pools"],
               "pool_count_limit":None,"signed_control_target":140,
               "cycle_search_exhaustive":False,
               "actionable":False,"broadcast":False,"live_execution_approved":False}

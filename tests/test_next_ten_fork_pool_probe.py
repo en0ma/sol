@@ -156,3 +156,24 @@ class BatchedPoolHeaderTests(unittest.TestCase):
         self.assertEqual(len(result["failed_pool_checks"]),2)
         self.assertIsNone(result["source_pool_count_limit"])
         self.assertTrue(result["all_selected_pool_hints_attempted"])
+
+
+class TimestampResearchDiscoveryTests(unittest.TestCase):
+    def test_timestamp_research_requires_actual_source_activation(self):
+        from arb.next_ten_fork_pool_probe import contextual_dlmm_discovery_gate
+        state={"status":0,"pair_type":1,"activation_type":1,"activation_point":100,
+            "pre_activation_duration":0,"pre_activation_swap_address":None}
+        clock={"slot":200,"unix_timestamp":101}
+        ev,reason,required=contextual_dlmm_discovery_gate(state,clock)
+        self.assertTrue(ev["swap_eligible"])
+        self.assertEqual(reason,"PERMISSIONED_DLMM_TIMESTAMP_CLOCK_PARITY_UNVERIFIED")
+        self.assertFalse(required)
+        ev,reason,required=contextual_dlmm_discovery_gate(state,clock,allow_timestamp_research=True)
+        self.assertIsNone(reason)
+        self.assertTrue(required)
+        for st,cl in (({**state,"status":1},clock),(state,{**clock,"unix_timestamp":99})):
+            ev,reason,required=contextual_dlmm_discovery_gate(st,cl,allow_timestamp_research=True)
+            self.assertFalse(ev["swap_eligible"])
+            self.assertIsNotNone(reason)
+            self.assertFalse(required)
+        self.assertTrue(contextual_dlmm_discovery_gate({**state,"pair_type":2},clock,allow_timestamp_research=True)[2])
