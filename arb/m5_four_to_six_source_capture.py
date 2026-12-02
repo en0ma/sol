@@ -299,6 +299,17 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
+    programs={PROGRAMS[l["venue"]] for l in legs}
+    if any(l["venue"]=="pumpswap" for l in legs):
+        from arb.pumpswap_fee_account import PROGRAM as FEE
+        programs.add(FEE)
+    program_reads=[]
+    if direct_upstream:
+        def read_programs(keys):
+            response=direct_contextual_read(keys)
+            program_reads.append({"addresses":list(keys),"response":response})
+            return dict(zip(keys,response["value"]))
+        captured_programs=program_data_accounts(rpc,programs,read_accounts=read_programs)
     read_accounts=(direct_contextual_read if direct_upstream else
         lambda keys:call(rpc,"getMultipleAccounts",
             [keys,{"encoding":"base64","commitment":"confirmed"}]))
@@ -398,17 +409,10 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 if directional.get("input_is_x") is not (mints[i]==state["token_x_mint"]):
                     raise ValueError("DLMM contextual source direction changed")
                 verify_directional_bin_snapshot(leg["pool"],directional,accounts)
-    programs={PROGRAMS[l["venue"]] for l in legs}
-    if any(l["venue"]=="pumpswap" for l in legs):
-        from arb.pumpswap_fee_account import PROGRAM as FEE
-        programs.add(FEE)
-    program_reads=[]
     if direct_upstream:
-        def read_programs(keys):
-            response=direct_contextual_read(keys)
-            program_reads.append({"addresses":list(keys),"response":response})
-            return dict(zip(keys,response["value"]))
-        accounts.update(program_data_accounts(rpc,programs,read_accounts=read_programs))
+        if set(accounts)&set(captured_programs):
+            raise ValueError("program and pricing state account inventories overlap")
+        accounts.update(captured_programs)
     else:
         accounts.update(program_data_accounts(rpc,programs))
     result={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",

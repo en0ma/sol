@@ -400,7 +400,7 @@ def direct_capture_proof(fixture,addresses,response,program_reads):
         keys=read["addresses"];observed=read["response"]
         context=observed.get("context",{}).get("slot")
         values=observed["value"]
-        if (not _u64(context) or context<slot or not isinstance(keys,list)
+        if (not _u64(context) or context>slot or not isinstance(keys,list)
                 or not 1<=len(keys)<=100 or len(set(keys))!=len(keys)
                 or len(values)!=len(keys) or set(keys)&set(actual)):
             raise ValueError("direct upstream program read identity differs")
@@ -431,6 +431,8 @@ def direct_capture_proof(fixture,addresses,response,program_reads):
         "requested_addresses":addresses,"contextual_response_sha256":_digest(response),
         "absent_addresses":sorted(k for k,v in state.items() if v is None),
         "program_read_slots":dict(sorted(program_slots.items())),
+        "oldest_program_read_slot":min(program_slots.values()),
+        "program_capture_precedes_contextual_state":True,
         "program_account_fingerprints_sha256":_digest({k:account_fingerprint(v) for k,v in actual.items()}),
         "programs_same_bank_attested":False,"provider_consensus_attested":False,**SAFE}
 

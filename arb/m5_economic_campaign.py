@@ -1358,6 +1358,11 @@ def validate_source_inventory(source):
         "ROUTE_WORKLOAD_REACHED" if workload is not None and attempted==workload else "TIME_BUDGET_REACHED")
     if source.get("stop_reason")!=expected_stop:
         raise ValueError("incomplete economic source inventory")
+    direct=source.get("direct_capture_policy")
+    if direct is not None:
+        from arb.shadow_upstream_market import DIRECT_CAPTURE_POLICY
+        if direct!=DIRECT_CAPTURE_POLICY:
+            raise ValueError("unknown direct upstream capture policy")
     captured = []
     for i,r in enumerate(source["routes"]):
         if (r.get("id") != "EC-%05d" % i or r.get("fixture") != "economic-source-%05d.json" % i
@@ -1369,7 +1374,16 @@ def validate_source_inventory(source):
                     or any(not isinstance(r.get(k),str) or len(r[k]) != 64
                            for k in ("fixture_sha256","manifest_sha256"))):
                 raise ValueError("invalid captured economic source identity")
+            if (direct is not None and (not isinstance(r.get("direct_capture_proof"),dict)
+                    or r["direct_capture_proof"].get("policy")!=direct
+                    or r["direct_capture_proof"].get("context_slot")!=r["source_slot"]
+                    or r["direct_capture_proof"].get("manifest_sha256")!=r["manifest_sha256"])):
+                raise ValueError("direct upstream capture row identity differs")
+            if direct is None and "direct_capture_proof" in r:
+                raise ValueError("unexpected direct upstream capture row")
             captured.append(r)
+        elif "direct_capture_proof" in r:
+            raise ValueError("blocked direct upstream capture retained proof")
     if source.get("source_captured") != len(captured):
         raise ValueError("economic source captured count mismatch")
     return captured

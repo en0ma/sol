@@ -19,7 +19,7 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
               source_probe=None,route_builder=None,shadow_directory=None,
               shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16,
-              shadow_rotation_offset=None,shadow_upstream_market=False):
+              shadow_rotation_offset=None,shadow_upstream_market=False,shadow_direct_upstream=False):
     """Separate authenticated topology coverage from executable/quoted starts."""
     from arb.m5_seven_venue_route_scan import ORDER
     from arb.m5_three_hop_atomic_inventory import diversified_three_hop_graph
@@ -32,7 +32,8 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
             type(target_unique_starts)is not int or not 1<=target_unique_starts<=100000):
         raise ValueError("invalid discovery limits")
     shadow=shadow_directory is not None
-    if type(shadow_upstream_market) is not bool or (shadow_upstream_market and not shadow):
+    if (type(shadow_upstream_market) is not bool or type(shadow_direct_upstream) is not bool
+            or (shadow_upstream_market and not shadow) or (shadow_direct_upstream and not shadow_upstream_market)):
         raise ValueError("upstream market observation requires explicit shadow mode")
     if shadow_upstream_market:
         from arb.shadow_upstream_market import source_provider_endpoint
@@ -76,7 +77,8 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
         return shadow_economic_scan(rpc,readiness,shadow_directory,capture_limit=candidate_budget,
             capture_seconds=shadow_capture_seconds,pricing_seconds=shadow_pricing_seconds,
             max_slot_lag=shadow_max_slot_lag,target_unique_starts=target_unique_starts,
-            rotation_offset=shadow_rotation_offset,upstream_market=shadow_upstream_market)
+            rotation_offset=shadow_rotation_offset,upstream_market=shadow_upstream_market,
+            direct_upstream=shadow_direct_upstream)
     route_builder=route_builder or diversified_three_hop_graph
     graph=route_builder(readiness,maximum=candidate_budget,
                         allow_start_rotations=True)
@@ -143,7 +145,7 @@ def shadow_freshness(source_slot,before,after,max_slot_lag):
 
 def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
                          pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset=None,
-                         upstream_market=False):
+                         upstream_market=False,direct_upstream=False):
     """Capture fresh 2–6-hop source fixtures then price on original bytes.
 
     This process never invokes the isolated signer or simulation methods.
@@ -158,7 +160,8 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     local_rpc_only(rpc)
     validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag)
-    if type(upstream_market) is not bool:
+    if (type(upstream_market) is not bool or type(direct_upstream) is not bool
+            or (direct_upstream and not upstream_market)):
         raise ValueError("explicit upstream market observation option required")
     if upstream_market:
         from arb.shadow_upstream_market import source_provider_endpoint
@@ -172,6 +175,11 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
     root.mkdir(parents=True,exist_ok=False)
     start=time.monotonic()
     rows=[];observations=[]
+    if direct_upstream:
+        from arb.shadow_upstream_market import direct_head_slot
+        slot_reader=direct_head_slot
+    else:
+        slot_reader=lambda:observed_source_slot(rpc)
     pricing_elapsed=0.0
     def price_now(original):
         nonlocal pricing_elapsed
@@ -179,11 +187,11 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
             return
         started=time.monotonic()
         fixture=_fixture(root,original)
-        before=observed_source_slot(rpc)
+        before=slot_reader()
         priced=price_captured_route(fixture,original,optimize_positive=False,
             native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
         priority=shadow_priority_sensitivity(fixture,priced)
-        after=observed_source_slot(rpc)
+        after=slot_reader()
         proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
         elapsed=time.monotonic()-started
         pricing_elapsed+=elapsed
@@ -218,14 +226,15 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
             "within_slot_budget_positive_models":shadow_current_candidates(local_rank,
                 observations[-1:],after,max_slot_lag),"net_profit_verified":False,**SAFE})
     source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
-        capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset)
+        capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset,
+        **({"direct_upstream":True} if direct_upstream else {}))
     raw=(root/"economic-source-inventory.json").read_bytes()
     if json.loads(raw)!=source:
         raise ValueError("shadow retained source inventory differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,[])
     journal=verify_capture_journal(root,source)
-    final_slot=observed_source_slot(rpc)
+    final_slot=slot_reader()
     coverage=pricing_coverage(captured,rows)
     ranked=rank_positive(rows)
     current=shadow_current_candidates(ranked,observations,final_slot,max_slot_lag)
@@ -254,6 +263,14 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
     if upstream_market:
         from arb.shadow_upstream_market import POLICY
         report.update(upstream_market_policy=POLICY,**shadow_market_coverage(observations))
+    if direct_upstream:
+        from arb.shadow_upstream_market import DIRECT_CAPTURE_POLICY
+        report.update(direct_capture_policy=DIRECT_CAPTURE_POLICY,
+            freshness_slot_domain="UPSTREAM_PROCESSED_HEAD",
+            direct_source_captured_count=len(captured),
+            direct_source_exact_clock_count=len(captured),
+            direct_source_priced_count=len(rows),
+            direct_source_provider_consensus_attested=False)
     _write(root/"shadow-economic-report.json",report)
     return report
 
@@ -367,8 +384,21 @@ def audit_shadow_scan(directory):
     if rotation is not None and (report.get("capture_rotation")!=rotation
             or report.get("attempted_route_identities")!=[r["legs"] for r in source["routes"]]):
         raise ValueError("shadow attempted route rotation evidence differs")
-    from arb.shadow_upstream_market import POLICY
+    from arb.shadow_upstream_market import POLICY,DIRECT_CAPTURE_POLICY
     market=report.get("upstream_market_policy")
+    direct=source.get("direct_capture_policy")
+    if direct not in (None,DIRECT_CAPTURE_POLICY) or direct!=report.get("direct_capture_policy"):
+        raise ValueError("direct upstream capture policy differs")
+    if direct:
+        if (market!=POLICY or report.get("freshness_slot_domain")!="UPSTREAM_PROCESSED_HEAD"
+                or report.get("direct_source_captured_count")!=len(captured)
+                or report.get("direct_source_exact_clock_count")!=len(captured)
+                or report.get("direct_source_priced_count")!=len(report["pricing_rows"])
+                or report.get("direct_source_provider_consensus_attested") is not False
+                or any(r.get("direct_capture_proof",{}).get("policy")!=DIRECT_CAPTURE_POLICY for r in captured)):
+            raise ValueError("direct upstream source coverage differs")
+    elif any("direct_capture_proof" in r for r in captured):
+        raise ValueError("unexpected direct upstream source evidence")
     if market not in (None,POLICY):
         raise ValueError("unknown upstream market observation policy")
     rows=report["pricing_rows"];observations=report["slot_observations"]
@@ -431,7 +461,10 @@ def audit_shadow_scan(directory):
         "captured_fixtures_rechecked":len(captured),"positive_message_fee_models":len(ranked),
         "within_slot_budget_positive_message_fee_models":len(current),
         "slot_observations_cryptographically_attested":False,"independent_svm_replay":False,
-        "net_profit_verified":False,**coverage,**market_coverage,**SAFE}
+        "net_profit_verified":False,**coverage,**market_coverage,
+        **({k:report[k] for k in ("direct_capture_policy","freshness_slot_domain",
+            "direct_source_captured_count","direct_source_exact_clock_count","direct_source_priced_count",
+            "direct_source_provider_consensus_attested")} if direct else {}),**SAFE}
 
 
 def audit_shadow_series(directory):
@@ -514,7 +547,7 @@ def audit_shadow_series(directory):
             "within_slot_budget_at_quote_count":report["within_slot_budget_at_quote_count"],
             "within_slot_budget_at_publication_count":report["within_slot_budget_at_publication_count"],
             "complete_model_samples":audit["complete_model_samples"],
-            **{k:v for k,v in audit.items() if k.startswith("upstream_")},**SAFE})
+            **{k:v for k,v in audit.items() if k.startswith(("upstream_","direct_")) or k=="freshness_slot_domain"},**SAFE})
     # Prefer a modeled positive control, otherwise demonstrate a long hop.
     # Do not compare net base units across different starting mints.
     def footprint_order(choice):
@@ -603,14 +636,15 @@ def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
         candidate_budget=200,target_unique_starts=200,
         sleeper=time.sleep,scan=scan_once,shadow=False,
         shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16,
-        shadow_upstream_market=False):
+        shadow_upstream_market=False,shadow_direct_upstream=False):
     local_rpc_only(rpc)
     if (type(interval_seconds) not in (int,float) or
             not 1<=interval_seconds<=3600 or
             type(max_scans)is not int or max_scans<0):
         raise ValueError("invalid scanner schedule")
     if (type(shadow) is not bool or type(shadow_upstream_market) is not bool
-            or (shadow_upstream_market and not shadow)):
+            or type(shadow_direct_upstream) is not bool or (shadow_upstream_market and not shadow)
+            or (shadow_direct_upstream and not shadow_upstream_market)):
         raise ValueError("explicit shadow mode required")
     if shadow:
         validate_shadow_limits(shadow_capture_seconds,shadow_pricing_seconds,shadow_max_slot_lag)
@@ -628,6 +662,8 @@ def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
                     "shadow_rotation_offset":rotation_offset}
                 if shadow_upstream_market:
                     options["shadow_upstream_market"]=True
+                if shadow_direct_upstream:
+                    options["shadow_direct_upstream"]=True
             report=scan(rpc,registry,candidate_budget=candidate_budget,
                         target_unique_starts=target_unique_starts,**options)
             if shadow:
@@ -668,6 +704,8 @@ def main():
     parser.add_argument("--shadow-capture-seconds",type=int,default=60)
     parser.add_argument("--shadow-pricing-seconds",type=int,default=60)
     parser.add_argument("--shadow-max-slot-lag",type=int,default=16)
+    parser.add_argument("--shadow-direct-upstream",action="store_true",
+        help="capture pricing state directly from configured provider; requires upstream market mode")
     parser.add_argument("--shadow-upstream-market",action="store_true",
         help="explicit read-only upstream account and recent fee observations; never sign or submit")
     args=parser.parse_args()
@@ -677,7 +715,8 @@ def main():
         max_scans=args.max_scans,candidate_budget=args.candidate_budget,
         target_unique_starts=args.target_unique_starts,shadow=args.shadow_economics,
         shadow_capture_seconds=args.shadow_capture_seconds,shadow_pricing_seconds=args.shadow_pricing_seconds,
-        shadow_max_slot_lag=args.shadow_max_slot_lag,shadow_upstream_market=args.shadow_upstream_market)
+        shadow_max_slot_lag=args.shadow_max_slot_lag,shadow_upstream_market=args.shadow_upstream_market,
+        shadow_direct_upstream=args.shadow_direct_upstream)
 
 
 if __name__=="__main__":
