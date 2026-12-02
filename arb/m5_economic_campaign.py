@@ -968,9 +968,11 @@ def capture_inventory_checkpoint(root,report,*,completed,elapsed):
         raise ValueError("invalid capture checkpoint state")
     attempted=len(report["routes"])
     captured=sum(r["status"]=="SOURCE_CAPTURED" for r in report["routes"])
+    workload=report.get("capture_workload_limit")
+    stop=("CANDIDATES_EXHAUSTED" if attempted==report["candidate_count"] else
+          "ROUTE_WORKLOAD_REACHED" if workload is not None and attempted==workload else "TIME_BUDGET_REACHED")
     report.update(source_captured=captured,unattempted_candidates=report["candidate_count"]-attempted,
-        stop_reason=("TIME_BUDGET_REACHED" if attempted<report["candidate_count"]
-            else "CANDIDATES_EXHAUSTED") if completed else "SOURCE_CAPTURE_IN_PROGRESS",
+        stop_reason=stop if completed else "SOURCE_CAPTURE_IN_PROGRESS",
         capture_elapsed_seconds=round(elapsed,3))
     _write(root/"economic-source-inventory.json",report)
 
@@ -1071,7 +1073,8 @@ def pricing_coverage(captured,rows):
 
 
 
-def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
+def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
+            capture_limit=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1083,6 +1086,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
         raise ValueError("invalid economic capture runtime budget")
     if type(workers) is not int or not 1<=workers<=4:
         raise ValueError("invalid economic source worker count")
+    if capture_limit is not None and (type(capture_limit) is not int or capture_limit<1):
+        raise ValueError("invalid economic route capture workload")
     if workers>1:
         import os,math
         # Do not permit concurrent reads to bypass the shared RPC limiter.
@@ -1121,6 +1126,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if capture_limit is not None:
+        report["capture_workload_limit"]=capture_limit
     report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
     report["source_capture_checkpoint_interval"]=16
     capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
@@ -1160,7 +1167,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1):
     checkpoint=0
     journal=root/"economic-source-attempts.jsonl"
     with journal.open("w") as stream:
-        for batch in ordered_capture_batches(len(routes),workers=workers,deadline=deadline,work=work):
+        count=len(routes) if capture_limit is None else min(len(routes),capture_limit)
+        for batch in ordered_capture_batches(count,workers=workers,deadline=deadline,work=work):
             for row in batch:
                 if row["id"]!=candidate_rows[len(report["routes"])]["id"]:
                     raise ValueError("economic capture completion order differs")
@@ -2796,6 +2804,37 @@ def campaign_native_parity_summary(attempts):
         "net_profit_verified":False,**SAFE}
 
 
+def price_captured_route(fixture,original,*,optimize_positive=True,native_pricing_policy=None,
+                         capacity_refinement=False,fee_acquisition=True):
+    """Common source-native pricing stage for offline and read-only research.
+
+    No RPC calls, signer, hydration or simulation. The caller authenticates
+    fixture identity before entering; price errors remain explicit.
+    """
+    from arb.blockzilla_multihop import fixture_identity
+    fixture_identity(fixture,original)
+    if (fixture["state_accounts_observed_slot"]!=original["source_slot"]
+            or fixture["state_account_manifest_sha256"]!=original["manifest_sha256"]
+            or type(fee_acquisition) is not bool or any(original.get(k) is not False for k in SAFE)):
+        raise ValueError("economic pricing source identity differs")
+    f=fixture;r=original
+    row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
+    try:
+        row["size_grid"]=source_size_grid(f)
+        row["size_plan"],refinement=economic_size_plan(f,row["size_grid"],
+            optimize_positive=optimize_positive,native_pricing_policy=native_pricing_policy,
+            capacity_refinement=capacity_refinement)
+        if refinement is not None:
+            row["size_refinement"]=refinement
+    except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
+        row["pricing_error_class"] = type(exc).__name__
+    if fee_acquisition and row["size_plan"] is not None:
+        scenario=economic_fee_acquisition_research(f,row["size_plan"])
+        if scenario is not None:
+            row["fee_acquisition_research"]=scenario
+    return row
+
+
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False):
     import os
@@ -2832,20 +2871,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if time.monotonic() >= deadline:
             break
         f = _fixture(root,r,historical=True) if historical is not None else _fixture(root,r)
-        row = {**r,"size_plan":None,"net_profit_verified":False, **SAFE}
-        try:
-            row["size_grid"]=source_size_grid(f)
-            row["size_plan"],refinement=economic_size_plan(f,row["size_grid"],
-                optimize_positive=historical is None,native_pricing_policy=native_pricing_policy,
-                capacity_refinement=capacity_refinement)
-            if refinement is not None:
-                row["size_refinement"]=refinement
-        except (ValueError,RuntimeError,KeyError,TypeError,OSError,ArithmeticError) as exc:
-            row["pricing_error_class"] = type(exc).__name__
-        if row["size_plan"] is not None:
-            scenario=economic_fee_acquisition_research(f,row["size_plan"])
-            if scenario is not None:
-                row["fee_acquisition_research"]=scenario
+        row=price_captured_route(f,r,optimize_positive=historical is None,
+            native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement)
         rows.append(row)
     ranked = rank_positive(rows)
     report = {"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY", "source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
