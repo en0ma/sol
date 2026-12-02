@@ -132,5 +132,29 @@ class ShadowFreshnessTests(unittest.TestCase):
                 scan_once(RPC,{"pools":[]},source_probe=lambda *a,**k:source,shadow_directory="unused")
 
 
+class ShadowPriorityFeeTests(unittest.TestCase):
+    def test_wrapped_sol_priority_scenario_reprices_integer_lamports(self):
+        from arb.m5_signed_start_mint_economics import modeled_priority_fee_sensitivity,WSOL
+        from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+        source={"route_mints":[WSOL,"B",WSOL],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"a"*64,**SAFE}
+        clock={"clock":{"slot":42,"unix_timestamp":100},"source_slot":42,**SAFE}
+        gross=10000+MESSAGE_FEE_SCENARIO
+        sample={"amount":100000,"output":100000+gross,"gross":gross,
+            "estimated_message_fee":MESSAGE_FEE_SCENARIO,"estimated_net":10000,
+            "status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","net_profit_verified":False,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock):
+            result=modeled_priority_fee_sensitivity(source,sample=sample,pricing_clock=clock)
+            self.assertEqual(result["scenarios"][0]["modeled_net"],10000)
+            self.assertEqual(result["scenarios"][3]["hypothetical_priority_fee_lamports"],40000)
+            self.assertEqual(result["scenarios"][3]["modeled_net"],-30000)
+            self.assertFalse(result["live_fee_quote_verified"])
+            self.assertIsNone(result["observed_compute_units"])
+            with self.assertRaisesRegex(ValueError,"invalid positive"):
+                modeled_priority_fee_sensitivity(source,sample={**sample,"estimated_net":10001},
+                    pricing_clock=clock)
+
+
 if __name__=="__main__":
     unittest.main()

@@ -66,7 +66,11 @@ jobs:
           assert report["signed_attempts"]==0 and report["source_pool_count_limit"] is None
           assert report["capture_attempts"]<=3
           assert report["source_captured"]>0 and report["pricing_attempted_candidates"]>0
-          print(json.dumps({k:report[k] for k in ("source_authenticated_pool_count","candidate_count",
+          assert report["inline_pricing"] is True
+          assert report["within_slot_budget_at_quote_count"]<=report["pricing_attempted_candidates"]
+          assert report["within_slot_budget_at_publication_count"]<=report["within_slot_budget_at_quote_count"]
+          print(json.dumps({k:report[k] for k in ("within_slot_budget_at_quote_count",
+              "within_slot_budget_at_publication_count","source_authenticated_pool_count","candidate_count",
               "source_captured","priced_candidates","costed_candidates","positive_model_count",
               "within_slot_budget_positive_model_count","final_observed_slot","elapsed_seconds")}))
           PY

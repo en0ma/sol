@@ -452,6 +452,73 @@ def signed_net_economics(receipt, *, start_mint, source_slot,
 PRIORITY_SENSITIVITY_MICROLAMPORTS=(0,1000,10000,100000,1000000)
 
 
+SHADOW_HYPOTHETICAL_COMPUTE_LIMIT=400000
+
+
+def modeled_priority_fee_sensitivity(fixture,*,sample,pricing_clock,compute_limit=SHADOW_HYPOTHETICAL_COMPUTE_LIMIT):
+    """Research-only total-fee repricing for a complete native size sample.
+
+    A hypothetical requested CU budget is not observed consumption or a
+    quote from a validator. Reuse source-native fee conversion at the
+    original contextual Clock for every distinct total lamport amount.
+    """
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    verify(fixture)
+    clock=contextual_pricing_clock(fixture)
+    if (clock is None or pricing_clock!=clock
+            or any(fixture.get(k) is not False for k in SAFE)
+            or any(sample.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or sample.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or type(compute_limit) is not int or not 0<compute_limit<=1400000):
+        raise ValueError("invalid shadow priority fee source identity")
+    amount=sample["amount"];output=sample["output"];gross=sample["gross"]
+    fee=sample["estimated_message_fee"];net=sample["estimated_net"]
+    policy=sample.get("campaign_native_pricing_policy")
+    if (type(amount) is not int or not 0<amount<2**64
+            or type(output) is not int or not 0<output<2**64
+            or type(gross) is not int or gross!=output-amount
+            or type(fee) is not int or not 0<=fee<2**64
+            or type(net) is not int or net!=gross-fee or net<=0
+            or policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)):
+        raise ValueError("invalid positive native fee scenario sample")
+    mint=fixture["route_mints"][0];slot=fixture["state_accounts_observed_slot"]
+    scenarios=[]
+    for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS:
+        priority=(compute_limit*rate+999999)//1000000
+        total=MESSAGE_FEE_SCENARIO+priority
+        cost=None;conversion=None
+        if mint==WSOL:
+            cost=total;reason="native WSOL valuation"
+        else:
+            convert=campaign_source_native_fee_conversion if policy is not None else source_native_fee_conversion
+            cost,conversion,reason=convert(fixture,start_mint=mint,source_slot=slot,
+                fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"],
+                **({"native_pricing_policy":policy} if policy is not None else {}))
+        if cost is not None and (type(cost) is not int or not 0<cost<2**64):
+            raise ValueError("invalid shadow native priority cost")
+        if cost is not None and mint!=WSOL and (not isinstance(conversion,dict)
+                or conversion.get("source_fee_lamports")!=total
+                or conversion.get("modeled_start_mint_fee_units")!=cost
+                or conversion.get("source_slot")!=slot or any(conversion.get(k) is not False for k in SAFE)):
+            raise ValueError("shadow priority fee conversion source differs")
+        if rate==0 and cost!=fee:
+            raise ValueError("shadow base message fee repricing differs")
+        scenarios.append({"micro_lamports_per_cu":rate,"hypothetical_priority_fee_lamports":priority,
+            "total_estimated_fee_lamports":total,"modeled_fee_start_mint":cost,
+            "modeled_net":gross-cost if cost is not None else None,
+            "conversion":conversion,"cost_reason":reason,**SAFE})
+    return {"status":"UNSIGNED_NATIVE_PRIORITY_FEE_SENSITIVITY_RESEARCH_ONLY","source_slot":slot,
+        "manifest_sha256":fixture["state_account_manifest_sha256"],"start_mint":mint,
+        "input_base_units":amount,"native_gross":gross,"base_message_estimate_lamports":MESSAGE_FEE_SCENARIO,
+        "pricing_clock":clock,"hypothetical_requested_compute_limit":compute_limit,
+        "observed_compute_units":None,"scenarios":scenarios,"live_fee_quote_verified":False,
+        "priority_cost_paid_verified":False,"account_funding_included":False,
+        "net_profit_verified":False,**SAFE}
+
+
 def signed_priority_fee_sensitivity(fixture,receipt,core,*,native_pricing_policy=None):
     """Reprice actual signed gross under explicit hypothetical priority fees.
 

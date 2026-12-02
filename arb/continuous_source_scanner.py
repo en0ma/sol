@@ -169,12 +169,14 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
         before=observed_source_slot(rpc)
         priced=price_captured_route(fixture,original,optimize_positive=False,
             native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+        priority=shadow_priority_sensitivity(fixture,priced)
         after=observed_source_slot(rpc)
         proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
         elapsed=time.monotonic()-started
         pricing_elapsed+=elapsed
         observations.append({"id":original["id"],"freshness":proof,
-            "pricing_elapsed_seconds":round(elapsed,6),**SAFE})
+            "pricing_elapsed_seconds":round(elapsed,6),
+            "hypothetical_priority_fee_sensitivity":priority,**SAFE})
         rows.append(priced)
         # Publish the route-local observation before reading the next route.
         # This is explicitly a snapshot at the recorded slot, never a live
@@ -218,6 +220,19 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
         "elapsed_seconds":round(time.monotonic()-start,6),**coverage,**SAFE}
     _write(root/"shadow-economic-report.json",report)
     return report
+
+
+def shadow_priority_sensitivity(fixture,priced):
+    """Reprice only the ranked positive sample; unknown costs stay unknown."""
+    from arb.m5_economic_campaign import rank_positive
+    from arb.m5_signed_start_mint_economics import modeled_priority_fee_sensitivity
+    ranked=rank_positive([priced])
+    if not ranked:
+        return None
+    best=ranked[0]
+    plan=priced["size_plan"]
+    sample=next(s for s in plan["samples"] if s["amount"]==best["amount"])
+    return modeled_priority_fee_sensitivity(fixture,sample=sample,pricing_clock=plan["pricing_clock"])
 
 
 def shadow_current_candidates(ranked,observations,final_slot,max_slot_lag):
@@ -290,6 +305,10 @@ def audit_shadow_scan(directory):
             native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
         if rebuilt!=rows[i]:
             raise ValueError("shadow native grid differs on independent recomputation")
+        if report["policy"]==SHADOW_POLICY and (
+                "hypothetical_priority_fee_sensitivity" not in observation
+                or observation["hypothetical_priority_fee_sensitivity"]!=shadow_priority_sensitivity(fixture,rebuilt)):
+            raise ValueError("shadow hypothetical priority fee scenario differs")
     ranked=rank_positive(rows)
     current=shadow_current_candidates(ranked,observations,report["final_observed_slot"],report["maximum_slot_lag"])
     if report["policy"]==SHADOW_POLICY:
