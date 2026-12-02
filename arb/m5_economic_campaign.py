@@ -1102,8 +1102,13 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
     from arb.m5_seven_venue_route_scan import ORDER
     from arb.opportunity_graph import cycles
-    from arb.pumpswap_local_simulation import local_rpc_only
-    local_rpc_only(rpc)
+    from arb.rpc import source_rpc_only,production_source_transport,PRODUCTION_SOURCE_TRANSPORT
+    source_rpc_only(rpc)
+    production=production_source_transport(rpc)
+    if production and not direct_upstream:
+        raise ValueError("production transport requires direct upstream capture")
+    if readiness.get("source_transport")!=(PRODUCTION_SOURCE_TRANSPORT if production else None):
+        raise ValueError("economic source transport differs from readiness")
     if type(seconds) is not int or not 60 <= seconds <= 1800:
         raise ValueError("invalid economic capture runtime budget")
     if type(workers) is not int or not 1<=workers<=4:
@@ -1158,6 +1163,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if production:
+        report["source_transport"]=PRODUCTION_SOURCE_TRANSPORT
     if direct_upstream:
         from arb.shadow_upstream_market import DIRECT_CAPTURE_POLICY
         report["direct_capture_policy"]=DIRECT_CAPTURE_POLICY
@@ -1191,10 +1198,14 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
                 if proof is None:
                     raise ValueError("direct upstream capture missing proof")
                 row["direct_capture_proof"]=proof
+            if production:
+                if fixture.get("source_transport")!=PRODUCTION_SOURCE_TRANSPORT:
+                    raise ValueError("production source fixture transport differs")
+                row["source_transport"]=PRODUCTION_SOURCE_TRANSPORT
             partial.replace(root/name)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             row.update(status="SOURCE_CAPTURE_BLOCKED",error_class=type(exc).__name__,diagnostic=str(exc)[:400])
-            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh","direct_capture_proof"):
+            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh","direct_capture_proof","source_transport"):
                 row.pop(k,None)
         finally:
             partial.unlink(missing_ok=True)
@@ -1288,6 +1299,11 @@ def _fixture(root, row, *, historical=False):
     fixture_identity(f,row)
     if f["state_accounts_observed_slot"] != row["source_slot"] or f["state_account_manifest_sha256"] != row["manifest_sha256"]:
         raise ValueError("economic source contextual identity mismatch")
+    from arb.rpc import PRODUCTION_SOURCE_TRANSPORT
+    if (f.get("source_transport")!=row.get("source_transport")
+            or f.get("source_transport") not in (None,PRODUCTION_SOURCE_TRANSPORT)
+            or (f.get("source_transport") is not None and "direct_upstream_capture" not in f)):
+        raise ValueError("economic fixture source transport differs")
     if "direct_upstream_capture" in f or "direct_capture_proof" in row:
         from arb.shadow_upstream_market import verify_direct_capture
         proof=verify_direct_capture(f)

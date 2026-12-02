@@ -9,7 +9,7 @@ from pathlib import Path
 from arb.next_ten_pair_fixture_export import venue_accounts,program_data_accounts
 from arb.next_ten_fork_pool_probe import PROGRAMS,DECODERS,MINT_KEYS,snapshot
 from arb.pumpswap_local_simulation import local_rpc_only
-from arb.rpc import call
+from arb.rpc import call,source_rpc_only,production_source_transport,PRODUCTION_SOURCE_TRANSPORT
 from arb.source_snapshot_manifest import digest,verify
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
@@ -195,7 +195,10 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
             capture_context_clock=False,allow_sparse_orca=False,direct_upstream=False):
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
+    production=production_source_transport(rpc)
+    if production and not direct_upstream:
+        raise ValueError("production transport requires direct contextual capture")
     if type(direct_upstream) is not bool or (direct_upstream and not capture_context_clock):
         raise ValueError("direct upstream capture requires contextual Clock")
     if direct_upstream:
@@ -416,6 +419,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     else:
         accounts.update(program_data_accounts(rpc,programs))
     result={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+            **({"source_transport":PRODUCTION_SOURCE_TRANSPORT} if production else {}),
             "fixture_kind":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE",
             "route_venues":[l["venue"] for l in legs],
             "route_pool_addresses":[l["pool"] for l in legs],

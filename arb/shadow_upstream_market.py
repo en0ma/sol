@@ -414,7 +414,12 @@ def direct_capture_proof(fixture,addresses,response,program_reads):
     if (set(actual)!=required or set(fixture["accounts"])-set(fixture["state_account_addresses"])!=required
             or any(fixture["accounts"][k]!=v for k,v in actual.items())):
         raise ValueError("direct upstream program inventory differs")
+    from arb.rpc import PRODUCTION_SOURCE_TRANSPORT
+    transport=fixture.get("source_transport")
+    if transport not in (None,PRODUCTION_SOURCE_TRANSPORT):
+        raise ValueError("unknown direct source transport")
     return {"policy":DIRECT_CAPTURE_POLICY,"context_slot":slot,
+        **({"source_transport":transport} if transport is not None else {}),
         "manifest_sha256":fixture["state_account_manifest_sha256"],
         "requested_addresses":addresses,"contextual_response_sha256":_digest(response),
         "absent_addresses":sorted(k for k,v in state.items() if v is None),
