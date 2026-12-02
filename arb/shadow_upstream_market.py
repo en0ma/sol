@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import time
-from urllib.parse import urlparse
 
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 POLICY="SOURCE_PROVIDER_STATE_RECHECK_AND_RECENT_WRITABLE_FEE_SAMPLES_V1"
@@ -29,19 +28,8 @@ def _digest(value):
 
 
 def source_provider_endpoint():
-    """Read the existing source credential without ever serializing it."""
-    value=os.environ.get("SURFPOOL_DATASOURCE_RPC_URL","")
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")=="1":
-        raise ValueError("upstream market observations prohibited in offline simulation")
-    try:
-        parsed=urlparse(value)
-        if (parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password
-                or parsed.fragment or parsed.hostname in ("localhost","127.0.0.1","::1")):
-            raise ValueError("not a remote HTTPS provider")
-        _=parsed.port
-    except (ValueError,TypeError) as exc:
-        raise ValueError("explicit HTTPS source provider required") from None
-    return value
+    from arb.rpc import configured_source_endpoint
+    return configured_source_endpoint()
 
 
 def upstream_read(method,params):

@@ -9,6 +9,72 @@ import random
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+
+PRODUCTION_SOURCE_TRANSPORT="PRODUCTION_RPC_READ_ONLY_V1"
+SOURCE_READ_METHODS=frozenset(("getAccountInfo","getMultipleAccounts","getSlot",
+    "getRecentPrioritizationFees"))
+
+def configured_source_endpoint():
+    """Resolve one explicit provider; credentials never enter evidence."""
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")=="1":
+        raise ValueError("source RPC prohibited in isolated offline mode")
+    production=os.environ.get("SOLANA_SOURCE_RPC_URL","")
+    legacy=os.environ.get("SURFPOOL_DATASOURCE_RPC_URL","")
+    if production and legacy and production!=legacy:
+        raise ValueError("conflicting source RPC configuration")
+    url=production or legacy
+    try:
+        parsed=urlparse(url)
+        if (parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.fragment or parsed.hostname.lower() in ("localhost","127.0.0.1","::1")):
+            raise ValueError("not a remote HTTPS provider")
+        _=parsed.port
+    except (ValueError,TypeError):
+        raise ValueError("explicit HTTPS source provider required") from None
+    return url
+
+
+class ProductionSourceRPC:
+    """Explicit read transport, not a URL accepted by local execution guards.
+
+    Only the account/slot/recent-fee methods needed by the existing scanner
+    are allowed. The same RPC retry/pacing implementation is reused.
+    """
+    __slots__=("__endpoint",)
+
+    def __init__(self):
+        self.__endpoint=configured_source_endpoint()
+
+    def __repr__(self):
+        return "ProductionSourceRPC(read_only=True)"
+
+    def validate(self):
+        if self.__endpoint!=configured_source_endpoint():
+            raise ValueError("production source configuration changed")
+
+    def read(self,method,params=None,**options):
+        self.validate()
+        if method not in SOURCE_READ_METHODS:
+            raise ValueError("method not permitted by production source transport")
+        try:
+            return call(self.__endpoint,method,params,**options)
+        except (RuntimeError,OSError,ValueError,TypeError,KeyError) as exc:
+            raise RPCError("production source read failed: "+type(exc).__name__) from None
+
+
+def source_rpc_only(rpc):
+    """Read-side gate; do not use this in a signer or account mutation path."""
+    if type(rpc) is ProductionSourceRPC:
+        rpc.validate()
+    else:
+        from arb.pumpswap_local_simulation import local_rpc_only
+        local_rpc_only(rpc)
+
+
+def production_source_transport(rpc):
+    return type(rpc) is ProductionSourceRPC
+
 
 class RPCError(RuntimeError):
     pass
@@ -78,6 +144,8 @@ def _pace_request():
 
 def call(url, method, params=None, timeout=20, retries=3, base_delay=0.35, max_delay=3.0):
     """Retry ONLY throttling with capped exponential full jitter; fail closed."""
+    if type(url) is ProductionSourceRPC:
+        return url.read(method,params,timeout=timeout,retries=retries,base_delay=base_delay,max_delay=max_delay)
     if not isinstance(retries, int) or not 0 <= retries <= 6:
         raise ValueError("invalid retry bound")
     if not (0 < base_delay <= max_delay <= 15):

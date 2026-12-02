@@ -8,8 +8,7 @@ import base64
 import json
 from pathlib import Path
 from arb.next_ten_atomic_routes import BATCH_10,route_batch
-from arb.rpc import call
-from arb.pumpswap_local_simulation import local_rpc_only
+from arb.rpc import call,source_rpc_only,production_source_transport,PRODUCTION_SOURCE_TRANSPORT
 from arb.orca_whirlpool import PROGRAM as ORCA, decode as orca_decode
 from arb.raydium_cpmm import PROGRAM as CPMM, decode as cpmm_decode, verify_vaults
 from arb.meteora_damm_v2 import PROGRAM as DAMM, decode as damm_decode, verify as damm_verify
@@ -114,7 +113,7 @@ def contextual_pricing_clock(fixture):
 
 
 def snapshot(rpc, pool, venue):
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
     if venue not in PROGRAMS:
         raise ValueError("unsupported venue")
     result=call(rpc,"getAccountInfo",[pool,{"encoding":"base64","commitment":"confirmed"}])
@@ -186,7 +185,7 @@ def snapshot_inventory(rpc,venue,addresses,*,batch_size=20,metrics=None):
     A failed batch is explicitly attributed to every affected address and
     never replaced with indexer hints or cached account state.
     """
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
     if (venue not in PROGRAMS or type(batch_size) is not int or not 1<=batch_size<=100
             or not isinstance(addresses,list)
             or any(not isinstance(p,str) or not p for p in addresses)
@@ -434,7 +433,7 @@ def permissioned_dlmm_clock_parity_unverified(activation, *, offline_clock_attes
 def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
           require_dlmm_swap_eligible=False,prefer_start_mint_coverage=False,
           historical_recovery=False,batch_pool_headers=False,allow_contextual_timestamp_dlmm=False):
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
     if type(allow_contextual_timestamp_dlmm) is not bool or (
             allow_contextual_timestamp_dlmm and not require_dlmm_swap_eligible):
         raise ValueError("explicit source eligibility required for contextual timestamp discovery")
@@ -535,6 +534,7 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
             "authenticated_distinct_venue_three_leg_candidates":triangles,
             "authenticated_distinct_venue_three_leg_candidate_count":len(triangles),
             "source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+             **({"source_transport":PRODUCTION_SOURCE_TRANSPORT} if production_source_transport(rpc) else {}),
             "route_count":len(routes),"authenticated_pools":pools,
             "source_pool_count_limit":None if maximum_per_venue is None else 200,
             "source_pool_per_venue_limit":maximum_per_venue,

@@ -8,7 +8,7 @@ import base64
 import json
 from pathlib import Path
 from solders.pubkey import Pubkey
-from arb.rpc import call
+from arb.rpc import call,source_rpc_only
 from arb.pumpswap_local_simulation import local_rpc_only
 from arb.next_ten_fork_pool_probe import PROGRAMS, snapshot
 from arb.next_ten_atomic_routes import BATCH_10,route_batch
@@ -47,7 +47,7 @@ def optional_source_accounts(rpc,addresses):
     The read is preflight only. The final route snapshot must still
     independently capture every chosen account and validate its source.
     """
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
     if (not isinstance(addresses,(list,tuple)) or not 1<=len(addresses)<=100
             or any(not isinstance(a,str) or not a for a in addresses)
             or len(set(addresses))!=len(addresses)):
@@ -164,7 +164,7 @@ def authenticate_preliminary_header(rpc,venue,pool,mints):
     snapshot is still independently decoded; no cross-slot header reuse.
     """
     from arb.next_ten_fork_pool_probe import _snapshot_account,DECODERS,MINT_KEYS,SAFETY
-    local_rpc_only(rpc)
+    source_rpc_only(rpc)
     if (venue not in DECODERS or not isinstance(mints,(list,tuple))
             or len(mints)!=2 or len(set(mints))!=2):
         raise ValueError("invalid preliminary source direction")
