@@ -538,6 +538,8 @@ def audit_shadow_series(directory):
                 except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
                     footprint={"status":"SHADOW_FOOTPRINT_UNAVAILABLE","error_class":type(exc).__name__,**SAFE}
             choices.append({"evidence_folder":folder,"selected":selected,"freshness":observation["freshness"],
+                **({"direct_capture_proof":originals[row["id"]]["direct_capture_proof"]}
+                    if "direct_capture_proof" in originals[row["id"]] else {}),
                 "unsigned_source_footprint":footprint,
                 **({"upstream_market_summary":observation["upstream_market_evidence"]["summary"]}
                    if "upstream_market_evidence" in observation else {}),**SAFE})
@@ -575,6 +577,8 @@ def shadow_signed_control_binding(directory,series):
     if len(matches)!=1:
         raise ValueError("shadow signed source selection differs")
     original=matches[0];fixture=_fixture(root,original)
+    if choice.get("direct_capture_proof")!=original.get("direct_capture_proof"):
+        raise ValueError("shadow selected direct capture evidence differs")
     model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
         native_pricing_policy=selected.get("campaign_native_pricing_policy"))
     if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
@@ -598,6 +602,7 @@ def audit_shadow_signed_control(directory,series,control_directory):
     root=Path(control_directory)
     row=json.loads((root/"control-result.json").read_bytes())
     if (row.get("control")!=selected["control"] or row.get("selected")!=selected
+            or row.get("direct_capture_proof")!=original.get("direct_capture_proof")
             or json.loads((root/"source-model.json").read_bytes())!=model
             or any(row.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))):
         raise ValueError("shadow signed receipt source binding differs")

@@ -82,6 +82,10 @@ def hydrate(rpc, fixture, *, program_cache=None, batch=BATCH_10):
     if "state_account_manifest_sha256" in fixture:
         from arb.source_snapshot_manifest import verify
         verify(fixture)
+    if "direct_upstream_capture" in fixture:
+        from arb.shadow_upstream_market import verify_direct_capture
+        if os.environ.get("SURFPOOL_DATASOURCE_RPC_URL") or verify_direct_capture(fixture) is None:
+            raise ValueError("direct upstream fixture requires independently checked disconnected hydration")
     programs={PROGRAMS[v] for v in route}
     if "pumpswap" in route:
         from arb.pumpswap_fee_account import PROGRAM as FEE_PROGRAM

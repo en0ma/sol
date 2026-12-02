@@ -2495,9 +2495,14 @@ def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,
             or model.get("estimated_net_delta")!=selected["estimated_net"]
             or selected["nonpositive"] is not (selected["estimated_net"]<=0)):
         raise ValueError("isolated native control binding differs")
+    from arb.shadow_upstream_market import verify_direct_capture
+    direct=verify_direct_capture(fixture)
+    if direct!=original.get("direct_capture_proof"):
+        raise ValueError("isolated native control upstream source binding differs")
     root=Path(output);root.mkdir(parents=True,exist_ok=False)
     _write(root/"source-model.json",model)
     result={"control":control,"selected":selected,"status":"SIGNED_PREPARATION_BLOCKED",
+        **({"direct_capture_proof":direct} if direct is not None else {}),
         "receipt_sha256":None,"new_packets":[],"fresh_source_capture":False,
         "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

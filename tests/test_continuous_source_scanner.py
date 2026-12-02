@@ -257,5 +257,39 @@ class UpstreamMarketEvidenceTests(unittest.TestCase):
         self.assertFalse(result["source_context_still_matches"])
 
 
+class DirectUpstreamCaptureTests(unittest.TestCase):
+    def test_direct_contextual_read_has_no_local_fallback(self):
+        from arb.shadow_upstream_market import direct_contextual_read,direct_head_slot
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR
+        response={"context":{"slot":123},"value":[None]}
+        with patch("arb.shadow_upstream_market.upstream_read",return_value={"status":"RPC_READ_OK","value":response}) as rpc:
+            self.assertEqual(direct_contextual_read([CLOCK_SYSVAR]),response)
+            rpc.assert_called_once_with("getMultipleAccounts",[[CLOCK_SYSVAR],
+                {"encoding":"base64","commitment":"confirmed"}])
+            with self.assertRaises(ValueError):
+                direct_contextual_read([CLOCK_SYSVAR,CLOCK_SYSVAR])
+        with patch("arb.shadow_upstream_market.upstream_read",return_value={
+                "status":"RPC_READ_UNAVAILABLE","error_class":"RuntimeError"}):
+            with self.assertRaisesRegex(RuntimeError,"unavailable"):
+                direct_contextual_read([CLOCK_SYSVAR])
+            with self.assertRaisesRegex(RuntimeError,"unavailable"):
+                direct_head_slot()
+
+    def test_direct_capture_requires_exact_retained_clock(self):
+        from arb.shadow_upstream_market import direct_capture_proof
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR
+        source={"state_accounts_observed_slot":123,"accounts":{},"state_account_addresses":[],
+            "contextual_source_clock":{"context_slot":123,"account":None}}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value={"clock":{"slot":124}}):
+            with self.assertRaisesRegex(ValueError,"exact contextual Clock"):
+                direct_capture_proof(source,[CLOCK_SYSVAR],{"context":{"slot":123},"value":[None]},[])
+
+    def test_direct_capture_requires_explicit_market_mode(self):
+        with patch("arb.continuous_source_scanner.local_rpc_only"):
+            with self.assertRaisesRegex(ValueError,"explicit shadow mode"):
+                run(RPC,{"pools":[]}, "unused",max_scans=1,shadow=True,shadow_direct_upstream=True)
+
+
 if __name__=="__main__":
     unittest.main()
