@@ -722,6 +722,95 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
 
 DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2"
 RANGE_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3"
+INTEGER_ROUTE_REFINEMENT_POLICY="SOURCE_CLOCK_NATIVE_ROUTE_INTEGER_BOUNDARIES_V4"
+INTEGER_ROUTE_REFINEMENT_ROUNDS=3
+INTEGER_ROUTE_REFINEMENT_BATCH=4
+
+
+def native_integer_route_proposal(samples,upper):
+    """Explore native integer input intervals after the V3 leg-specific pass.
+
+    A prefix ending at a different venue or with a different native reason
+    is a useful search boundary, NOT a monotonicity or output interpolation
+    claim. All new sizes must be sent through the full existing native
+    pricing engine, with its source Clock and fee conversion.
+    """
+    from math import isqrt
+    if (not isinstance(samples,list) or not samples or type(upper) is not int
+            or not 0<=upper<2**64):
+        raise ValueError("invalid native integer route refinement inventory")
+    amounts=[s["amount"] for s in samples]
+    if (amounts!=sorted(set(amounts)) or any(type(a) is not int or not 0<a<2**64 for a in amounts)
+            or any(any(s.get(k) is not False for k in (*SAFE,"net_profit_verified")) for s in samples)):
+        raise ValueError("unsafe native integer route sample inventory")
+    if upper<2:
+        return None
+    def classification(s):
+        if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+            if type(s["output"]) is not int or s["output"]<=0 or s["gross"]!=s["output"]-s["amount"]:
+                raise ValueError("invalid native integer complete model")
+            return ("COMPLETE",)
+        prefix=s.get("blocked_native_prefix")
+        if not isinstance(prefix,dict):
+            return ("UNAVAILABLE",)
+        depth=prefix.get("completed_legs")
+        if (type(depth) is not int or not 0<=depth<6
+                or type(prefix.get("blocked_leg_input")) is not int
+                or prefix["blocked_leg_input"]<=0
+                or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
+            raise ValueError("invalid native integer blocked prefix")
+        return ("BLOCKED",depth,prefix["blocked_venue"],prefix.get("native_reason"))
+    classes={s["amount"]:classification(s) for s in samples}
+    if not any(v[0]=="BLOCKED" for v in classes.values()):
+        return None
+    known=set(amounts)
+    candidates={}
+    def propose(value,priority,low,high,reason):
+        if type(value) is not int or not 0<value<=upper or value in known:
+            return
+        span=max(1,high-low)
+        score=(priority,-span.bit_length(),-span,low,value)
+        record={"amount":value,"lower_observed_input":low,"upper_observed_input":high,
+            "reason":reason}
+        if value not in candidates or score<candidates[value][0]:
+            candidates[value]=(score,record)
+    observed=[s for s in samples if s["amount"]<=upper]
+    for left,right in zip(observed,observed[1:]):
+        a,b=left["amount"],right["amount"]
+        ca,cb=classes[a],classes[b]
+        if b-a<2 or "BLOCKED" not in (ca[0],cb[0]):
+            continue
+        if ca[0]=="COMPLETE" or cb[0]=="COMPLETE":
+            priority=0;reason="COMPLETE_BLOCKED_INTEGER_TRANSITION"
+        elif ca!=cb and ca[0]==cb[0]=="BLOCKED":
+            priority=1;reason="NATIVE_PREFIX_TRANSITION"
+        elif ca[0]==cb[0]=="BLOCKED":
+            priority=3;reason="BLOCKED_INTERVAL_NATIVE_PROBE"
+        else:
+            continue
+        # Arithmetic and geometric midpoints choose input sizes only.
+        # Neither implies anything about unobserved prices or output.
+        propose((a+b)//2,priority,a,b,reason)
+        midpoint=isqrt(a*b)
+        if a<midpoint<b:
+            propose(midpoint,priority+1,a,b,reason)
+    if observed:
+        a=observed[0]["amount"];b=observed[-1]["amount"]
+        if classes[a][0]=="BLOCKED" and a>1:
+            propose(max(1,a//2),2,1,a,"LOWER_INTEGER_EDGE")
+            propose(1,4,1,a,"LOWEST_POSITIVE_INTEGER")
+        if classes[b][0]=="BLOCKED" and b<upper:
+            propose(min(upper,b*2),2,b,upper,"UPPER_INTEGER_EDGE")
+            propose(upper,4,b,upper,"AUTHENTICATED_START_SIZE_BOUND")
+    ranked=sorted(candidates.values(),key=lambda x:x[0])[:INTEGER_ROUTE_REFINEMENT_BATCH]
+    if not ranked:
+        return None
+    selected=sorted((v[1] for v in ranked),key=lambda x:x["amount"])
+    return {"policy":INTEGER_ROUTE_REFINEMENT_POLICY,"upper_start_input":upper,
+        "prior_sample_count":len(samples),"proposals":selected,
+        "additional_amounts":[r["amount"] for r in selected],
+        "interpolated_prices_used":False,"net_profit_verified":False,**SAFE}
+
 RANGE_REASONS={
     "orca":("Orca adaptive fee source model could not fully fill",
             "Orca source arrays exhausted before exact input"),

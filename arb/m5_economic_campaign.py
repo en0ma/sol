@@ -326,9 +326,11 @@ def merge_economic_sample_plans(base,refined):
 def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
                        capacity_refinement=False):
     """Reuse only decoded source rows; all amounts still use native models."""
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
+    from arb.m5_source_indicative_route_chain import (DUST_CAPACITY_REFINEMENT_POLICY,
+        RANGE_CAPACITY_REFINEMENT_POLICY,INTEGER_ROUTE_REFINEMENT_POLICY)
     if (type(optimize_positive) is not bool or (type(capacity_refinement) is not bool
-            and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY))):
+            and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,
+                INTEGER_ROUTE_REFINEMENT_POLICY))):
         raise ValueError("explicit economic refinement policies required")
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
     with fixture_decode_scope(fixture):
@@ -362,8 +364,11 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*amounts}),
                 retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY
-    if capacity_refinement in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY):
+    from arb.m5_source_indicative_route_chain import (DUST_CAPACITY_REFINEMENT_POLICY,
+        RANGE_CAPACITY_REFINEMENT_POLICY,INTEGER_ROUTE_REFINEMENT_POLICY,
+        INTEGER_ROUTE_REFINEMENT_ROUNDS,native_integer_route_proposal)
+    if capacity_refinement in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,
+            INTEGER_ROUTE_REFINEMENT_POLICY):
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         dust=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy)
@@ -373,7 +378,7 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             refined=primary_economic_size_plan(fixture,amount_in=BASE,
                 amounts=sorted({BASE,*dust["additional_amounts"]}),retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
-    if capacity_refinement==RANGE_CAPACITY_REFINEMENT_POLICY:
+    if capacity_refinement in (RANGE_CAPACITY_REFINEMENT_POLICY,INTEGER_ROUTE_REFINEMENT_POLICY):
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         ranges=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
@@ -396,7 +401,19 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             rounds.append(proposal)
     if rounds:
         meta["positive_peak_rounds"]=rounds
-    return plan,meta if extras or rounds or "dlmm_capacity_refinement" in meta or "native_dust_refinement" in meta or "native_range_refinement" in meta else None
+    integer_rounds=[]
+    if capacity_refinement==INTEGER_ROUTE_REFINEMENT_POLICY:
+        for _ in range(INTEGER_ROUTE_REFINEMENT_ROUNDS):
+            proposal=native_integer_route_proposal(plan["samples"],grid["additional_size_bound_base_units"])
+            if proposal is None:
+                break
+            refined=primary_economic_size_plan(fixture,amount_in=BASE,
+                amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True,**options)
+            plan=merge_economic_sample_plans(plan,refined)
+            integer_rounds.append(proposal)
+    if integer_rounds:
+        meta["native_integer_route_rounds"]=integer_rounds
+    return plan,meta if extras or rounds or integer_rounds or "dlmm_capacity_refinement" in meta or "native_dust_refinement" in meta or "native_range_refinement" in meta else None
 
 
 def economic_fee_acquisition_research(fixture,plan):
@@ -549,7 +566,19 @@ def validate_refined_grid(row,base_grid):
         known.update(proposal["additional_amounts"])
     if rounds:
         expected["positive_peak_rounds"]=rounds
-    if meta!=expected or (not expected["additional_amounts"] and not rounds and capacity is None and dust is None and ranges is None):
+    from arb.m5_source_indicative_route_chain import INTEGER_ROUTE_REFINEMENT_ROUNDS,native_integer_route_proposal
+    integer_rounds=meta.get("native_integer_route_rounds",[])
+    if not isinstance(integer_rounds,list) or len(integer_rounds)>INTEGER_ROUTE_REFINEMENT_ROUNDS:
+        raise ValueError("invalid native integer refinement round inventory")
+    for proposal in integer_rounds:
+        prior=[s for s in samples if s["amount"] in known]
+        if (len(prior)!=len(known) or proposal!=native_integer_route_proposal(
+                prior,row["size_grid"]["additional_size_bound_base_units"])):
+            raise ValueError("native integer route refinement differs")
+        known.update(proposal["additional_amounts"])
+    if integer_rounds:
+        expected["native_integer_route_rounds"]=integer_rounds
+    if meta!=expected or (not expected["additional_amounts"] and not rounds and not integer_rounds and capacity is None and dust is None and ranges is None):
         raise ValueError("economic refinement selection differs")
     return sorted(known)
 

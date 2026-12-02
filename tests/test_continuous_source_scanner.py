@@ -335,5 +335,29 @@ class ProductionSourceTransportTests(unittest.TestCase):
                 run(rpc,{"pools":[]},"unused",max_scans=1)
 
 
+class NativeIntegerRouteTests(unittest.TestCase):
+    def test_native_integer_transitions_preserve_existing_sizes(self):
+        from arb.m5_source_indicative_route_chain import native_integer_route_proposal
+        def blocked(a,depth,venue):
+            return {"amount":a,"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+                "blocked_native_prefix":{"completed_legs":depth,"blocked_venue":venue,
+                    "blocked_leg_input":a,"native_reason":"native capacity",
+                    "full_route_quoted":False,**SAFE},"net_profit_verified":False,**SAFE}
+        complete={"amount":100,"status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY",
+            "output":90,"gross":-10,"net_profit_verified":False,**SAFE}
+        rows=[blocked(10,0,"meteora_dlmm"),complete,blocked(1000,2,"orca")]
+        proposal=native_integer_route_proposal(rows,10000)
+        self.assertTrue(proposal["additional_amounts"])
+        self.assertLessEqual(len(proposal["additional_amounts"]),4)
+        self.assertFalse(set(proposal["additional_amounts"]) & {10,100,1000})
+        self.assertEqual(proposal,native_integer_route_proposal(rows,10000))
+        self.assertTrue(all(0<a<=10000 for a in proposal["additional_amounts"]))
+        self.assertFalse(proposal["interpolated_prices_used"])
+        self.assertIsNone(native_integer_route_proposal([complete],10000))
+        rows[0]["blocked_native_prefix"]["full_route_quoted"]=True
+        with self.assertRaises(ValueError):
+            native_integer_route_proposal(rows,10000)
+
+
 if __name__=="__main__":
     unittest.main()
