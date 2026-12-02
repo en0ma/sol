@@ -121,6 +121,7 @@ class ShadowFreshnessTests(unittest.TestCase):
             def probe(*args,**kwargs):
                 self.assertIsNone(kwargs["maximum_per_venue"])
                 self.assertTrue(kwargs["batch_pool_headers"])
+                self.assertTrue(kwargs["allow_contextual_timestamp_dlmm"])
                 return source
             self.assertEqual(scan_once(RPC,{"pools":[]},source_probe=probe,shadow_directory="unused"),
                 {"status":"shadow"})

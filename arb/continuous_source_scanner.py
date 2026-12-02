@@ -41,7 +41,8 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
     readiness=source_probe(rpc,registry,
         batch=tuple((a,b) for a in ORDER for b in ORDER if a!=b),
         maximum_per_venue=None if shadow else 48,require_dlmm_swap_eligible=True,
-        prefer_start_mint_coverage=True,**({"batch_pool_headers":True} if shadow else {}))
+        prefer_start_mint_coverage=True,**({"batch_pool_headers":True,
+            "allow_contextual_timestamp_dlmm":True} if shadow else {}))
     if (not isinstance(readiness,dict) or
             readiness.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL" or
             any(readiness.get(key) is not False for key in SAFE)):
@@ -103,7 +104,8 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
     }
 
 
-SHADOW_POLICY="SOURCE_CAPTURE_NATIVE_ECONOMIC_SHADOW_V1"
+SHADOW_POLICY_V1="SOURCE_CAPTURE_NATIVE_ECONOMIC_SHADOW_V1"
+SHADOW_POLICY="SOURCE_CAPTURE_INLINE_NATIVE_ECONOMIC_SHADOW_V2"
 
 
 def validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag):
@@ -156,29 +158,41 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=False)
     start=time.monotonic()
+    rows=[];observations=[]
+    pricing_elapsed=0.0
+    def price_now(original):
+        nonlocal pricing_elapsed
+        if pricing_elapsed>=pricing_seconds:
+            return
+        started=time.monotonic()
+        fixture=_fixture(root,original)
+        before=observed_source_slot(rpc)
+        priced=price_captured_route(fixture,original,optimize_positive=False,
+            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+        after=observed_source_slot(rpc)
+        proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
+        elapsed=time.monotonic()-started
+        pricing_elapsed+=elapsed
+        observations.append({"id":original["id"],"freshness":proof,
+            "pricing_elapsed_seconds":round(elapsed,6),**SAFE})
+        rows.append(priced)
+        # Publish the route-local observation before reading the next route.
+        # This is explicitly a snapshot at the recorded slot, never a live
+        # recommendation or retained current-candidate guarantee.
+        local_rank=rank_positive([priced])
+        _write(root/"latest-route-observation.json",{"policy":SHADOW_POLICY,
+            "status":"ROUTE_LOCAL_MODEL_OBSERVATION_ONLY","source_fixture_sha256":original["fixture_sha256"],
+            "pricing_row":priced,"slot_observation":observations[-1],
+            "within_slot_budget_positive_models":shadow_current_candidates(local_rank,
+                observations[-1:],after,max_slot_lag),"net_profit_verified":False,**SAFE})
     source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
-        capture_limit=capture_limit)
+        capture_limit=capture_limit,on_captured=price_now)
     raw=(root/"economic-source-inventory.json").read_bytes()
     if json.loads(raw)!=source:
         raise ValueError("shadow retained source inventory differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,[])
     journal=verify_capture_journal(root,source)
-    rows=[];observations=[]
-    deadline=time.monotonic()+pricing_seconds
-    for original in captured:
-        if time.monotonic()>=deadline:
-            break
-        fixture=_fixture(root,original)
-        before=observed_source_slot(rpc)
-        started=time.monotonic()
-        priced=price_captured_route(fixture,original,optimize_positive=False,
-            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
-        after=observed_source_slot(rpc)
-        proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
-        observations.append({"id":original["id"],"freshness":proof,
-            "pricing_elapsed_seconds":round(time.monotonic()-started,6),**SAFE})
-        rows.append(priced)
     final_slot=observed_source_slot(rpc)
     coverage=pricing_coverage(captured,rows)
     ranked=rank_positive(rows)
@@ -197,6 +211,9 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
         "pricing_rows":rows,"slot_observations":observations,"ranked_positive_message_fee_model":ranked,
         "within_slot_budget_positive_message_fee_model":current,
         "positive_model_count":len(ranked),"within_slot_budget_positive_model_count":len(current),
+        "within_slot_budget_at_quote_count":sum(o["freshness"]["within_slot_lag_budget"] for o in observations),
+        "within_slot_budget_at_publication_count":sum(final_slot-o["freshness"]["source_slot"]<=max_slot_lag
+            for o in observations),"inline_pricing":True,
         "priority_cost_included":False,"net_profit_verified":False,"signed_attempts":0,
         "elapsed_seconds":round(time.monotonic()-start,6),**coverage,**SAFE}
     _write(root/"shadow-economic-report.json",report)
@@ -238,7 +255,7 @@ def audit_shadow_scan(directory):
     validate_candidate_manifest(source,[])
     journal=verify_capture_journal(root,source)
     validate_shadow_limits(report["capture_seconds"],report["pricing_seconds"],report["maximum_slot_lag"])
-    if (report.get("policy")!=SHADOW_POLICY
+    if (report.get("policy") not in (SHADOW_POLICY,SHADOW_POLICY_V1)
             or report.get("status")!="READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED"
             or report.get("source_inventory_sha256")!=hashlib.sha256(raw).hexdigest()
             or report.get("source_capture_journal")!=journal
@@ -275,6 +292,22 @@ def audit_shadow_scan(directory):
             raise ValueError("shadow native grid differs on independent recomputation")
     ranked=rank_positive(rows)
     current=shadow_current_candidates(ranked,observations,report["final_observed_slot"],report["maximum_slot_lag"])
+    if report["policy"]==SHADOW_POLICY:
+        if (report.get("inline_pricing") is not True
+                or report.get("within_slot_budget_at_quote_count")!=sum(o["freshness"]["within_slot_lag_budget"] for o in observations)
+                or report.get("within_slot_budget_at_publication_count")!=sum(
+                    report["final_observed_slot"]-o["freshness"]["source_slot"]<=report["maximum_slot_lag"] for o in observations)):
+            raise ValueError("shadow inline freshness counts differ")
+        if rows:
+            local=json.loads((root/"latest-route-observation.json").read_bytes())
+            expected={"policy":SHADOW_POLICY,"status":"ROUTE_LOCAL_MODEL_OBSERVATION_ONLY",
+                "source_fixture_sha256":rows[-1]["fixture_sha256"],"pricing_row":rows[-1],
+                "slot_observation":observations[-1],"within_slot_budget_positive_models":
+                    shadow_current_candidates(rank_positive([rows[-1]]),observations[-1:],
+                        observations[-1]["freshness"]["after_pricing_slot"],report["maximum_slot_lag"]),
+                "net_profit_verified":False,**SAFE}
+            if local!=expected:
+                raise ValueError("shadow latest route observation differs")
     if (ranked!=report["ranked_positive_message_fee_model"] or len(ranked)!=report["positive_model_count"]
             or current!=report["within_slot_budget_positive_message_fee_model"]
             or len(current)!=report["within_slot_budget_positive_model_count"]):

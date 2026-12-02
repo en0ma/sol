@@ -433,8 +433,11 @@ def permissioned_dlmm_clock_parity_unverified(activation, *, offline_clock_attes
 
 def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
           require_dlmm_swap_eligible=False,prefer_start_mint_coverage=False,
-          historical_recovery=False,batch_pool_headers=False):
+          historical_recovery=False,batch_pool_headers=False,allow_contextual_timestamp_dlmm=False):
     local_rpc_only(rpc)
+    if type(allow_contextual_timestamp_dlmm) is not bool or (
+            allow_contextual_timestamp_dlmm and not require_dlmm_swap_eligible):
+        raise ValueError("explicit source eligibility required for contextual timestamp discovery")
     if type(batch_pool_headers) is not bool:
         raise ValueError("invalid source pool header batching option")
     if maximum_per_venue is not None and (type(maximum_per_venue) is not int
@@ -480,7 +483,8 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
                     # but the source-disconnected offline Surfpool does not
                     # attest that its Clock matches that source snapshot.
                     # Never infer offline execution readiness from source time.
-                    if permissioned_dlmm_clock_parity_unverified(activation) and activation["activation_type"]!=0:
+                    if (not allow_contextual_timestamp_dlmm and permissioned_dlmm_clock_parity_unverified(activation)
+                            and activation["activation_type"]!=0):
                         rejected_swap_pools.append({"venue":venue,"pool":pool,
                             "reason":"PERMISSIONED_DLMM_TIMESTAMP_CLOCK_PARITY_UNVERIFIED",
                             "source_swap_activation":result})
@@ -492,7 +496,9 @@ def probe(rpc, registry, *, batch=BATCH_10, maximum_per_venue=12,
                         continue
                     authenticated["source_swap_eligibility"]=result
                     if activation["pair_type"]==1:
-                        authenticated["offline_slot_alignment_required"]=True
+                        authenticated["offline_slot_alignment_required"]=activation["activation_type"]==0
+                    if allow_contextual_timestamp_dlmm and activation["pair_type"] in (1,2) and activation["activation_type"]==1:
+                        authenticated["contextual_timestamp_activation_recheck_required"]=True
                 pools[venue].append(authenticated)
             except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
                 failures.append({"venue":venue,"pool":pool,

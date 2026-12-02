@@ -1074,7 +1074,7 @@ def pricing_coverage(captured,rows):
 
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
-            capture_limit=None):
+            capture_limit=None,on_captured=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1088,6 +1088,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         raise ValueError("invalid economic source worker count")
     if capture_limit is not None and (type(capture_limit) is not int or capture_limit<1):
         raise ValueError("invalid economic route capture workload")
+    if on_captured is not None and (not callable(on_captured) or workers!=1):
+        raise ValueError("inline research pricing requires sequential source capture")
     if workers>1:
         import os,math
         # Do not permit concurrent reads to bypass the shared RPC limiter.
@@ -1175,6 +1177,10 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
                 report["routes"].append(row)
                 stream.write(json.dumps(row,sort_keys=True,separators=(",",":"))+"\n")
             stream.flush()
+            if on_captured is not None:
+                for row in batch:
+                    if row["status"]=="SOURCE_CAPTURED":
+                        on_captured(row)
             if len(report["routes"])-checkpoint>=report["source_capture_checkpoint_interval"]:
                 capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
                 checkpoint=len(report["routes"])
