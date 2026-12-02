@@ -2028,11 +2028,30 @@ def audit_experimental_pump_flat_controls(source_directory,results_directory,aud
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
 
 
+PRIMARY_332_RUN=46761767448
+PRIMARY_332_DIGESTS={
+    "economic-source-inventory.json":"2c76e083fb78aa09bbff8c12b434584762f9912e51cc0fdd20104c3915470e9d",
+    "economic-offline-report.json":"962ecde9ac9939f068290d02031ac9f3facaee5048a57ccc0d7a3580e31cd495",
+    "economic-independent-audit.json":"68f0d58d38cbb327ef1177c4b41388bc13e257136e6e784bc0dc894d60db1887",
+}
+PRIMARY_332_TIMESTAMP_POSITIVE_POLICY="ARCHIVED_332_TIMESTAMP_POSITIVE_PREPARATION_REPLAY_V1"
+
+
 def archived_capacity_inputs(source_directory,results_directory,audit_directory,*,baseline_run):
     """Resolve only digest-pinned historical inputs, never a fresh source."""
     if baseline_run==PUMP_FLAT_329_PINNED_RUN:
         originals,report,prior=archived_pump_flat_inputs(source_directory,results_directory,audit_directory)
         return originals,report,prior,PUMP_FLAT_329_DIGESTS
+    if baseline_run==PRIMARY_332_RUN:
+        for root,name in zip((source_directory,results_directory,audit_directory),PRIMARY_332_DIGESTS):
+            if hashlib.sha256((Path(root)/name).read_bytes()).hexdigest()!=PRIMARY_332_DIGESTS[name]:
+                raise ValueError("archived #332 original artifact digest differs: "+name)
+        originals,binding,report,prior=fresh_coverage_inputs(source_directory,results_directory,audit_directory)
+        if (len(originals)!=221 or prior or binding["original_distinct_packets"]!=0
+                or len(report["ranked_positive"])!=1 or len(report["attempts"])!=1
+                or report["attempts"][0].get("status")!="SIGNED_PREPARATION_BLOCKED"):
+            raise ValueError("archived #332 positive preparation failure identity differs")
+        return originals,report,prior,PRIMARY_332_DIGESTS
     from arb.m5_primary_331_replay import RUN,SOURCE_HASH,REPORT_HASH,AUDIT_HASH
     if baseline_run!=RUN:
         raise ValueError("unknown archived native capacity baseline")
@@ -2274,6 +2293,57 @@ def archived_timestamp_activation_plan(source_directory,results_directory,audit_
         "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
 
 
+def archived_332_timestamp_positive_plan(source_directory,results_directory,audit_directory):
+    """Reopen the sole #332 positive model previously blocked before signing."""
+    from arb.dlmm_offline_clock import contextual_dlmm_activation_requirements
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
+        baseline_run=PRIMARY_332_RUN)
+    candidate=report["ranked_positive"][0];attempt=report["attempts"][0]
+    original=originals[candidate["id"]]
+    if (candidate["id"]!="EC-00102" or candidate["amount"]!=3162
+            or candidate["modeled_net"]!=97136 or original["source_slot"]!=476364937
+            or original["fixture_sha256"]!="2b79360d477a6af626cadc74d9834c60129a73486303386cdedc6c6f96706019"
+            or original["manifest_sha256"]!="92f39b5d1c036569628d7033b1de3b71766ba995a2b1f8d57507511e25503b6d"
+            or any(attempt.get(k)!=candidate[k] for k in candidate)
+            or attempt.get("error_class")!="ValueError" or original["hops"]!=4):
+        raise ValueError("archived #332 original positive identity differs")
+    fixture=_fixture(Path(source_directory),original)
+    clock=contextual_pricing_clock(fixture)
+    row=next(r for r in report["pricing_rows"] if r["id"]==original["id"])
+    matches=[s for s in row["size_plan"]["samples"] if s["amount"]==candidate["amount"]]
+    if len(matches)!=1 or clock is None or clock!=row["size_plan"]["pricing_clock"]:
+        raise ValueError("archived #332 positive sample Clock differs")
+    sample=matches[0]
+    activation=contextual_dlmm_activation_requirements(fixture,clock)
+    timestamp=[x for x in activation if x["pair_type"] in (1,2) and x["activation_type"]==1]
+    if not any(x["pool"]=="D212j6ejH145U5TcEz9BXeENR5eip9itNcUPJbj1B5jd" for x in timestamp):
+        raise ValueError("archived #332 timestamp activation source identity differs")
+    model=campaign_contextual_economic_model(fixture,amount_in=candidate["amount"],
+        native_pricing_policy=sample.get("campaign_native_pricing_policy"))
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("pricing_clock")!=clock or model.get("output_base_units")!=sample["output"]
+            or model.get("gross_delta")!=sample["gross"] or model.get("estimated_net_delta")!=sample["estimated_net"]
+            or model.get("estimated_message_fee_base_units")!=sample["estimated_message_fee"]
+            or sample["estimated_net"]!=candidate["modeled_net"]):
+        raise ValueError("archived #332 positive native model differs")
+    selected={k:original[k] for k in ("id","hops","start_mint","source_slot","manifest_sha256","fixture_sha256")}
+    selected.update(control="positive-"+original["id"],amount=candidate["amount"],
+        output=sample["output"],gross=sample["gross"],estimated_net=sample["estimated_net"],
+        nonpositive=False,net_profit_verified=False,**SAFE)
+    if sample.get("campaign_native_pricing_policy") is not None:
+        selected["campaign_native_pricing_policy"]=sample["campaign_native_pricing_policy"]
+    return {"status":"ARCHIVED_332_POSITIVE_PREPARATION_REPLAY_ONLY",
+        "policy":PRIMARY_332_TIMESTAMP_POSITIVE_POLICY,"baseline_run":PRIMARY_332_RUN,
+        "baseline_artifact_digests":digests,"original_packets":sorted(prior),
+        "original_preparation_failure":attempt,"timestamp_activation":timestamp,
+        "selected":[selected],"new_complete_samples":0,"new_complete_routes":0,
+        "previously_unpriced_routes_recovered":0,"excluded_from_primary_inventory":True,
+        "excluded_from_positive_economic_inventory":True,"fresh_source_capture":False,
+        "net_profit_verified":False,**SAFE}
+
+
 def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
     originals,_,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
         baseline_run=plan.get("baseline_run"))
@@ -2371,6 +2441,8 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
 def audit_archived_dlmm_controls(source_directory,results_directory,audit_directory,plan,controls_directory):
     if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY:
         rebuilt=archived_timestamp_activation_plan(source_directory,results_directory,audit_directory)
+    elif plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY:
+        rebuilt=archived_332_timestamp_positive_plan(source_directory,results_directory,audit_directory)
     else:
         from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
@@ -2408,9 +2480,14 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         rows.append(row)
     accepted=[r for r in rows if r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
     matched=[r for r in accepted if r["source_terminal_matches"] and r["comparison"]["all_execution_leg_outputs_match"] is True]
-    return {"status":("ARCHIVED_TIMESTAMP_ACTIVATION_PACKETS_INDEPENDENTLY_RECHECKED"
+    return {"status":("ARCHIVED_332_POSITIVE_PREPARATION_PACKETS_INDEPENDENTLY_RECHECKED"
+            if plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY else
+            "ARCHIVED_TIMESTAMP_ACTIVATION_PACKETS_INDEPENDENTLY_RECHECKED"
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else
             "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
+        **({"original_preparation_failure":rebuilt["original_preparation_failure"],
+            "timestamp_activation":rebuilt["timestamp_activation"]}
+            if plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY else {}),
         **({"timestamp_observations":rebuilt["observations"]}
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else {}),
         **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","recovered_by_refinement","dlmm_blocker_counts","dlmm_blocker_observations")}
