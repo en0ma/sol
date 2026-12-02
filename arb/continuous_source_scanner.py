@@ -17,7 +17,8 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
 
 def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
-              source_probe=None,route_builder=None):
+              source_probe=None,route_builder=None,shadow_directory=None,
+              shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16):
     """Separate authenticated topology coverage from executable/quoted starts."""
     from arb.m5_seven_venue_route_scan import ORDER
     from arb.m5_three_hop_atomic_inventory import diversified_three_hop_graph
@@ -29,13 +30,18 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
     if (type(candidate_budget)is not int or not 1<=candidate_budget<=200 or
             type(target_unique_starts)is not int or not 1<=target_unique_starts<=100000):
         raise ValueError("invalid discovery limits")
+    shadow=shadow_directory is not None
+    if shadow:
+        validate_shadow_limits(shadow_capture_seconds,shadow_pricing_seconds,shadow_max_slot_lag)
+        if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")=="1" or not os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+            raise ValueError("shadow scan requires explicitly source-backed local fork")
     # The source-backed probe authenticates program owner, token identity,
     # vault state and slot. Registry records alone have NO evidence status.
     source_probe=source_probe or probe
     readiness=source_probe(rpc,registry,
         batch=tuple((a,b) for a in ORDER for b in ORDER if a!=b),
-        maximum_per_venue=48,require_dlmm_swap_eligible=True,
-        prefer_start_mint_coverage=True)
+        maximum_per_venue=None if shadow else 48,require_dlmm_swap_eligible=True,
+        prefer_start_mint_coverage=True,**({"batch_pool_headers":True} if shadow else {}))
     if (not isinstance(readiness,dict) or
             readiness.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL" or
             any(readiness.get(key) is not False for key in SAFE)):
@@ -59,6 +65,10 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
                           "mints":p["mints"]})
     topology_evidence=topology(pools) if pools else {"three_hop_start_mint_count":0,
                                                       "three_hop_start_mints":[]}
+    if shadow:
+        return shadow_economic_scan(rpc,readiness,shadow_directory,capture_limit=candidate_budget,
+            capture_seconds=shadow_capture_seconds,pricing_seconds=shadow_pricing_seconds,
+            max_slot_lag=shadow_max_slot_lag,target_unique_starts=target_unique_starts)
     route_builder=route_builder or diversified_three_hop_graph
     graph=route_builder(readiness,maximum=candidate_budget,
                         allow_start_rotations=True)
@@ -93,6 +103,123 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
     }
 
 
+SHADOW_POLICY="SOURCE_CAPTURE_NATIVE_ECONOMIC_SHADOW_V1"
+
+
+def validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag):
+    if (type(capture_seconds) is not int or not 60<=capture_seconds<=1800
+            or type(pricing_seconds) is not int or not 1<=pricing_seconds<=1800
+            or type(max_slot_lag) is not int or not 0<=max_slot_lag<=10000):
+        raise ValueError("invalid shadow research budgets")
+
+
+def observed_source_slot(rpc):
+    from arb.rpc import call
+    local_rpc_only(rpc)
+    slot=call(rpc,"getSlot",[{"commitment":"confirmed"}])
+    if type(slot) is not int or slot<0:
+        raise ValueError("invalid observed source RPC slot")
+    return slot
+
+
+def shadow_freshness(source_slot,before,after,max_slot_lag):
+    if (any(type(n) is not int or n<0 for n in (source_slot,before,after,max_slot_lag))
+            or after<before or source_slot>before):
+        raise ValueError("invalid or regressing shadow source slot observation")
+    return {"source_slot":source_slot,"before_pricing_slot":before,"after_pricing_slot":after,
+        "slot_lag_before":before-source_slot,"slot_lag_after":after-source_slot,
+        "maximum_slot_lag":max_slot_lag,"within_slot_lag_budget":after-source_slot<=max_slot_lag,
+        "same_bank_attested":False,**SAFE}
+
+
+def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
+                         pricing_seconds,max_slot_lag,target_unique_starts):
+    """Capture fresh 2–6-hop source fixtures then price on original bytes.
+
+    This process never invokes the isolated signer or simulation methods.
+    Freshness is a local source-RPC slot-lag observation, NOT mainnet bank
+    attestation or an executable quote. Missing RPC and stale samples remain
+    research evidence only, never current positive candidates.
+    """
+    import hashlib
+    from arb.m5_economic_campaign import (prepare,validate_source_inventory,
+        validate_candidate_manifest,verify_capture_journal,_fixture,price_captured_route,
+        pricing_coverage,rank_positive,_write)
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    local_rpc_only(rpc)
+    validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")=="1" or not os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("shadow scan requires explicitly source-backed local fork")
+    if (type(capture_limit) is not int or not 1<=capture_limit<=200
+            or type(target_unique_starts) is not int or target_unique_starts<1):
+        raise ValueError("invalid shadow route workload")
+    root=Path(directory)
+    root.mkdir(parents=True,exist_ok=False)
+    start=time.monotonic()
+    source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
+        capture_limit=capture_limit)
+    raw=(root/"economic-source-inventory.json").read_bytes()
+    if json.loads(raw)!=source:
+        raise ValueError("shadow retained source inventory differs")
+    captured=validate_source_inventory(source)
+    validate_candidate_manifest(source,[])
+    journal=verify_capture_journal(root,source)
+    rows=[];observations=[]
+    deadline=time.monotonic()+pricing_seconds
+    for original in captured:
+        if time.monotonic()>=deadline:
+            break
+        fixture=_fixture(root,original)
+        before=observed_source_slot(rpc)
+        started=time.monotonic()
+        priced=price_captured_route(fixture,original,optimize_positive=False,
+            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+        after=observed_source_slot(rpc)
+        proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
+        observations.append({"id":original["id"],"freshness":proof,
+            "pricing_elapsed_seconds":round(time.monotonic()-started,6),**SAFE})
+        rows.append(priced)
+    final_slot=observed_source_slot(rpc)
+    coverage=pricing_coverage(captured,rows)
+    ranked=rank_positive(rows)
+    current=shadow_current_candidates(ranked,observations,final_slot,max_slot_lag)
+    report={"status":"READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED","policy":SHADOW_POLICY,
+        "observed_at":datetime.now(timezone.utc).isoformat(),"source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
+        "source_pool_count_limit":None,"source_authenticated_pool_count":source["source_pool_count"],
+        "candidate_count":source["candidate_count"],"capture_attempts":len(source["routes"]),
+        "source_captured":len(captured),"source_unattempted_candidates":source["unattempted_candidates"],
+        "target_unique_start_mints":target_unique_starts,"target_met_on_verified_execution":False,
+        "source_captured_start_mints":len({r["start_mint"] for r in captured}),
+        "signed_rollback_verified_start_mints":None,"quoted_routes":coverage["priced_candidates"],
+        "profitable_routes":None,"profitability_status":"MODEL_ONLY_NOT_REALIZED",
+        "source_capture_journal":journal,"capture_seconds":capture_seconds,"pricing_seconds":pricing_seconds,
+        "capture_limit":capture_limit,"maximum_slot_lag":max_slot_lag,"final_observed_slot":final_slot,
+        "pricing_rows":rows,"slot_observations":observations,"ranked_positive_message_fee_model":ranked,
+        "within_slot_budget_positive_message_fee_model":current,
+        "positive_model_count":len(ranked),"within_slot_budget_positive_model_count":len(current),
+        "priority_cost_included":False,"net_profit_verified":False,"signed_attempts":0,
+        "elapsed_seconds":round(time.monotonic()-start,6),**coverage,**SAFE}
+    _write(root/"shadow-economic-report.json",report)
+    return report
+
+
+def shadow_current_candidates(ranked,observations,final_slot,max_slot_lag):
+    """Re-evaluate lag at publication, not only immediately after pricing."""
+    if (type(final_slot) is not int or final_slot<0 or type(max_slot_lag) is not int or max_slot_lag<0):
+        raise ValueError("invalid shadow publication slot")
+    by_id={}
+    for row in observations:
+        proof=row["freshness"];rid=row["id"]
+        if (rid in by_id or any(row.get(k) is not False for k in SAFE)
+                or proof!=shadow_freshness(proof["source_slot"],proof["before_pricing_slot"],
+                    proof["after_pricing_slot"],max_slot_lag)
+                or final_slot<proof["after_pricing_slot"]):
+            raise ValueError("shadow publication slot evidence differs")
+        by_id[rid]=proof
+    return [r for r in ranked if by_id[r["id"]]["within_slot_lag_budget"]
+        and final_slot-by_id[r["id"]]["source_slot"]<=max_slot_lag]
+
+
 def write_snapshot(directory,result):
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=True)
@@ -111,18 +238,31 @@ def write_snapshot(directory,result):
 
 def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
         candidate_budget=200,target_unique_starts=200,
-        sleeper=time.sleep,scan=scan_once):
+        sleeper=time.sleep,scan=scan_once,shadow=False,
+        shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16):
     local_rpc_only(rpc)
     if (type(interval_seconds) not in (int,float) or
             not 1<=interval_seconds<=3600 or
             type(max_scans)is not int or max_scans<0):
         raise ValueError("invalid scanner schedule")
+    if type(shadow) is not bool:
+        raise ValueError("explicit shadow mode required")
+    if shadow:
+        validate_shadow_limits(shadow_capture_seconds,shadow_pricing_seconds,shadow_max_slot_lag)
     n=0
     while max_scans==0 or n<max_scans:
         n+=1
         try:
+            options={}
+            if shadow:
+                import uuid
+                options={"shadow_directory":Path(directory)/("shadow-"+uuid.uuid4().hex),
+                    "shadow_capture_seconds":shadow_capture_seconds,"shadow_pricing_seconds":shadow_pricing_seconds,
+                    "shadow_max_slot_lag":shadow_max_slot_lag}
             report=scan(rpc,registry,candidate_budget=candidate_budget,
-                        target_unique_starts=target_unique_starts)
+                        target_unique_starts=target_unique_starts,**options)
+            if shadow:
+                report={**report,"evidence_directory":str(options["shadow_directory"])}
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             # An authentication/RPC failure is explicit and cannot inherit
             # yesterday's coverage as a fresh valid scan.
@@ -149,12 +289,19 @@ def main():
                         help="0 means continuous until the process is stopped")
     parser.add_argument("--candidate-budget",type=int,default=200)
     parser.add_argument("--target-unique-starts",type=int,default=200)
+    parser.add_argument("--shadow-economics",action="store_true",
+        help="capture and price fresh research routes; never sign or broadcast")
+    parser.add_argument("--shadow-capture-seconds",type=int,default=60)
+    parser.add_argument("--shadow-pricing-seconds",type=int,default=60)
+    parser.add_argument("--shadow-max-slot-lag",type=int,default=16)
     args=parser.parse_args()
     with open(args.registry,encoding="utf-8") as source:
         registry=json.load(source)
     run(args.rpc,registry,args.output,interval_seconds=args.interval_seconds,
         max_scans=args.max_scans,candidate_budget=args.candidate_budget,
-        target_unique_starts=args.target_unique_starts)
+        target_unique_starts=args.target_unique_starts,shadow=args.shadow_economics,
+        shadow_capture_seconds=args.shadow_capture_seconds,shadow_pricing_seconds=args.shadow_pricing_seconds,
+        shadow_max_slot_lag=args.shadow_max_slot_lag)
 
 
 if __name__=="__main__":

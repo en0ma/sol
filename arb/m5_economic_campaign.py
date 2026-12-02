@@ -1297,8 +1297,15 @@ def validate_source_inventory(source):
             or type(source.get("candidate_count")) is not int
             or source["candidate_count"] < len(source["routes"])
             or source.get("unattempted_candidates") != source["candidate_count"]-len(source["routes"])
-            or source.get("stop_reason") != ("TIME_BUDGET_REACHED" if source["unattempted_candidates"]
-                else "CANDIDATES_EXHAUSTED")):
+            ):
+        raise ValueError("incomplete economic source inventory")
+    workload=source.get("capture_workload_limit")
+    attempted=len(source["routes"])
+    if workload is not None and (type(workload) is not int or workload<1 or attempted>workload):
+        raise ValueError("economic source capture workload differs")
+    expected_stop=("CANDIDATES_EXHAUSTED" if not source["unattempted_candidates"] else
+        "ROUTE_WORKLOAD_REACHED" if workload is not None and attempted==workload else "TIME_BUDGET_REACHED")
+    if source.get("stop_reason")!=expected_stop:
         raise ValueError("incomplete economic source inventory")
     captured = []
     for i,r in enumerate(source["routes"]):
