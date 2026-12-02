@@ -2105,8 +2105,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     from arb.m5_source_indicative_route_chain import (
         DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS,
         RANGE_CAPACITY_REFINEMENT_POLICY,native_range_blocked)
-    if type(extended_range) is not bool or (extended_range and baseline_run!=46540030543):
-        raise ValueError("extended native range experiment requires pinned #331 source")
+    if type(extended_range) is not bool or (extended_range and baseline_run not in (46540030543,PRIMARY_332_RUN)):
+        raise ValueError("extended native range experiment requires pinned #331 or #332 source")
     originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
         baseline_run=baseline_run)
     dust_mode=baseline_run!=PUMP_FLAT_329_PINNED_RUN
