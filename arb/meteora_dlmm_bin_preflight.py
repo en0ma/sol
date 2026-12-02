@@ -9,7 +9,15 @@ import hashlib
 from solders.pubkey import Pubkey
 from arb.meteora_dlmm import PROGRAM, decode
 from arb.rpc import call
-from arb.rpc import source_rpc_only
+from arb.rpc import source_rpc_only,production_source_transport
+from arb.orca_swap_v2_local_token_accounts import require_loopback_rpc
+
+def _source_preflight_rpc(rpc):
+    if production_source_transport(rpc):
+        source_rpc_only(rpc)
+    else:
+        require_loopback_rpc(rpc)
+
 
 BIN_ARRAY_SIZE=70
 BIN_ARRAY_DISC=hashlib.sha256(b"account:BinArray").digest()[:8]
@@ -91,7 +99,7 @@ def verified_bitmap_extension_address(pool,proof,fixture):
 
 def inspect_adjacent_bin_arrays(rpc, pool, active_index):
     """Read-only authentication for nearby arrays; presence is not a quote."""
-    source_rpc_only(rpc)
+    _source_preflight_rpc(rpc)
     if type(active_index) is not int or not -(1<<63)+1 <= active_index < (1<<63)-1:
         raise ValueError("active array index outside safe neighbor range")
     indexes=(active_index-1, active_index, active_index+1)
@@ -131,7 +139,7 @@ def inspect_directional_bin_arrays(rpc,pool,active_index,*,input_is_x,
     program owner, discriminator, signed array index and pool are accepted.
     Absent accounts never become fixture records or executable proof.
     """
-    source_rpc_only(rpc)
+    _source_preflight_rpc(rpc)
     if (type(active_index)is not int or
             type(input_is_x)is not bool or
             type(max_arrays)is not int or not 1<=max_arrays<=8 or
@@ -240,7 +248,7 @@ def _authenticated_bitmap_array(pool,index,address,account):
 
 
 def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
-    source_rpc_only(rpc)
+    _source_preflight_rpc(rpc)
     ext=bitmap_extension_pda(pool)
     def read_plan():
         response=call(rpc,"getMultipleAccounts",[[pool,ext],
@@ -435,7 +443,7 @@ def verify_directional_bin_snapshot(pool,source,accounts):
 
 def verify_pool_oracle(rpc, oracle):
     """Authenticate the oracle account linked by an on-chain DLMM LbPair."""
-    source_rpc_only(rpc)
+    _source_preflight_rpc(rpc)
     Pubkey.from_string(oracle)
     info=call(rpc,"getAccountInfo",[
         oracle,{"encoding":"base64","commitment":"confirmed"}])["value"]
@@ -455,7 +463,7 @@ def verify_pool_oracle(rpc, oracle):
             "observation_capacity":length}
 
 def check_active_bin_array(rpc,pool):
-    source_rpc_only(rpc)
+    _source_preflight_rpc(rpc)
     account=call(rpc,"getAccountInfo",[pool,{"encoding":"base64","commitment":"confirmed"}])["value"]
     if not account or account.get("owner")!=PROGRAM or account.get("executable"):
         raise ValueError("missing genuine Meteora DLMM pair account")

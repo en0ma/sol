@@ -11,6 +11,8 @@ from arb.pumpswap_pool import PROGRAM
 
 
 def local_rpc_only(rpc):
+    if not isinstance(rpc,str):
+        raise ValueError("simulation requires explicit localhost HTTP RPC URL")
     parsed=urlparse(rpc)
     if (parsed.scheme!="http" or parsed.hostname not in ("127.0.0.1","localhost")
             or parsed.port is None or parsed.username or parsed.password

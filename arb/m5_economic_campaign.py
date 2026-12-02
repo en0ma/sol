@@ -1591,7 +1591,7 @@ def signed_contextual_economic_replay(rpc,fixture,original,amount,*,model,
     from arb.dlmm_offline_clock import audit_contextual_replay_clock,contextual_replay_target
     from arb.m5_signed_start_mint_economics import signed_net_economics,signed_priority_fee_sensitivity
     local_rpc_only(rpc)
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL") or os.environ.get("SOLANA_SOURCE_RPC_URL"):
         raise ValueError("economic contextual replay requires isolated offline fork")
     if (type(nonpositive_coverage_control) is not bool
             or not callable(retain_receipt) or type(amount) is not int or not 0<amount<2**64
@@ -2019,7 +2019,7 @@ def run_experimental_pump_flat_control(rpc,source_directory,results_directory,au
     from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     local_rpc_only(rpc)
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL") or os.environ.get("SOLANA_SOURCE_RPC_URL"):
         raise ValueError("experimental PumpSwap controls require disconnected offline simulator")
     f,original,selected,model,seen=experimental_pump_flat_control_binding(
         source_directory,results_directory,audit_directory,plan,control)
@@ -2494,7 +2494,7 @@ def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,
     from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     local_rpc_only(rpc)
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL") or os.environ.get("SOLANA_SOURCE_RPC_URL"):
         raise ValueError("DLMM archive controls require isolated offline fork")
     from arb.blockzilla_multihop import fixture_identity
     from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
@@ -2512,6 +2512,10 @@ def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,
             or selected["nonpositive"] is not (selected["estimated_net"]<=0)):
         raise ValueError("isolated native control binding differs")
     from arb.shadow_upstream_market import verify_direct_capture
+    from arb.rpc import PRODUCTION_SOURCE_TRANSPORT
+    if (fixture.get("source_transport")!=original.get("source_transport")
+            or fixture.get("source_transport") not in (None,PRODUCTION_SOURCE_TRANSPORT)):
+        raise ValueError("isolated native control source transport differs")
     direct=verify_direct_capture(fixture)
     if direct!=original.get("direct_capture_proof"):
         raise ValueError("isolated native control upstream source binding differs")
@@ -3042,7 +3046,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     from arb.m5_signed_start_mint_economics import signed_net_economics
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     local_rpc_only(rpc)
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE") != "1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE") != "1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL") or os.environ.get("SOLANA_SOURCE_RPC_URL"):
         raise ValueError("economic campaign requires isolated offline fork")
     if any(type(n) is not int or not 1 <= n <= 1800 for n in (pricing_seconds,signing_seconds)):
         raise ValueError("invalid economic offline runtime budgets")

@@ -291,5 +291,49 @@ class DirectUpstreamCaptureTests(unittest.TestCase):
                 run(RPC,{"pools":[]}, "unused",max_scans=1,shadow=True,shadow_direct_upstream=True)
 
 
+class ProductionSourceTransportTests(unittest.TestCase):
+    def test_explicit_read_only_adapter_and_local_signer_separation(self):
+        from arb.rpc import ProductionSourceRPC,call,source_rpc_only
+        from arb.pumpswap_local_simulation import local_rpc_only
+        from unittest.mock import MagicMock
+        endpoint="https://rpc.example.invalid/private"
+        with patch.dict("os.environ",{"SOLANA_SOURCE_RPC_URL":endpoint,"SURFPOOL_DATASOURCE_RPC_URL":"",
+                "SURFPOOL_EXPLICITLY_OFFLINE":""}):
+            rpc=ProductionSourceRPC()
+            self.assertNotIn(endpoint,repr(rpc))
+            source_rpc_only(rpc)
+            with self.assertRaises(ValueError):
+                local_rpc_only(rpc)
+            with patch("arb.rpc.urlopen") as open_url:
+                response=MagicMock()
+                response.__enter__.return_value=response
+                response.read.return_value=b'{"result":123}'
+                open_url.return_value=response
+                self.assertEqual(call(rpc,"getSlot",[{"commitment":"confirmed"}]),123)
+                self.assertEqual(open_url.call_count,1)
+                self.assertEqual(open_url.call_args.args[0].full_url,endpoint)
+                for method in ("sendTransaction","simulateTransaction","requestAirdrop","surfnet_setAccount",
+                               "surfnet_writeProgram","getProgramAccounts"):
+                    with self.assertRaises(ValueError):
+                        call(rpc,method,[])
+                self.assertEqual(open_url.call_count,1)
+            with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1"}):
+                with self.assertRaises(ValueError):
+                    call(rpc,"getSlot")
+            with patch.dict("os.environ",{"SOLANA_SOURCE_RPC_URL":"https://rpc.example.invalid/other"}):
+                with self.assertRaises(ValueError):
+                    call(rpc,"getSlot")
+
+    def test_production_research_requires_shadow_mode(self):
+        from arb.rpc import ProductionSourceRPC
+        with patch.dict("os.environ",{"SOLANA_SOURCE_RPC_URL":"https://rpc.example.invalid",
+                "SURFPOOL_DATASOURCE_RPC_URL":"","SURFPOOL_EXPLICITLY_OFFLINE":""}):
+            rpc=ProductionSourceRPC()
+            with self.assertRaisesRegex(ValueError,"production RPC requires"):
+                scan_once(rpc,{"pools":[]})
+            with self.assertRaisesRegex(ValueError,"production RPC requires"):
+                run(rpc,{"pools":[]},"unused",max_scans=1)
+
+
 if __name__=="__main__":
     unittest.main()

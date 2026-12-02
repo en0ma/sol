@@ -55,7 +55,8 @@ def top_level_events(logs, venues):
 
 def hydrate(rpc, fixture, *, program_cache=None, batch=BATCH_10):
     local_rpc_only(rpc)
-    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1":
+    if (os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1"
+            or os.environ.get("SOLANA_SOURCE_RPC_URL")):
         raise ValueError("isolated Surfpool explicit offline gate required")
     if fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL":
         raise ValueError("untrusted source fixture")

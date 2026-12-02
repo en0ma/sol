@@ -13,6 +13,10 @@ on:
       - "arb/m5_four_to_six_source_capture.py"
       - "arb/next_ten_pair_fixture_export.py"
       - "arb/next_ten_signed_atomic_offline.py"
+      - "arb/rpc.py"
+      - "arb/next_ten_fork_pool_probe.py"
+      - "arb/meteora_dlmm_bin_preflight.py"
+      - "arb/pumpswap_local_simulation.py"
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+      SOLANA_SOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
       SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
       SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
       SOLANA_RPC_PACING_FILE: /tmp/m5-shadow-pacing
@@ -34,40 +38,24 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-primary-native-sdk
           path: ${{ runner.temp }}/sdk
-      - name: Install pinned native SDK and source fork
+      - name: Install pinned native SDK and scanner dependencies
         run: |
-          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          test -n "$SOLANA_SOURCE_RPC_URL"
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m pip install --disable-pip-version-check solders==0.26.0
-          python3 -m unittest discover -s tests -p test_continuous_source_scanner.py -v
-          bash ci/install_surfpool.sh
-      - name: Start source-backed read-only fork
-        run: |
-          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/shadow-source.log" 2>&1 < /dev/null &
-          echo $! > "$RUNNER_TEMP/shadow-source.pid"
-          python3 - <<'PY'
-          import time
-          from arb.rpc import call
-          for _ in range(80):
-              try:
-                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
-                  break
-              except (ValueError,RuntimeError,OSError,KeyError):
-                  time.sleep(1)
-          else:
-              raise SystemExit("source fork unavailable")
-          PY
+          env -u SOLANA_SOURCE_RPC_URL -u SURFPOOL_DATASOURCE_RPC_URL python3 -m unittest discover -s tests -p test_continuous_source_scanner.py -v
       - name: Capture and price bounded current source workload
         run: |
           python3 - <<'PY'
           import json,os
           from pathlib import Path
           from arb.continuous_source_scanner import run
+          from arb.rpc import ProductionSourceRPC
           root=Path(os.environ["RUNNER_TEMP"])
           registry=json.loads(Path("arb/pool_registry.json").read_bytes())
-          run("http://127.0.0.1:8899",registry,root/"shadow",max_scans=2,interval_seconds=1,
+          run(ProductionSourceRPC(),registry,root/"shadow",max_scans=2,interval_seconds=1,
               candidate_budget=3,shadow=True,shadow_capture_seconds=120,
               shadow_pricing_seconds=120,shadow_max_slot_lag=16,
               shadow_upstream_market=True,shadow_direct_upstream=True)
@@ -77,16 +65,14 @@ jobs:
           assert all(r["signed_attempts"]==0 and r["source_pool_count_limit"] is None
               and 0<r["capture_attempts"]<=3 and r["pricing_attempted_candidates"]>0 for r in reports)
           assert all(r["upstream_market_attempts"]==r["pricing_attempted_candidates"] for r in reports)
-          assert all(r["freshness_slot_domain"]=="UPSTREAM_PROCESSED_HEAD"
+          assert all(r["source_transport"]=="PRODUCTION_RPC_READ_ONLY_V1"
+              and r["positive_peak_refinement"] is True
+              and r["freshness_slot_domain"]=="UPSTREAM_PROCESSED_HEAD"
               and r["direct_source_captured_count"]==r["source_captured"]
               and r["direct_source_exact_clock_count"]==r["source_captured"] for r in reports)
           # A provider may not support a fee method or have a current slot.
           # Retain actual blocked/changed state evidence; never promote it.
           PY
-      - name: Stop source fork
-        if: always()
-        run: |
-          if test -f "$RUNNER_TEMP/shadow-source.pid"; then kill "$(cat "$RUNNER_TEMP/shadow-source.pid")" || true; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -146,6 +132,7 @@ jobs:
     env:
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
+      SOLANA_SOURCE_RPC_URL: ""
       SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
     steps:
       - uses: actions/checkout@v4
