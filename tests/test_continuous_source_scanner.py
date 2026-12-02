@@ -220,6 +220,20 @@ class UpstreamMarketEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"HTTPS"):
                 source_provider_endpoint()
 
+    def test_unsigned_compiled_lock_subset_matches_header(self):
+        from solders.pubkey import Pubkey
+        from solders.instruction import Instruction,AccountMeta
+        from arb.blockzilla_source_footprint import instruction_footprint
+        payer,a,b,program=[Pubkey.from_bytes(bytes([i])*32) for i in range(1,5)]
+        first=Instruction(program,b"\x01",[AccountMeta(payer,True,True),AccountMeta(a,False,True),
+            AccountMeta(b,False,False)])
+        second=Instruction(program,b"\x02",[AccountMeta(payer,True,True),AccountMeta(a,False,False),
+            AccountMeta(b,False,True)])
+        count,locks=instruction_footprint([first,second],payer,include_writable=True)
+        self.assertEqual(count,4)
+        self.assertEqual(locks,{str(payer),str(a),str(b)})
+        self.assertEqual(instruction_footprint([first,second],payer),4)
+
     def test_state_recheck_rejects_new_optional_account_and_old_head(self):
         import base64
         from arb.shadow_upstream_market import account_fingerprint,account_recheck

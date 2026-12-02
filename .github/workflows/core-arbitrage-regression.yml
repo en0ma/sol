@@ -7,7 +7,7 @@ on:
       - "tests/**"
       - "ci/**"
   push:
-    branches: [main, "staging/m5-*"]
+    branches: [main, "staging/m5-*", "work/m5-upstream-market-observations"]
     paths:
       - ".github/workflows/core-arbitrage-regression.yml"
       - "arb/**"
@@ -26,7 +26,7 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check solders==0.26.0
       - name: Compile graph, swap adapters, quote, and atomic coordinator
         run: |
-          python3 -m py_compile arb/opportunity_graph.py arb/m5_seven_venue_route_scan.py arb/m5_three_hop_atomic_inventory.py arb/venue_swap_adapter.py arb/atomic_graph_coordinator.py arb/next_ten_signed_atomic_offline.py arb/venue_quote_contract.py arb/continuous_source_scanner.py arb/net_quote_opportunity.py arb/m5_source_triangle_quote_ranking.py arb/raydium_cpmm_pda_bridge.py arb/raydium_indexer_source_bridge.py arb/m5_registry_capacity.py arb/meteora_indexed_source_bridge.py arb/m5_isolated_recent_signed_probe.py arb/m5_economic_campaign.py arb/m5_source_indicative_route_chain.py arb/next_ten_fork_pool_probe.py arb/raydium_clmm_ticks.py arb/blockzilla_multihop.py
+          python3 -m py_compile arb/opportunity_graph.py arb/m5_seven_venue_route_scan.py arb/m5_three_hop_atomic_inventory.py arb/venue_swap_adapter.py arb/atomic_graph_coordinator.py arb/next_ten_signed_atomic_offline.py arb/venue_quote_contract.py arb/continuous_source_scanner.py arb/shadow_upstream_market.py arb/blockzilla_source_footprint.py arb/net_quote_opportunity.py arb/m5_source_triangle_quote_ranking.py arb/raydium_cpmm_pda_bridge.py arb/raydium_indexer_source_bridge.py arb/m5_registry_capacity.py arb/meteora_indexed_source_bridge.py arb/m5_isolated_recent_signed_probe.py arb/m5_economic_campaign.py arb/m5_source_indicative_route_chain.py arb/next_ten_fork_pool_probe.py arb/raydium_clmm_ticks.py arb/blockzilla_multihop.py
       - name: Run fast graph, pricing, builder and safety regressions
         run: |
           set -e

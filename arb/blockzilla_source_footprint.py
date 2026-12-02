@@ -216,8 +216,8 @@ def source_footprint(fixture,*,contextual_v2=False,include_market_locks=False):
                         !=({evidence[(legs[i]["venue"],legs[i]["pool"])]["account_addresses"]["user_volume_accumulator"]}
                            if legs[i]["venue"]=="pumpswap" else set()))):
                 raise ValueError("unsigned footprint unexpected user account linkage")
-        footprint=instruction_footprint(ixs,Pubkey.from_string(owner),
-            include_writable=include_market_locks)
+        footprint=(instruction_footprint(ixs,Pubkey.from_string(owner),include_writable=True)
+                   if include_market_locks else instruction_footprint(ixs,Pubkey.from_string(owner)))
         market={}
         if include_market_locks:
             count,writable=footprint

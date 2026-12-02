@@ -199,7 +199,8 @@ def account_recheck(inventory,record,head_slot,max_slot_lag):
         "observed_context_slot":None,"observed_clock":None,"observed_head_slot":head_slot,
         "source_to_head_slot_lag":None,"recheck_to_head_slot_lag":None,
         "maximum_slot_lag":max_slot_lag,"source_account_bytes_match":False,
-        "source_pricing_clock_matches":False,"source_within_upstream_slot_budget":False,
+        "source_pricing_clock_matches":False,"upstream_clock_context_matches":False,
+        "source_within_upstream_slot_budget":False,
         "source_context_still_matches":False,"same_bank_attested":False,**SAFE}
     ok,value=_rpc_value(record)
     if not ok:
@@ -221,6 +222,7 @@ def account_recheck(inventory,record,head_slot,max_slot_lag):
     missing=sorted(k for k in changed if actual[k] is None)
     original_clock=(inventory["source_pricing_clock"] or {}).get("clock")
     clock_matches=original_clock is not None and original_clock==clock
+    clock_context_matches=clock is not None and clock["slot"]==slot
     source_lag=head_slot-inventory["source_slot"] if head_slot is not None else None
     read_lag=head_slot-slot if head_slot is not None else None
     ordered=(head_slot is not None and inventory["source_slot"]<=slot<=head_slot)
@@ -229,7 +231,9 @@ def account_recheck(inventory,record,head_slot,max_slot_lag):
     return {**base,"status":"UPSTREAM_STATE_RECHECKED","observed_context_slot":slot,"observed_clock":clock,
         "source_to_head_slot_lag":source_lag,"recheck_to_head_slot_lag":read_lag,
         "source_account_bytes_match":state_matches,"source_pricing_clock_matches":clock_matches,
-        "source_within_upstream_slot_budget":fresh,"source_context_still_matches":fresh and state_matches and clock_matches,
+        "upstream_clock_context_matches":clock_context_matches,
+        "source_within_upstream_slot_budget":fresh,
+        "source_context_still_matches":fresh and state_matches and clock_matches and clock_context_matches,
         "changed_addresses":changed,"appeared_addresses":appeared,"missing_addresses":missing,
         "observed_state_fingerprints_sha256":_digest(actual),"matching_state_accounts":len(actual)-len(changed)}
 
