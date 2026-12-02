@@ -55,7 +55,27 @@ def upstream_read(method,params):
         raise ValueError("method not allowed for read-only market observation")
     endpoint=source_provider_endpoint()
     try:
-        return {"status":"RPC_READ_OK","value":call(endpoint,method,params)}
+        value=call(endpoint,method,params)
+        if method=="getMultipleAccounts":
+            if (not isinstance(value,dict) or not isinstance(value.get("context"),dict)
+                    or not _u64(value["context"].get("slot")) or not isinstance(value.get("value"),list)
+                    or len(value["value"])!=len(params[0])):
+                raise ValueError("malformed upstream state response")
+            accounts=[]
+            for account in value["value"]:
+                account_fingerprint(account)
+                accounts.append(None if account is None else {k:account[k] for k in
+                    ("owner","executable","lamports","data")})
+            value={"context":{"slot":value["context"]["slot"]},"value":accounts}
+        elif method=="getRecentPrioritizationFees":
+            if (not isinstance(value,list) or len(value)>150 or any(
+                    not isinstance(row,dict) or not _u64(row.get("slot"))
+                    or not _u64(row.get("prioritizationFee")) for row in value)):
+                raise ValueError("malformed upstream fee samples")
+            value=[{"slot":row["slot"],"prioritizationFee":row["prioritizationFee"]} for row in value]
+        elif not _u64(value):
+            raise ValueError("malformed upstream head slot")
+        return {"status":"RPC_READ_OK","value":value}
     except (ValueError,RuntimeError,TypeError,OSError,KeyError) as exc:
         return {"status":"RPC_READ_UNAVAILABLE","error_class":type(exc).__name__}
 
@@ -72,6 +92,9 @@ def account_fingerprint(account):
             or not account["owner"] or type(account.get("executable")) is not bool
             or not _u64(account.get("lamports"))):
         raise ValueError("invalid upstream account identity")
+    from solders.pubkey import Pubkey
+    if str(Pubkey.from_string(account["owner"]))!=account["owner"]:
+        raise ValueError("noncanonical upstream account owner")
     data=account.get("data")
     if not isinstance(data,list) or len(data)!=2 or data[1]!="base64" or not isinstance(data[0],str):
         raise ValueError("invalid upstream account data encoding")

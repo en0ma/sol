@@ -1,12 +1,15 @@
 name: M5 Read Only Native Economic Shadow Smoke
 on:
   push:
-    branches: ["staging/m5-*"]
+    branches: ["staging/m5-*","work/m5-upstream-market-observations"]
     paths:
       - ".github/workflows/m5-readonly-shadow.yml"
       - "arb/continuous_source_scanner.py"
       - "arb/m5_economic_campaign.py"
       - "tests/test_continuous_source_scanner.py"
+      - "arb/shadow_upstream_market.py"
+      - "arb/blockzilla_source_footprint.py"
+      - "arb/m5_signed_start_mint_economics.py"
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +38,7 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_continuous_source_scanner.py -v
           bash ci/install_surfpool.sh
       - name: Start source-backed read-only fork
         run: |
@@ -62,12 +66,16 @@ jobs:
           registry=json.loads(Path("arb/pool_registry.json").read_bytes())
           run("http://127.0.0.1:8899",registry,root/"shadow",max_scans=2,interval_seconds=1,
               candidate_budget=3,shadow=True,shadow_capture_seconds=120,
-              shadow_pricing_seconds=120,shadow_max_slot_lag=16)
+              shadow_pricing_seconds=120,shadow_max_slot_lag=16,
+              shadow_upstream_market=True)
           reports=[json.loads(line) for line in (root/"shadow/history.jsonl").read_text().splitlines()]
           assert len(reports)==2 and all(r["status"]=="READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED" for r in reports)
           assert reports[1]["capture_rotation"]["requested_offset"]==reports[0]["capture_attempts"]
           assert all(r["signed_attempts"]==0 and r["source_pool_count_limit"] is None
               and 0<r["capture_attempts"]<=3 and r["pricing_attempted_candidates"]>0 for r in reports)
+          assert all(r["upstream_market_attempts"]==r["pricing_attempted_candidates"] for r in reports)
+          # A provider may not support a fee method or have a current slot.
+          # Retain actual blocked/changed state evidence; never promote it.
           PY
       - name: Stop source fork
         if: always()

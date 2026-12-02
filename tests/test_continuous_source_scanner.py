@@ -186,5 +186,62 @@ class ShadowRotationTests(unittest.TestCase):
         self.assertEqual(offsets,[0,2,2])
 
 
+class UpstreamMarketEvidenceTests(unittest.TestCase):
+    def test_priority_window_is_recent_integer_and_not_a_landing_quote(self):
+        from arb.shadow_upstream_market import recent_fee_window
+        samples=[{"slot":100+i,"prioritizationFee":100*i} for i in range(10)]
+        record={"status":"RPC_READ_OK","value":samples}
+        report=recent_fee_window(record,109)
+        self.assertEqual(report["sample_count"],10)
+        self.assertEqual(report["p50_micro_lamports_per_cu"],400)
+        self.assertEqual(report["p90_micro_lamports_per_cu"],800)
+        self.assertFalse(report["fee_paid_verified"])
+        self.assertEqual(recent_fee_window(record,140)["status"],"UPSTREAM_FEE_WINDOW_INSUFFICIENT")
+        self.assertEqual(recent_fee_window(record,108)["status"],"UPSTREAM_FEE_WINDOW_AHEAD_OF_HEAD")
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            recent_fee_window({"status":"RPC_READ_OK","value":samples+[samples[0]]},109)
+
+    def test_read_only_guard_and_error_redaction(self):
+        from arb.shadow_upstream_market import upstream_read,source_provider_endpoint
+        url="https://rpc.example.invalid/secret"
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":url,
+                "SURFPOOL_EXPLICITLY_OFFLINE":""}),patch("arb.rpc.call") as call:
+            with self.assertRaisesRegex(ValueError,"not allowed"):
+                upstream_read("sendTransaction",[])
+            call.assert_not_called()
+            call.side_effect=RuntimeError(url)
+            self.assertEqual(upstream_read("getSlot",[{"commitment":"processed"}]),
+                {"status":"RPC_READ_UNAVAILABLE","error_class":"RuntimeError"})
+            with patch.dict("os.environ",{"SURFPOOL_EXPLICITLY_OFFLINE":"1"}):
+                with self.assertRaisesRegex(ValueError,"prohibited"):
+                    source_provider_endpoint()
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":"http://127.0.0.1:8899",
+                "SURFPOOL_EXPLICITLY_OFFLINE":""}):
+            with self.assertRaisesRegex(ValueError,"HTTPS"):
+                source_provider_endpoint()
+
+    def test_state_recheck_rejects_new_optional_account_and_old_head(self):
+        import base64
+        from arb.shadow_upstream_market import account_fingerprint,account_recheck
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR
+        account={"owner":"11111111111111111111111111111111","executable":False,
+            "lamports":1,"data":[base64.b64encode(b"state").decode(),"base64"]}
+        clock_bytes=(101).to_bytes(8,"little")+bytes(24)+(1000).to_bytes(8,"little",signed=True)
+        clock={"owner":"Sysvar1111111111111111111111111111111111111","executable":False,
+            "lamports":1,"data":[base64.b64encode(clock_bytes).decode(),"base64"]}
+        inventory={"addresses":["a","b",CLOCK_SYSVAR],"expected_fingerprints":{"a":account_fingerprint(account),"b":None},
+            "source_pricing_clock":{"clock":{"slot":101,"unix_timestamp":1000}},
+            "source_slot":100,"manifest_sha256":"a"*64}
+        record={"status":"RPC_READ_OK","value":{"context":{"slot":101},"value":[account,None,clock]}}
+        result=account_recheck(inventory,record,102,16)
+        self.assertTrue(result["source_context_still_matches"])
+        self.assertFalse(result["same_bank_attested"])
+        self.assertFalse(account_recheck(inventory,record,99,16)["source_context_still_matches"])
+        record["value"]["value"][1]=account
+        result=account_recheck(inventory,record,102,16)
+        self.assertEqual(result["appeared_addresses"],["b"])
+        self.assertFalse(result["source_context_still_matches"])
+
+
 if __name__=="__main__":
     unittest.main()
