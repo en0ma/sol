@@ -2459,6 +2459,8 @@ def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,
                 native_pricing_policy=selected.get("campaign_native_pricing_policy"))
             or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
             or model.get("output_base_units")!=selected["output"]
+            or model.get("gross_delta")!=selected["gross"]
+            or type(selected.get("estimated_net")) is not int
             or model.get("estimated_net_delta")!=selected["estimated_net"]
             or selected["nonpositive"] is not (selected["estimated_net"]<=0)):
         raise ValueError("isolated native control binding differs")

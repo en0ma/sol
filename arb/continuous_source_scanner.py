@@ -355,7 +355,8 @@ def audit_shadow_series(directory):
     continuous upstream bank state. Repeated topology is counted explicitly.
     """
     import hashlib
-    from arb.m5_economic_campaign import identity,BASE,rank_positive
+    from arb.m5_economic_campaign import identity,BASE,rank_positive,_fixture,validate_source_inventory
+    from arb.blockzilla_source_footprint import source_footprint
     root=Path(directory)
     raw=(root/"history.jsonl").read_bytes()
     if not raw or not raw.endswith(b"\n"):
@@ -390,6 +391,8 @@ def audit_shadow_series(directory):
         prior_final=final
         observations={o["id"]:o for o in report["slot_observations"]}
         ranked={r["id"]:r for r in rank_positive(report["pricing_rows"])}
+        inventory=json.loads((root/folder/"economic-source-inventory.json").read_bytes())
+        originals={r["id"]:r for r in validate_source_inventory(inventory)}
         for row in report["pricing_rows"]:
             observation=observations[row["id"]]
             if not observation["freshness"]["within_slot_lag_budget"] or row["size_plan"] is None:
@@ -409,7 +412,14 @@ def audit_shadow_series(directory):
                 net_profit_verified=False,**SAFE)
             if sample.get("campaign_native_pricing_policy") is not None:
                 selected["campaign_native_pricing_policy"]=sample["campaign_native_pricing_policy"]
-            choices.append({"evidence_folder":folder,"selected":selected,"freshness":observation["freshness"],**SAFE})
+            footprint=None
+            if row["hops"]>=3:
+                try:
+                    footprint=source_footprint(_fixture(root/folder,originals[row["id"]]),contextual_v2=True)
+                except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
+                    footprint={"status":"SHADOW_FOOTPRINT_UNAVAILABLE","error_class":type(exc).__name__,**SAFE}
+            choices.append({"evidence_folder":folder,"selected":selected,"freshness":observation["freshness"],
+                "unsigned_source_footprint":footprint,**SAFE})
         summaries.append({"status":audit["status"],"evidence_folder":folder,
             "report_sha256":audit["report_sha256"],"capture_attempts":len(keys),
             "novel_attempted_routes":novel,"repeated_attempted_routes":len(keys)-novel,
@@ -418,7 +428,11 @@ def audit_shadow_series(directory):
             "complete_model_samples":audit["complete_model_samples"],**SAFE})
     # Prefer a modeled positive control, otherwise demonstrate a long hop.
     # Do not compare net base units across different starting mints.
-    selected=min(choices,key=lambda x:(x["selected"]["nonpositive"],
+    def footprint_order(choice):
+        proof=choice["unsigned_source_footprint"] or {}
+        estimate=proof.get("resolved_account_key_estimate")
+        return 0 if proof.get("within_preferred_key_budget") is True else 1 if estimate is None else 2
+    selected=min(choices,key=lambda x:(x["selected"]["nonpositive"],footprint_order(x),
         -x["selected"]["hops"],x["selected"]["source_slot"],x["selected"]["id"])) if choices else None
     return {"status":"SHADOW_SERIES_NATIVE_AND_ROTATION_RECHECKED",
         "history_sha256":hashlib.sha256(raw).hexdigest(),"recorded_scans":len(history),
