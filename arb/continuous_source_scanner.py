@@ -220,6 +220,73 @@ def shadow_current_candidates(ranked,observations,final_slot,max_slot_lag):
         and final_slot-by_id[r["id"]]["source_slot"]<=max_slot_lag]
 
 
+def audit_shadow_scan(directory):
+    """Independently reopen retained source bytes and rederive pricing/ranking.
+
+    Slot observations are recorded local RPC responses, not authenticated
+    consensus or a new read of the historical bank.
+    """
+    import hashlib,math
+    from arb.m5_economic_campaign import (validate_source_inventory,validate_candidate_manifest,
+        verify_capture_journal,_fixture,price_captured_route,pricing_coverage,rank_positive)
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    root=Path(directory)
+    raw=(root/"economic-source-inventory.json").read_bytes()
+    source=json.loads(raw)
+    report=json.loads((root/"shadow-economic-report.json").read_bytes())
+    captured=validate_source_inventory(source)
+    validate_candidate_manifest(source,[])
+    journal=verify_capture_journal(root,source)
+    validate_shadow_limits(report["capture_seconds"],report["pricing_seconds"],report["maximum_slot_lag"])
+    if (report.get("policy")!=SHADOW_POLICY
+            or report.get("status")!="READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED"
+            or report.get("source_inventory_sha256")!=hashlib.sha256(raw).hexdigest()
+            or report.get("source_capture_journal")!=journal
+            or report.get("capture_limit")!=source.get("capture_workload_limit")
+            or report.get("source_captured")!=len(captured)
+            or report.get("capture_attempts")!=len(source["routes"])
+            or report.get("candidate_count")!=source["candidate_count"]
+            or report.get("source_unattempted_candidates")!=source["unattempted_candidates"]
+            or report.get("source_authenticated_pool_count")!=source["source_pool_count"]
+            or report.get("source_captured_start_mints")!=len({r["start_mint"] for r in captured})
+            or report.get("source_pool_count_limit","missing") is not None
+            or report.get("signed_attempts")!=0 or report.get("profitable_routes","missing") is not None
+            or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified",
+                "priority_cost_included","target_met_on_verified_execution"))):
+        raise ValueError("shadow report source or safety identity differs")
+    rows=report["pricing_rows"];observations=report["slot_observations"]
+    coverage=pricing_coverage(captured,rows)
+    if (any(report.get(k)!=v for k,v in coverage.items())
+            or report.get("quoted_routes")!=coverage["priced_candidates"]
+            or [r["id"] for r in rows]!=[r["id"] for r in observations]):
+        raise ValueError("shadow pricing coverage differs")
+    for i,original in enumerate(captured):
+        fixture=_fixture(root,original)
+        if i>=len(rows):
+            continue
+        observation=observations[i]
+        elapsed=observation.get("pricing_elapsed_seconds")
+        if (type(elapsed) not in (int,float) or not math.isfinite(elapsed) or elapsed<0
+                or observation["freshness"].get("source_slot")!=original["source_slot"]):
+            raise ValueError("shadow timing observation identity differs")
+        rebuilt=price_captured_route(fixture,original,optimize_positive=False,
+            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+        if rebuilt!=rows[i]:
+            raise ValueError("shadow native grid differs on independent recomputation")
+    ranked=rank_positive(rows)
+    current=shadow_current_candidates(ranked,observations,report["final_observed_slot"],report["maximum_slot_lag"])
+    if (ranked!=report["ranked_positive_message_fee_model"] or len(ranked)!=report["positive_model_count"]
+            or current!=report["within_slot_budget_positive_message_fee_model"]
+            or len(current)!=report["within_slot_budget_positive_model_count"]):
+        raise ValueError("shadow economic ranking differs")
+    return {"status":"SHADOW_NATIVE_PRICING_INDEPENDENTLY_RECHECKED",
+        "report_sha256":hashlib.sha256((root/"shadow-economic-report.json").read_bytes()).hexdigest(),
+        "captured_fixtures_rechecked":len(captured),"positive_message_fee_models":len(ranked),
+        "within_slot_budget_positive_message_fee_models":len(current),
+        "slot_observations_cryptographically_attested":False,"independent_svm_replay":False,
+        "net_profit_verified":False,**coverage,**SAFE}
+
+
 def write_snapshot(directory,result):
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=True)

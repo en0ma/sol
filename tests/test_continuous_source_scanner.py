@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from arb.continuous_source_scanner import scan_once,run
+from arb.continuous_source_scanner import scan_once,run,shadow_freshness,shadow_current_candidates
 from arb.m5_seven_venue_route_scan import ORDER
 
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
@@ -90,6 +90,45 @@ class ContinuousReadOnlyScannerTests(unittest.TestCase):
         with patch("arb.continuous_source_scanner.local_rpc_only"):
             with self.assertRaisesRegex(ValueError,"schedule"):
                 run(RPC,{"pools":[]},"unused",interval_seconds=0,max_scans=1)
+
+
+
+class ShadowFreshnessTests(unittest.TestCase):
+    def test_publication_slot_excludes_previously_fresh_models(self):
+        ranked=[{"id":"a"},{"id":"b"}]
+        observations=[{"id":"a","freshness":shadow_freshness(100,101,103,8),**SAFE},
+            {"id":"b","freshness":shadow_freshness(108,108,110,8),**SAFE}]
+        self.assertEqual(shadow_current_candidates(ranked,observations,110,8),[ranked[1]])
+        self.assertFalse(observations[0]["freshness"]["same_bank_attested"])
+        with self.assertRaisesRegex(ValueError,"slot evidence"):
+            shadow_current_candidates(ranked,observations,109,8)
+        observations[0]["freshness"]["within_slot_lag_budget"]=False
+        with self.assertRaisesRegex(ValueError,"slot evidence"):
+            shadow_current_candidates(ranked,observations,110,8)
+
+    def test_rejects_invalid_or_regressing_clock(self):
+        for values in ((101,100,101,8),(100,103,102,8),(100,101,102,-1),(True,101,102,8)):
+            with self.subTest(values=values),self.assertRaises(ValueError):
+                shadow_freshness(*values)
+
+    def test_shadow_mode_does_not_use_fixed_pool_cap(self):
+        source=fixture()
+        source["source_pool_count_limit"]=None
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":"source",
+                "SURFPOOL_EXPLICITLY_OFFLINE":""}),patch(
+                "arb.continuous_source_scanner.local_rpc_only"),patch(
+                "arb.continuous_source_scanner.shadow_economic_scan",return_value={"status":"shadow"}) as shadow:
+            def probe(*args,**kwargs):
+                self.assertIsNone(kwargs["maximum_per_venue"])
+                self.assertTrue(kwargs["batch_pool_headers"])
+                return source
+            self.assertEqual(scan_once(RPC,{"pools":[]},source_probe=probe,shadow_directory="unused"),
+                {"status":"shadow"})
+            shadow.assert_called_once()
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":"",
+                "SURFPOOL_EXPLICITLY_OFFLINE":"1"}),patch("arb.continuous_source_scanner.local_rpc_only"):
+            with self.assertRaisesRegex(ValueError,"source-backed"):
+                scan_once(RPC,{"pools":[]},source_probe=lambda *a,**k:source,shadow_directory="unused")
 
 
 if __name__=="__main__":

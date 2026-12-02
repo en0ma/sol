@@ -1,0 +1,120 @@
+name: M5 Read Only Native Economic Shadow Smoke
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-readonly-shadow.yml"
+      - "arb/continuous_source_scanner.py"
+      - "arb/m5_economic_campaign.py"
+      - "tests/test_continuous_source_scanner.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh-source-shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-shadow-pacing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK and source fork
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          bash ci/install_surfpool.sh
+      - name: Start source-backed read-only fork
+        run: |
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/shadow-source.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/shadow-source.pid"
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:
+              raise SystemExit("source fork unavailable")
+          PY
+      - name: Capture and price bounded current source workload
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.continuous_source_scanner import scan_once
+          root=Path(os.environ["RUNNER_TEMP"])
+          registry=json.loads(Path("arb/pool_registry.json").read_bytes())
+          report=scan_once("http://127.0.0.1:8899",registry,candidate_budget=3,
+              shadow_directory=root/"shadow",shadow_capture_seconds=120,
+              shadow_pricing_seconds=120,shadow_max_slot_lag=16)
+          assert report["signed_attempts"]==0 and report["source_pool_count_limit"] is None
+          assert report["capture_attempts"]<=3
+          assert report["source_captured"]>0 and report["pricing_attempted_candidates"]>0
+          print(json.dumps({k:report[k] for k in ("source_authenticated_pool_count","candidate_count",
+              "source_captured","priced_candidates","costed_candidates","positive_model_count",
+              "within_slot_budget_positive_model_count","final_observed_slot","elapsed_seconds")}))
+          PY
+      - name: Stop source fork
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/shadow-source.pid"; then kill "$(cat "$RUNNER_TEMP/shadow-source.pid")" || true; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shadow-source-evidence
+          path: ${{ runner.temp }}/shadow/
+          if-no-files-found: error
+  independent-native-audit:
+    needs: fresh-source-shadow
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-source-evidence
+          path: ${{ runner.temp }}/shadow
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Recompute native economics from retained source bytes without RPC
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.continuous_source_scanner import audit_shadow_scan
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=audit_shadow_scan(root/"shadow")
+          (root/"shadow-independent-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadow-independent-audit
+          path: ${{ runner.temp }}/shadow-independent-audit.json
+          if-no-files-found: error
