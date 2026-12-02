@@ -348,6 +348,24 @@ class ProductionSourceTransportTests(unittest.TestCase):
                 run(rpc,{"pools":[]},"unused",max_scans=1)
 
 
+class ProductionPoolInventoryTests(unittest.TestCase):
+    def test_route_bound_to_full_authenticated_pool_inventory(self):
+        from arb.m5_economic_campaign import candidate_manifest,validate_production_pool_inventory,PRODUCTION_POOL_INVENTORY_POLICY
+        from arb.rpc import PRODUCTION_SOURCE_TRANSPORT
+        rows=[{"venue":"orca","pool":"p","mints":["A","B"],"source_slot":10,**SAFE},
+            {"venue":"raydium_cpmm","pool":"q","mints":["A","B"],"source_slot":11,**SAFE}]
+        canonical,_=candidate_manifest([{"hops":2,"start_mint":"A","legs":[
+            {"venue":"orca","pool":"p","input":"A","output":"B"},
+            {"venue":"raydium_cpmm","pool":"q","input":"B","output":"A"}],**SAFE}])
+        source={"source_transport":PRODUCTION_SOURCE_TRANSPORT,"source_pool_count":2,
+            "source_authenticated_pool_inventory_policy":PRODUCTION_POOL_INVENTORY_POLICY,
+            "source_authenticated_pool_inventory":rows}
+        self.assertEqual(validate_production_pool_inventory(source,canonical)["candidate_routes_bound"],1)
+        rows[1]["mints"]=["A","C"]
+        with self.assertRaisesRegex(ValueError,"not bound"):
+            validate_production_pool_inventory(source,canonical)
+
+
 class NativeIntegerRouteTests(unittest.TestCase):
     def test_native_integer_transitions_preserve_existing_sizes(self):
         from arb.m5_source_indicative_route_chain import native_integer_route_proposal

@@ -1080,6 +1080,64 @@ def rotate_shadow_candidates(routes,offset,*,mixed_starts=False):
         "canonical_candidate_inventory_sha256":digest,"candidate_count":len(canonical),**SAFE}
 
 
+PRODUCTION_POOL_INVENTORY_POLICY="PRODUCTION_SOURCE_AUTHENTICATED_POOL_IDENTITIES_V1"
+
+
+def authenticated_pool_inventory(readiness):
+    """Bind every source-authenticated pool identity, not just selected routes."""
+    from arb.m5_fee_conversion_paths import VENUES
+    by_venue=readiness["authenticated_pools"]
+    if set(by_venue)!=set(VENUES):
+        raise ValueError("source pool inventory venue coverage differs")
+    inventory=[]
+    for venue,rows in sorted(by_venue.items()):
+        for row in rows:
+            if (row.get("venue")!=venue or row.get("authenticated") is not True
+                    or type(row.get("slot")) is not int or row["slot"]<0
+                    or any(row.get(k) is not False for k in SAFE)):
+                raise ValueError("unauthenticated source pool inventory row")
+            inventory.append({"venue":venue,"pool":row["pool"],
+                "mints":sorted(row["mints"]),"source_slot":row["slot"],**SAFE})
+    return sorted(inventory,key=lambda row:(row["venue"],row["pool"]))
+
+
+def validate_production_pool_inventory(source,canonical):
+    inventory=source.get("source_authenticated_pool_inventory")
+    if inventory is None:
+        if source.get("source_authenticated_pool_inventory_policy") is not None:
+            raise ValueError("missing declared production pool inventory")
+        return None
+    from arb.m5_fee_conversion_paths import VENUES
+    if (source.get("source_authenticated_pool_inventory_policy")!=PRODUCTION_POOL_INVENTORY_POLICY
+            or source.get("source_transport")!="PRODUCTION_RPC_READ_ONLY_V1"
+            or not isinstance(inventory,list) or len(inventory)!=source["source_pool_count"]):
+        raise ValueError("production source pool inventory identity differs")
+    by_pool={}
+    for row in inventory:
+        if (not isinstance(row,dict) or row.get("venue") not in VENUES
+                or not isinstance(row.get("pool"),str) or not row["pool"]
+                or not isinstance(row.get("mints"),list) or len(row["mints"])!=2
+                or any(not isinstance(m,str) or not m for m in row["mints"])
+                or row["mints"]!=sorted(set(row["mints"]))
+                or type(row.get("source_slot")) is not int or row["source_slot"]<0
+                or any(row.get(k) is not False for k in SAFE)):
+            raise ValueError("invalid production source pool inventory row")
+        key=(row["venue"],row["pool"])
+        if key in by_pool:
+            raise ValueError("duplicate production source pool identity")
+        by_pool[key]=row
+    if inventory!=sorted(inventory,key=lambda row:(row["venue"],row["pool"])):
+        raise ValueError("production pool inventory order differs")
+    for candidate in canonical:
+        for leg in candidate["legs"]:
+            row=by_pool.get((leg["venue"],leg["pool"]))
+            if row is None or row["mints"]!=sorted([leg["input"],leg["output"]]):
+                raise ValueError("candidate leg not bound to production authenticated pool inventory")
+    return {"policy":PRODUCTION_POOL_INVENTORY_POLICY,"authenticated_pool_count":len(inventory),
+        "per_venue":{v:sum(row["venue"]==v for row in inventory) for v in sorted(VENUES)},
+        "candidate_routes_bound":len(canonical),"consensus_attested":False,**SAFE}
+
+
 def validate_candidate_manifest(source, primary_rows=None):
     rows=source.get("candidate_routes")
     canonical,checksum=candidate_manifest(rows)
@@ -1117,6 +1175,7 @@ def validate_candidate_manifest(source, primary_rows=None):
                 reordered,_=candidate_manifest(reordered)
             if reordered!=canonical:
                 raise ValueError("economic diverse capture order differs from source manifest")
+    validate_production_pool_inventory(source,canonical)
     for actual,expected in zip(source["routes"],canonical):
         if any(actual.get(k)!=v for k,v in expected.items()):
             raise ValueError("economic attempted route differs from original candidate")
@@ -1227,6 +1286,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     report["capture_workers"]=workers
     if production:
         report["source_transport"]=PRODUCTION_SOURCE_TRANSPORT
+        report["source_authenticated_pool_inventory_policy"]=PRODUCTION_POOL_INVENTORY_POLICY
+        report["source_authenticated_pool_inventory"]=authenticated_pool_inventory(readiness)
     if direct_upstream:
         from arb.shadow_upstream_market import DIRECT_CAPTURE_POLICY
         report["direct_capture_policy"]=DIRECT_CAPTURE_POLICY

@@ -82,8 +82,8 @@ def campaign(rpc,entries,*,target=150,max_add=200,max_pages=10,pace=0.5,
             or (deadline is not None and not isinstance(deadline,(int,float)))):
         raise ValueError("invalid campaign bounds")
     if all_discovered:
-        from arb.pumpswap_local_simulation import local_rpc_only
-        local_rpc_only(rpc)
+        from arb.rpc import source_rpc_only
+        source_rpc_only(rpc)
     def pool_limit_reached():
         return not all_discovered and (len(new)>=target or len(new)>=max_add or len(old)>=400)
     def expired():

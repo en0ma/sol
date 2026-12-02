@@ -673,12 +673,51 @@ def write_snapshot(directory,result):
         log.write(payload)
 
 
+def expand_production_registry(rpc,registry,*,seconds,discover=None,now=time.monotonic):
+    """Existing public index + current source verification, session-local only."""
+    from arb.paginated_top_pool_discovery import campaign
+    from arb.m5_registry_capacity import admit
+    from arb.m5_seven_venue_route_scan import ORDER
+    if (not production_source_transport(rpc) or type(seconds) is not int
+            or not 1<=seconds<=3600 or not isinstance(registry,dict)
+            or not isinstance(registry.get("pools"),list)):
+        raise ValueError("explicit production index discovery budget required")
+    source_rpc_only(rpc)
+    existing=registry["pools"]
+    discover=discover or campaign
+    report=discover(rpc,existing,all_discovered=True,max_pages=50,pace=0,
+        secondary_mint_limit=None,deadline=now()+seconds)
+    if (report.get("pool_count_limit","missing") is not None
+            or report.get("registry_mutated") is not False or report.get("broadcast") is not False
+            or not isinstance(report.get("new_verified_pools"),list)
+            or report.get("existing_pool_count")!=len(existing)
+            or report.get("authenticated_new_pool_count")!=len(report["new_verified_pools"])):
+        raise ValueError("unrestricted production index source discovery evidence differs")
+    additions=[]
+    for row in report["new_verified_pools"]:
+        if row.get("venue") not in ORDER:
+            raise ValueError("unsupported production discovery venue")
+        additions.append({"venue":row["venue"],"address":row["address"],"mints":row["mints"],
+            "source_verified_slot":row["source_slot"],"source_verified_only":True})
+    admission=admit(existing,additions,maximum=None)
+    if admission["unadmitted_count"]!=0:
+        raise ValueError("unrestricted production discovery lost candidate pools")
+    expanded={**registry,"pools":[*existing,*admission["admitted"]]}
+    return expanded,{"status":"PRODUCTION_INDEX_DISCOVERY_SESSION_HINTS_ONLY",
+        "discovery":report,"admission":admission,"original_registry_count":len(existing),
+        "expanded_registry_count":len(expanded["pools"]),"pool_count_limit":None,
+        "independent_scan_reauthentication_required":True,"registry_persisted":False,**SAFE}
+
+
 def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
         candidate_budget=200,target_unique_starts=200,
         sleeper=time.sleep,scan=scan_once,shadow=False,
         shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16,
-        shadow_upstream_market=False,shadow_direct_upstream=False):
+        shadow_upstream_market=False,shadow_direct_upstream=False,production_index_seconds=0):
     source_rpc_only(rpc)
+    if (type(production_index_seconds) is not int or not 0<=production_index_seconds<=3600
+            or (production_index_seconds and not production_source_transport(rpc))):
+        raise ValueError("production index discovery is explicit read-only source work")
     if production_source_transport(rpc) and not (shadow and shadow_upstream_market and shadow_direct_upstream):
         raise ValueError("production RPC requires direct read-only economic shadow mode")
     if (type(interval_seconds) not in (int,float) or
@@ -691,6 +730,14 @@ def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
         raise ValueError("explicit shadow mode required")
     if shadow:
         validate_shadow_limits(shadow_capture_seconds,shadow_pricing_seconds,shadow_max_slot_lag)
+    if production_index_seconds:
+        from arb.m5_economic_campaign import _write
+        registry,discovery=expand_production_registry(rpc,registry,seconds=production_index_seconds)
+        root=Path(directory);root.mkdir(parents=True,exist_ok=True)
+        target=root/"production-index-discovery.json"
+        if target.exists():
+            raise ValueError("production discovery evidence directory already used")
+        _write(target,discovery)
     n=0
     rotation_offset=0
     while max_scans==0 or n<max_scans:
@@ -738,6 +785,8 @@ def main():
     parser.add_argument("--source-transport",choices=("surfpool","production-rpc"),default="surfpool",
         help="production-rpc uses SOLANA_SOURCE_RPC_URL for read-only discovery/capture; never submits transactions")
     parser.add_argument("--registry",default="arb/pool_registry.json")
+    parser.add_argument("--production-index-seconds",type=int,default=0,
+        help="optional public-index discovery and source verification budget before production scans")
     parser.add_argument("--output",default="scan-results")
     parser.add_argument("--interval-seconds",type=float,default=60)
     parser.add_argument("--max-scans",type=int,default=0,
@@ -765,7 +814,8 @@ def main():
         target_unique_starts=args.target_unique_starts,shadow=args.shadow_economics,
         shadow_capture_seconds=args.shadow_capture_seconds,shadow_pricing_seconds=args.shadow_pricing_seconds,
         shadow_max_slot_lag=args.shadow_max_slot_lag,shadow_upstream_market=production or args.shadow_upstream_market,
-        shadow_direct_upstream=production or args.shadow_direct_upstream)
+        shadow_direct_upstream=production or args.shadow_direct_upstream,
+        production_index_seconds=args.production_index_seconds)
 
 
 if __name__=="__main__":

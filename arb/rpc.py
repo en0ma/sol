@@ -60,6 +60,8 @@ class ProductionSourceRPC:
         try:
             return call(self.__endpoint,method,params,**options)
         except (RuntimeError,OSError,ValueError,TypeError,KeyError) as exc:
+            if _throttled(exc):
+                raise RPCError("production source rate limited (429/503)") from None
             raise RPCError("production source read failed: "+type(exc).__name__) from None
 
 
