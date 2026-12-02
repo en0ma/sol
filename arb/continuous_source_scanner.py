@@ -289,9 +289,14 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
 
 
 def production_native_refinement():
-    """Use the same V3 capacity/dust/native-range policy as primary CI."""
+    """Extend V3 with deterministic integer boundary probes."""
+    from arb.m5_source_indicative_route_chain import INTEGER_ROUTE_REFINEMENT_POLICY
+    return INTEGER_ROUTE_REFINEMENT_POLICY
+
+
+def supported_production_refinements():
     from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
-    return RANGE_CAPACITY_REFINEMENT_POLICY
+    return (RANGE_CAPACITY_REFINEMENT_POLICY,production_native_refinement())
 
 
 def shadow_market_coverage(observations):
@@ -408,7 +413,7 @@ def audit_shadow_scan(directory):
     production=source.get("source_transport")==PRODUCTION_SOURCE_TRANSPORT
     if (source.get("source_transport") not in (None,PRODUCTION_SOURCE_TRANSPORT)
             or source.get("source_transport")!=report.get("source_transport")
-            or (production and (report.get("native_refinement_policy")!=production_native_refinement()
+            or (production and (report.get("native_refinement_policy") not in supported_production_refinements()
                 or report.get("positive_peak_refinement") is not True
                 or any(r.get("source_transport")!=PRODUCTION_SOURCE_TRANSPORT for r in captured)))):
         raise ValueError("shadow source transport or pricing policy differs")
@@ -449,7 +454,7 @@ def audit_shadow_scan(directory):
             raise ValueError("shadow timing observation identity differs")
         rebuilt=price_captured_route(fixture,original,optimize_positive=production,
             native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False,
-            **({"capacity_refinement":production_native_refinement()} if production else {}))
+            **({"capacity_refinement":report["native_refinement_policy"]} if production else {}))
         if rebuilt!=rows[i]:
             raise ValueError("shadow native grid differs on independent recomputation")
         if report["policy"]==SHADOW_POLICY and (

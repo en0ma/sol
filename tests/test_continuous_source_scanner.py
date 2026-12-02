@@ -172,6 +172,19 @@ class ShadowRotationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rotate_shadow_candidates(rows,-1)
 
+    def test_mixed_start_order_preserves_every_route_and_rotates(self):
+        from arb.m5_economic_campaign import rotate_shadow_candidates,WSOL
+        starts=[WSOL,WSOL,"A","B"]
+        rows=[{"hops":2,"start_mint":mint,"legs":[
+            {"venue":"orca","pool":f"p{i}","input":mint,"output":"Z"},
+            {"venue":"raydium_cpmm","pool":f"q{i}","input":"Z","output":mint}],**SAFE}
+            for i,mint in enumerate(starts)]
+        mixed,proof=rotate_shadow_candidates(rows,0,mixed_starts=True)
+        self.assertEqual([r["start_mint"] for r in mixed],[WSOL,"A",WSOL,"B"])
+        rotated,again=rotate_shadow_candidates(rows,2,mixed_starts=True)
+        self.assertEqual(rotated,mixed[2:]+mixed[:2])
+        self.assertEqual(again["canonical_candidate_inventory_sha256"],proof["canonical_candidate_inventory_sha256"])
+
     def test_continuous_rotation_advances_by_actual_attempts(self):
         offsets=[]
         def scan(*args,**kwargs):

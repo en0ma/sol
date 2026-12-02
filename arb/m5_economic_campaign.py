@@ -1038,15 +1038,34 @@ def candidate_manifest(rows):
 
 
 SHADOW_ROTATION_POLICY="CANONICAL_DIVERSE_CAPTURE_CIRCULAR_WINDOW_V1"
+SHADOW_MIXED_START_POLICY="CANONICAL_DIVERSE_MIXED_START_CIRCULAR_WINDOW_V2"
 
 
-def rotate_shadow_candidates(routes,offset):
+def mixed_shadow_capture_order(routes):
+    """Preserve all sampled routes while interleaving WSOL and other starts."""
+    direct=deque(r for r in routes if r["start_mint"]==WSOL)
+    other=deque(r for r in routes if r["start_mint"]!=WSOL)
+    selected=[]
+    while direct or other:
+        if direct:
+            selected.append(direct.popleft())
+        if other:
+            selected.append(other.popleft())
+    if len(selected)!=len(routes):
+        raise ValueError("mixed-start schedule lost candidate routes")
+    return selected
+
+
+def rotate_shadow_candidates(routes,offset,*,mixed_starts=False):
     """Rotate the full canonical route sequence, never truncate pool inventory."""
-    if type(offset) is not int or offset<0 or not isinstance(routes,list):
+    if type(offset) is not int or offset<0 or not isinstance(routes,list) or type(mixed_starts) is not bool:
         raise ValueError("invalid shadow capture rotation")
     canonical,digest=candidate_manifest(routes)
+    policy=SHADOW_MIXED_START_POLICY if mixed_starts else SHADOW_ROTATION_POLICY
+    if mixed_starts:
+        routes=mixed_shadow_capture_order(routes)
     index=offset%len(routes) if routes else 0
-    return routes[index:]+routes[:index],{"policy":SHADOW_ROTATION_POLICY,
+    return routes[index:]+routes[:index],{"policy":policy,
         "requested_offset":offset,"normalized_offset":index,
         "canonical_candidate_inventory_sha256":digest,"candidate_count":len(canonical),**SAFE}
 
@@ -1078,7 +1097,11 @@ def validate_candidate_manifest(source, primary_rows=None):
             if rotation is not None:
                 if primary_rows or source.get("capture_workload_limit") is None:
                     raise ValueError("shadow rotation is restricted to bounded independent research")
-                reordered,expected_rotation=rotate_shadow_candidates(reordered,rotation["requested_offset"])
+                mixed=rotation.get("policy")==SHADOW_MIXED_START_POLICY
+                if mixed and source.get("source_transport")!="PRODUCTION_RPC_READ_ONLY_V1":
+                    raise ValueError("mixed shadow schedule requires production source transport")
+                reordered,expected_rotation=rotate_shadow_candidates(reordered,rotation["requested_offset"],
+                    mixed_starts=mixed)
                 if rotation!=expected_rotation:
                     raise ValueError("economic shadow capture rotation differs")
                 reordered,_=candidate_manifest(reordered)
@@ -1179,7 +1202,7 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
         anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
     if shadow_rotation_offset is not None:
-        routes,rotation=rotate_shadow_candidates(routes,shadow_rotation_offset)
+        routes,rotation=rotate_shadow_candidates(routes,shadow_rotation_offset,mixed_starts=production)
         search_report["shadow_capture_rotation"]=rotation
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
