@@ -1,0 +1,1033 @@
+name: M5 Three Hop Atomic Build And Surfpool Simulation Inventory
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/m5-three-hop-atomic-inventory.yml"
+      - "arb/m5_three_hop_atomic_inventory.py"
+      - "arb/opportunity_graph.py"
+      - "arb/m5_registry_capacity.py"
+      - "arb/paginated_top_pool_discovery.py"
+      - "arb/m5_connectivity_discovery.py"
+      - "arb/m5_economic_campaign.py"
+      - "arb/m5_fee_conversion_paths.py"
+      - "arb/m5_fee_conversion_source.py"
+      - "arb/m5_fee_conversion_audit.py"
+      - "arb/m5_primary_source_identity.py"
+      - "arb/raydium_indexer_source_bridge.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/m5_signed_start_mint_economics.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
+      - "arb/meteora_damm_v2_native_quote.py"
+      - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/orca_spot_quote.py"
+      - "arb/orca_multitick_quote.py"
+      - "ci/build_meteora_damm_v2_reference.sh"
+      - "tools/meteora_damm_v2_reference/**"
+      - "arb/m5_isolated_recent_signed_probe.py"
+      - "arb/meteora_indexed_source_bridge.py"
+      - "arb/m5_start_mint_expansion.py"
+      - "arb/next_ten_fork_pool_probe.py"
+      - "arb/raydium_clmm_ticks.py"
+      - "arb/meteora_dlmm.py"
+      - "arb/dlmm_offline_clock.py"
+      - "arb/atomic_graph_coordinator.py"
+      - "arb/pool_registry.json"
+      - "arb/m5_four_to_six_source_capture.py"
+      - "arb/next_ten_pair_fixture_export.py"
+      - "arb/next_ten_signed_atomic_offline.py"
+  workflow_dispatch:
+    inputs:
+      raydium_index_pages:
+        description: "Raydium CPMM pages (1–20; all returned decoded pools verified)"
+        default: "10"
+        type: string
+      meteora_index_pages:
+        description: "Meteora pages per venue (1–20; all returned decoded pools verified)"
+        default: "8"
+        type: string
+      cross_venue_index_minutes:
+        description: "Additional public-index exploration time in minutes"
+        default: "20"
+        type: string
+      economic_source_seconds:
+        description: "Separate economic source-capture budget in seconds (60–1800)"
+        default: "1800"
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: m5-three-hop-inventory-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  primary-native-sdk:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned DAMM native reference without source RPC credentials
+        run: |
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/primary-sdk"
+          cp tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference "$RUNNER_TEMP/primary-sdk/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk/
+          if-no-files-found: error
+  source-preparation:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      RAYDIUM_INDEX_PAGES: ${{ inputs.raydium_index_pages || '10' }}
+      METEORA_INDEX_PAGES: ${{ inputs.meteora_index_pages || '8' }}
+      CROSS_VENUE_INDEX_MINUTES: ${{ inputs.cross_venue_index_minutes || '20' }}
+      ECONOMIC_SOURCE_SECONDS: ${{ inputs.economic_source_seconds || '1800' }}
+      SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+      # Optional independent GPA-capable endpoint; candidate addresses must
+      # still be reauthenticated against the locally source-backed fork.
+      SOLANA_POOL_DISCOVERY_RPC_URL: ${{ secrets.SOLANA_POOL_DISCOVERY_RPC_URL }}
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-three-hop-pacing
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Surfpool
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m py_compile arb/m5_three_hop_atomic_inventory.py arb/m5_four_to_six_source_capture.py arb/next_ten_signed_atomic_offline.py arb/m5_isolated_recent_signed_probe.py arb/meteora_indexed_source_bridge.py
+      - name: Start upstream-backed read-only source fork
+        run: |
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/triangle-source.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/triangle-source.pid"
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:
+              raise SystemExit("source fork unavailable")
+          PY
+      - name: Discover all authenticated pools within index and runtime budgets, then capture 140 controls
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.next_ten_fork_pool_probe import probe
+          from arb.m5_seven_venue_route_scan import ORDER
+          from arb.m5_three_hop_atomic_inventory import diversified_three_hop_graph
+          from arb.m5_start_mint_expansion import scout,topology,multi_venue_bridge_scout,nonhub_orca_bridge_scout
+          registry=json.loads(Path("arb/pool_registry.json").read_text())
+          root=Path(os.environ["RUNNER_TEMP"])/"triangles"
+          root.mkdir(parents=True,exist_ok=True)
+          rpc="http://127.0.0.1:8899"
+          # Authenticate new bridge candidates on the read-only source fork.
+          # Only ephemeral registry hints are added; probe() independently
+          # authenticates every chosen pool again before constructing cycles.
+          expansion=scout(rpc,registry["pools"],maximum=360,venues=("orca",),resilience_maximum=24,historical_recovery=True)
+          (root/"source-bridge-discovery.json").write_text(json.dumps(expansion,indent=2)+"\n")
+          new=[{"venue":p["venue"],"address":p["address"],"mints":p["mints"]}
+               for p in expansion["source_verified_new_pools"]]
+          registry["pools"].extend(new)
+          # A second, bounded source-authenticated discovery pass searches
+          # missing bridge edges in other venues, not more permutations of
+          # the same Orca pools. GPA rate limits remain visible in evidence.
+          multi=multi_venue_bridge_scout(
+              rpc,registry["pools"],maximum_pairs=12,
+              venues=("raydium_cpmm","meteora_damm_v2"),
+              discovery_rpc=os.environ.get("SOLANA_POOL_DISCOVERY_RPC_URL") or None)
+          (root/"multi-venue-bridge-discovery.json").write_text(
+              json.dumps(multi,indent=2)+"\n")
+          other=multi["source_verified_new_pools"]
+          registry["pools"].extend(other)
+          available=len(other)
+          # Find additional source pools using deterministic PDAs for
+          # missing non-hub edges, without invoking rate-limited GPA search.
+          nonhub=nonhub_orca_bridge_scout(
+              rpc,registry["pools"],maximum_pairs=24)
+          (root/"nonhub-orca-bridge-discovery.json").write_text(
+              json.dumps(nonhub,indent=2)+"\n")
+          extra=nonhub["source_verified_new_pools"]
+          registry["pools"].extend(extra)
+          room=len(extra)
+          # Raydium CPMM supports a source-derived subset of deterministic
+          # pool-state PDAs. Direct account reads bypass restricted GPA.
+          from arb.raydium_cpmm_pda_bridge import discover as cpmm_pda_discover
+          from arb.m5_start_mint_expansion import missing_triangle_edge_targets
+          cpmm_hints=missing_triangle_edge_targets(registry["pools"],maximum=72)
+          cpmm_pdas=cpmm_pda_discover(
+              rpc,registry["pools"],
+              [row["pair"] for row in cpmm_hints["targets"]],
+              maximum_pairs=72,maximum_configs=16)
+          (root/"raydium-cpmm-pda-bridge-discovery.json").write_text(
+              json.dumps(cpmm_pdas,indent=2)+"\n")
+          cpmm_new=cpmm_pdas["source_verified_new_pools"]
+          registry["pools"].extend(cpmm_new)
+          cpmm_room=len(cpmm_new)
+          # Raydium pool state may also use an arbitrary signer address.
+          # Treat Raydium's indexer as UNTRUSTED address hints only; every
+          # candidate is decoded and vault-verified on the local source fork.
+          from arb.raydium_indexer_source_bridge import discover as indexed_cpmm
+          indexed=indexed_cpmm(
+              rpc,registry["pools"],pages=int(os.environ["RAYDIUM_INDEX_PAGES"]),
+              page_size=100,maximum_verify=None)
+          (root/"raydium-indexed-source-bridge.json").write_text(
+              json.dumps(indexed,indent=2)+"\n")
+          indexed_new=indexed["source_verified_new_pools"]
+          from arb.m5_registry_capacity import admit
+          index_admission=admit(
+              registry["pools"],indexed_new,maximum=None)
+          registry["pools"].extend(index_admission["admitted"])
+          index_room=index_admission["admitted_count"]
+          # Meteora's paginated Data APIs provide untrusted pool addresses;
+          # every accepted DAMM v2 / DLMM pool must be independently
+          # decoded and vault-verified using source-fork RPC accounts.
+          from arb.meteora_indexed_source_bridge import discover as indexed_meteora
+          # All decoded candidates from the configured TVL pages are verified.
+          # The separate recent-pool control remains independent.
+          meteora=indexed_meteora(
+              rpc,registry["pools"],pages=int(os.environ["METEORA_INDEX_PAGES"]),page_size=100,
+              maximum_verify_per_venue=None,
+              sort_orders=("tvl:desc",))
+          (root/"meteora-indexed-source-bridge.json").write_text(
+              json.dumps(meteora,indent=2)+"\n")
+          meteora_admission=admit(
+              registry["pools"],meteora["source_verified_new_pools"],
+              maximum=None)
+          registry["pools"].extend(meteora_admission["admitted"])
+          # Separate candidate experiment: check only NEW recent-pool
+          # identities and record incremental topology. Do not admit these
+          # pools into the primary graph or signed-simulation sampling.
+          from arb.meteora_indexed_source_bridge import audit_recent_pools_isolated
+          from arb.m5_isolated_recent_signed_probe import source_prepare as prepare_recent
+          try:
+              recent_audit=audit_recent_pools_isolated(
+                  rpc,registry["pools"],pages=2,page_size=100,
+                  maximum_verify_per_venue=24,
+                  sort_orders=("pool_created_at:desc","volume_24h:desc"),
+                  isolated_source_prepare_fn=lambda rpc,baseline,candidates:
+                      prepare_recent(rpc,baseline,candidates,
+                          root/"isolated-recent",maximum=6))
+          except (ValueError,TypeError,RuntimeError,OSError,TimeoutError) as exc:
+              recent_audit={"status":"ISOLATED_RECENT_POOL_AUDIT_UNAVAILABLE",
+                  "exception_class":type(exc).__name__,
+                  "admitted_to_primary_graph":False,
+                  "signed_simulation_verified":False,
+                  "actionable":False,"live_execution_approved":False,
+                  "broadcast":False}
+          (root/"meteora-recent-pool-isolated-audit.json").write_text(
+              json.dumps(recent_audit,indent=2)+"\n")
+          assert recent_audit["admitted_to_primary_graph"] is False
+          assert recent_audit["signed_simulation_verified"] is False
+          assert recent_audit.get("source_capture_verified") is not True
+          # Additional all-venue public index feeds, including PumpSwap,
+          # Orca, AMM v4 and CLMM. Never treat public metadata as source proof.
+          import time
+          from arb.paginated_top_pool_discovery import campaign,connectivity_campaign
+          minutes=int(os.environ["CROSS_VENUE_INDEX_MINUTES"])
+          if not 1<=minutes<=60:
+              raise ValueError("cross-venue index time budget must be 1..60 minutes")
+          index_start=time.monotonic()
+          # Reserve half of the existing public-index time for disconnected
+          # mints; broad search retains the remaining budget.
+          connectivity=connectivity_campaign(rpc,registry["pools"],
+              deadline=index_start+minutes*30)
+          (root/"connectivity-first-source-discovery.json").write_text(
+              json.dumps(connectivity,indent=2)+"\n")
+          connectivity_admission=admit(registry["pools"],
+              connectivity["source_verified_new_pools"],maximum=None)
+          registry["pools"].extend(connectivity_admission["admitted"])
+          broad=campaign(rpc,registry["pools"],all_discovered=True,max_pages=50,
+              secondary_mint_limit=None,deadline=index_start+minutes*60)
+          (root/"all-venue-public-source-discovery.json").write_text(json.dumps(broad,indent=2)+"\n")
+          broad_rows=[{**row,"source_verified_slot":row["source_slot"],"source_verified_only":True}
+                      for row in broad["new_verified_pools"]]
+          broad_admission=admit(registry["pools"],broad_rows,maximum=None)
+          registry["pools"].extend(broad_admission["admitted"])
+          (root/"expanded-pool-inventory.json").write_text(json.dumps(registry,indent=2)+"\n")
+          readiness=probe(rpc,registry,
+                        batch=tuple((a,b) for a in ORDER for b in ORDER if a!=b),
+                        maximum_per_venue=None,
+                        require_dlmm_swap_eligible=True,
+                        prefer_start_mint_coverage=True,historical_recovery=True,
+                        batch_pool_headers=True)
+          assert readiness["source_pool_count_limit"] is None
+          assert readiness["source_pool_per_venue_limit"] is None
+          assert readiness["all_selected_pool_hints_attempted"] is True
+          attempted=sum(readiness["source_pool_attempts_by_venue"].values())
+          verified=sum(map(len,readiness["authenticated_pools"].values()))
+          assert attempted==verified+len(readiness["failed_pool_checks"])+len(readiness["source_swap_eligibility_rejections"]), "source pool coverage not reconciled"
+          (root/"full-authenticated-pool-inventory.json").write_text(json.dumps(readiness,indent=2)+"\n")
+          from arb.m5_connectivity_discovery import summarize as connectivity_summary
+          verified_connectivity=connectivity_summary([
+              {"venue":v,"address":p["pool"],"mints":p["mints"]}
+              for v,rows in readiness["authenticated_pools"].items() for p in rows])
+          (root/"authenticated-connectivity-coverage.json").write_text(
+              json.dumps(verified_connectivity,indent=2)+"\n")
+          graph=diversified_three_hop_graph(readiness,
+                        maximum=max(200,3*topology(registry["pools"])["three_hop_start_mint_count"]),
+                        allow_start_rotations=True,recovery_ordering=True)
+          graph["full_pool_discovery"]={
+              "attempted":attempted,"authenticated":verified,
+              "per_venue_attempted":readiness["source_pool_attempts_by_venue"],
+              "per_venue_authenticated":readiness["source_authenticated_pool_counts_by_venue"],
+              "authentication_failures":len(readiness["failed_pool_checks"]),
+              "source_pool_header_batch_metrics":readiness["source_pool_header_batch_metrics"],
+              "activation_rejections":len(readiness["source_swap_eligibility_rejections"]),
+              "pool_count_limit":None,"signed_control_target":140,
+              "cycle_search_exhaustive":False,
+              "actionable":False,"broadcast":False,"live_execution_approved":False}
+          graph["source_bridge_discovery"]={
+              "new_verified_pool_identities":len(new)+min(len(other),available)+min(len(extra),room)+min(len(cpmm_new),cpmm_room)+index_admission["admitted_count"]+meteora_admission["admitted_count"]+broad_admission["admitted_count"]+connectivity_admission["admitted_count"],
+              "connectivity_index_verified_new_pools":connectivity_admission["admitted_count"],
+              "connectivity_index_stop_reason":connectivity["stop_reason"],
+              "connectivity_index_queried_mints":len(connectivity["queried_mints"]),
+              "connectivity_index_unqueried_mints":len(connectivity["unqueried_mints"]),
+              "authenticated_two_to_six_cycle_starts":len(verified_connectivity["cycle_start_mints"]),
+              "authenticated_single_pool_mints":verified_connectivity["single_pool_mints"],
+              "meteora_indexed_source_verified_new_pools":meteora_admission["admitted_count"],
+              "meteora_indexed_unadmitted_verified_pools":meteora_admission["unadmitted_count"],
+              "meteora_indexer_venue_reports":meteora["venue_reports"],
+              "meteora_indexed_new_topology_starts":len(meteora["additional_topology_start_mints"]),
+              "meteora_recent_audit_status":recent_audit["status"],
+              "meteora_recent_audit_sort_orders":recent_audit.get("isolated_sort_orders",[]),
+              "meteora_recent_audit_index_bound_per_venue":recent_audit.get("isolated_max_indexed_addresses_per_venue",0),
+              "meteora_recent_audit_source_verified_pools":recent_audit.get("source_verified_recent_pools",0),
+              "meteora_recent_audit_incremental_topology_starts":recent_audit.get("incremental_topology_start_mints",0),
+              "meteora_recent_audit_source_reprobed_pools":recent_audit.get("source_reprobed_recent_pools",0),
+              "meteora_recent_audit_source_reprobe_failures":recent_audit.get("source_reprobe_failures",0),
+              "meteora_recent_audit_reprobed_topology_starts":recent_audit.get("source_reprobed_incremental_topology_start_mints",0),
+              "meteora_recent_signed_probe_source_status":recent_audit.get("isolated_source_capture",{}).get("status","UNAVAILABLE"),
+              "meteora_recent_signed_probe_source_captured":recent_audit.get("isolated_source_capture",{}).get("captured_routes",0),
+              "meteora_recent_audit_admitted":False,
+              "raydium_indexer_status":indexed["status"],
+              "raydium_indexer_source_checked":indexed["source_accounts_checked"],
+              "raydium_indexer_verified_new_pools":index_admission["admitted_count"],
+              "raydium_indexer_unadmitted_verified_pools":index_admission["unadmitted_count"],
+              "registry_capacity":None,
+              "all_venue_public_index_verified_new_pools":broad_admission["admitted_count"],
+              "all_venue_public_index_stop_reason":broad["stop_reason"],
+              "all_venue_public_index_pages_examined":len(broad["pages"]),
+              "all_venue_public_index_errors":len(broad["errors"]),
+              "pool_count_boundary_removed":True,
+              "raydium_indexer_new_topology_starts":len(indexed["additional_topology_start_mints"]),
+              "raydium_cpmm_pda_verified_new_pools":min(len(cpmm_new),cpmm_room),
+              "raydium_cpmm_pda_pairs_searched":cpmm_pdas["pairs_searched"],
+              "raydium_cpmm_pdas_checked":cpmm_pdas["candidate_pdas_checked"],
+              "raydium_cpmm_source_config_count":cpmm_pdas["source_config_count"],
+              "raydium_cpmm_unadmitted_verified_pools":len(cpmm_new)-min(len(cpmm_new),cpmm_room),
+              "nonhub_orca_verified_new_pools":min(len(extra),room),
+              "nonhub_orca_pairs_searched":len(nonhub["searched_pairs"]),
+              "nonhub_orca_pdas_checked":nonhub.get("candidate_pdas_checked"),
+              "nonhub_orca_new_topology_starts":len(nonhub["additional_candidate_start_mints"]),
+              "orca_verified_new_pools":len(new),
+              "multi_venue_verified_new_pools":min(len(other),available),
+              "multi_venue_bridge_pair_attempts":len(multi["searched_pairs"]),
+              "multi_venue_discovery_status":multi["discovery_status"] if multi["status"]!="NO_MISSING_BRIDGE_PAIRS" else multi["status"],
+              "multi_venue_rpc_mode":multi.get("discovery_rpc_mode","SOURCE_FORK"),
+              "multi_venue_unadmitted_verified_pools":len(other)-min(len(other),available),
+              "expanded_registry_pool_hints":len(registry["pools"]),
+              "source_topology_start_mints":topology(registry["pools"])["three_hop_start_mint_count"],
+              "source_discovery_status":expansion["discovery_status"]}
+          assert graph["three_hop_distinct_start_mints"]>=40, (
+              f"source candidate graph has only {graph['three_hop_distinct_start_mints']}/40 distinct starts")
+          (root/"graph.json").write_text(json.dumps(graph,indent=2)+"\n")
+          print(json.dumps({"three_hop_discovered":sum(r["hops"]==3 for r in graph["routes"]),
+                            "three_hop_truncated":graph["cycle_coverage_by_hops"]["3"]["truncated"],
+                            "selected_distinct_start_mints":graph["three_hop_distinct_start_mints"],
+                            "required_verified_start_mints":40,
+                            "source_bridge_discovery":graph["source_bridge_discovery"],
+                            "full_pool_discovery":graph["full_pool_discovery"],
+                            "candidate_start_mints":graph["three_hop_candidate_start_mints"],
+                            "per_start_search_truncated":len(graph["three_hop_per_start_search_truncated_mints"]),
+                            "selected_distinct_pools":graph["three_hop_distinct_selected_pools"],
+                            "dlmm_swap_activation_rejections":graph["source_swap_eligibility_rejection_count"],
+                            "selection_policy":graph["three_hop_sample_policy"]}))
+          PY
+          python3 -m arb.m5_three_hop_atomic_inventory --phase source --graph "$RUNNER_TEMP/triangles/graph.json" --directory "$RUNNER_TEMP/triangles" --source-target 140 --allow-sparse-orca --capture-context-clock --canonical-orca-tick-arrays
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          report=json.loads((Path(os.environ["RUNNER_TEMP"])/"triangles/three-hop-inventory.json").read_text())
+          selected=report["selected_graph_start_mints"]
+          captured=report["source_captured_start_mints"]
+          missing=report["uncaptured_graph_start_mints"]
+          print(json.dumps({"source_graph_start_mints":selected,
+                            "source_captured_start_mints":captured,
+                            "source_uncaptured_start_mints":missing,
+                            "source_capture_attempts":report["attempted_source_captures"],
+                            "source_capture_policy":report["source_capture_policy"]}))
+          assert len(report["routes"])==140, "did not capture 140 authenticated source routes"
+          from arb.m5_three_hop_atomic_inventory import source_capture_gap_summary
+          gap=source_capture_gap_summary(report)
+          (Path(os.environ["RUNNER_TEMP"])/"triangles/source-capture-start-mint-gaps.json").write_text(
+              json.dumps(gap,indent=2)+"\n")
+          print(json.dumps({"source_capture_gap_status":gap["status"],
+                            "uncaptured_start_mints":gap["uncaptured_start_mints"],
+                            "uncaptured_with_attempts":gap["uncaptured_with_attempts"],
+                            "uncaptured_without_attempts":gap["uncaptured_without_attempts"]}))
+          assert captured>=40, "fewer than 40 independently source-captured start mints"
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+              summary.write(f"Source graph starts {selected}, source-captured starts {captured}; "
+                            f"uncaptured starts {len(missing)} (see job log).\n")
+          PY
+      - name: Capture separate time-budgeted economic candidates
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import prepare
+          root=Path(os.environ["RUNNER_TEMP"])/"triangles"
+          readiness=json.loads((root/"full-authenticated-pool-inventory.json").read_text())
+          primary=json.loads((root/"three-hop-inventory.json").read_text())
+          report=prepare("http://127.0.0.1:8899",Path(os.environ["RUNNER_TEMP"])/"economic-campaign",readiness,
+              primary["routes"],seconds=int(os.environ["ECONOMIC_SOURCE_SECONDS"]),workers=2)
+          print(json.dumps({k:v for k,v in report.items() if k not in ("routes","candidate_routes")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/triangles/three-hop-inventory.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign/
+          if-no-files-found: warn
+      - name: Shut down read-only source fork
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/triangle-source.pid"; then kill "$(cat "$RUNNER_TEMP/triangle-source.pid")" || true; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-three-hop-source-fixtures
+          path: |
+            ${{ runner.temp }}/triangles/
+            ${{ runner.temp }}/triangle-source.log
+          if-no-files-found: error
+
+  offline-simulation:
+    needs: [source-preparation, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install offline Surfpool and signer dependencies
+        run: |
+          bash ci/install_surfpool.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m py_compile arb/m5_three_hop_atomic_inventory.py arb/next_ten_signed_atomic_offline.py arb/venue_swap_adapter.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/source-artifact
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install and checksum pinned reference for pricing and replay
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - name: Start isolated offline Surfpool
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/triangle-offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:raise SystemExit("offline fork unavailable")
+          PY
+      - name: Sign and simulate fourteen assigned routes and record verified receipts
+        run: |
+          python3 -m arb.m5_three_hop_atomic_inventory --phase offline --directory "$RUNNER_TEMP/source-artifact/triangles" --amount 100000 --shard-index ${{ matrix.shard }} --shard-count 10 --contextual-clock-replay
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_three_hop_atomic_inventory import audit_primary_shard
+          root=Path(os.environ["RUNNER_TEMP"])/"source-artifact/triangles"
+          r=json.loads((root/"three-hop-inventory.json").read_text())
+          audit=audit_primary_shard(root)
+          (root/"primary-shard-independent-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+          assert len(r["routes"])<=14, "shard must contain at most fourteen routes"
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write(f"Shard {r['shard_index']}: {r.get('build_confirmed',0)}/{len(r['routes'])} signed builds; {r.get('simulations_verified',0)}/{len(r['routes'])} verified simulations.\n")
+          verified=[row for row in r["routes"] if row.get("source_status")=="CAPTURED" and row.get("atomic_build_status")=="SIGNED_ATOMIC_PACKET_BUILT" and row.get("simulation_status")=="SIGNED_SIMULATION_AND_ROLLBACK_VERIFIED"]
+          blocked=[{"id":row["id"],"diagnostic":row.get("diagnostic"),"status":row.get("simulation_status")} for row in r["routes"] if row not in verified]
+          print(json.dumps({"verified":len(verified),"attempted":len(r["routes"]),"blocked":blocked}))
+          assert len(r["routes"])==14, "expected fourteen attempted routes per shard"
+          assert len(verified)==r.get("simulations_verified"), "receipt count disagrees with simulation inventory"
+          assert audit["verified_route_ids"]==[row["id"] for row in verified], "independent receipt audit disagrees"
+          summary={"shard":r["shard_index"],"attempted":len(r["routes"]),
+                   "verified":len(verified),"independently_audited":audit["audited"],
+                   "distinct_packet_signatures":audit["distinct_packet_signatures"],
+                   "distinct_rejected_retry_packet_signatures":audit["distinct_rejected_retry_packet_signatures"],
+                   "distinct_final_rejected_packet_signatures":audit["distinct_final_rejected_packet_signatures"],
+                   "distinct_rejected_prefix_packet_signatures":audit["distinct_rejected_prefix_packet_signatures"],
+                   "audited_source_bindings":[{k:x[k] for k in ("id","fixture_sha256","start_mint","pools")} for x in audit["attempts"]],
+                   "economic_rows":audit["economic_rows"],
+                   "pre_sign_size_rows":audit["pre_sign_size_rows"],
+                   "supplemental_fee_rows":audit["supplemental_fee_rows"],
+                   "route_ids":[row["id"] for row in r["routes"]],
+                   "verified_route_ids":[row["id"] for row in verified],
+                   "selected_start_mints":sorted({row["mints"][0] for row in r["routes"]}),
+                   "selected_pools":sorted({pool for row in r["routes"] for pool in row["pools"]}),
+                   "verified_start_mints":sorted({row["mints"][0] for row in verified}),
+                   "verified_pools":sorted({pool for row in verified for pool in row["pools"]}),
+                   "failures":[{"id":row["id"],"start_mint":row["mints"][0],
+                                "attempted_exact_input_base_units":[a["amount_base_units"]
+                                    for a in row.get("signed_exact_input_attempts",[])],
+                                "venue":row.get("failed_venue"),
+                                "pool":row.get("failed_pool"),"instruction_index":row.get("failed_instruction_index"),
+                                "error_code":row.get("program_error_code"),
+                                "orca_liquidity_cliff":row.get("orca_source_liquidity_cliff"),
+                                "orca_liquidity_audit_error":row.get("orca_source_liquidity_audit_error"),
+                                "status":row["simulation_status"]} for row in r["routes"] if row not in verified]}
+          (Path(os.environ["RUNNER_TEMP"])/"three-hop-shard-metrics.json").write_text(json.dumps(summary)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-three-hop-metrics-${{ matrix.shard }}
+          path: ${{ runner.temp }}/three-hop-shard-metrics.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-three-hop-offline-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/source-artifact/triangles/
+            ${{ runner.temp }}/triangle-offline.log
+          if-no-files-found: warn
+
+  isolated-recent-offline-simulation:
+    needs: source-preparation
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install explicitly offline signer and Surfpool
+        run: |
+          bash ci/install_surfpool.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m py_compile arb/m5_isolated_recent_signed_probe.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/source-artifact
+      - name: Independently sign and rollback-check isolated recent-pool routes
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          root="$RUNNER_TEMP/source-artifact/triangles/isolated-recent"
+          if test -f "$root/three-hop-inventory.json"; then
+            nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/recent-offline.log" 2>&1 < /dev/null &
+            python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:raise SystemExit("isolated offline fork unavailable")
+          PY
+            python3 -m arb.m5_three_hop_atomic_inventory --phase offline --directory "$root" --amount 100000
+          fi
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"source-artifact/triangles/isolated-recent"
+          if (root/"three-hop-inventory.json").is_file():
+              from arb.m5_isolated_recent_signed_probe import signed_summary
+              control=set(json.loads((root/"control-topology-starts.json").read_text()))
+              report=signed_summary(root,control)
+          else:
+              report={"status":"NO_ISOLATED_SIGNED_ROUTE_SELECTED",
+                      "attempted":0,"signed_and_rollback_verified_routes":0,
+                      "additional_distinct_verified_start_mints":0,
+                      "additional_verified_start_mints":[],
+                      "excluded_from_primary_inventory":True,
+                      "actionable":False,"live_execution_approved":False,
+                      "broadcast":False}
+          assert report["excluded_from_primary_inventory"] is True
+          assert report["broadcast"] is False
+          (root/"isolated-recent-signed-summary.json").write_text(
+              json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("Isolated recent-pool signed+rollback evidence: "
+                      f"{report['additional_distinct_verified_start_mints']} new starts; "
+                      f"{report['signed_and_rollback_verified_routes']}/{report['attempted']} routes. "
+                      "These are EXCLUDED from the 140-route control inventory.\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-isolated-recent-signed-audit
+          path: |
+            ${{ runner.temp }}/source-artifact/triangles/isolated-recent/
+            ${{ runner.temp }}/recent-offline.log
+          if-no-files-found: warn
+
+  economic-offline-research:
+    needs: [source-preparation, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install offline Surfpool and signer dependencies
+        run: |
+          bash ci/install_surfpool.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/economic-primary-original
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install and checksum pinned native reference
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - name: Price candidates before signing and independently verify selected receipts
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/economic-offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time,json,os
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import offline
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:raise SystemExit("economic offline fork unavailable")
+          root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
+          original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
+                               "three-hop-inventory.json").read_text())
+          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+          report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900,
+                         primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
+                         capacity_refinement="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3")
+          print(json.dumps({k:v for k,v in report.items()
+              if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
+          PY
+      - name: Retain compact signed results separately from original source
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/economic-results"
+          cp "$RUNNER_TEMP/economic-offline.log" "$RUNNER_TEMP/economic-results/" || true
+          cp "$RUNNER_TEMP/economic-campaign/economic-offline-report.json" "$RUNNER_TEMP/economic-results/" || true
+          find "$RUNNER_TEMP/economic-campaign" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/economic-results/" ';'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results/
+          if-no-files-found: error
+
+  economic-independent-audit:
+    needs: [economic-offline-research, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install offline packet decoder (no simulator or source RPC)
+        run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/economic-primary-original
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install and checksum pinned native reference
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+      - name: Independently reopen original source and signed result artifacts
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign
+          root=Path(os.environ["RUNNER_TEMP"])
+          original=json.loads((root/"economic-primary-original"/"three-hop-inventory.json").read_text())
+          report=audit_economic_campaign(root/"economic-campaign",primary_rows=original["routes"],
+              results_directory=root/"economic-results",audit_seconds=1800)
+          print(json.dumps({k:v for k,v in report.items() if k not in ("accepted","packet_signatures")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-results/economic-independent-audit.json
+          if-no-files-found: error
+
+  fresh-long-hop-controls:
+    needs: [economic-independent-audit, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        hops: [4, 5, 6]
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      COVERAGE_HOPS: ${{ matrix.hops }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Install pinned reference and isolated simulator
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p "$RUNNER_TEMP/fresh-coverage"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/fresh-coverage/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline coverage fork unavailable")
+          PY
+      - name: Run one fresh source-bound nonpositive long-hop control
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import run_fresh_coverage_control
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=run_fresh_coverage_control("http://127.0.0.1:8899",
+              root/"economic-campaign",root/"economic-results",root/"economic-audit",
+              root/"fresh-coverage",hops=int(os.environ["COVERAGE_HOPS"]))
+          print(json.dumps({k:v for k,v in report.items() if k!="replay"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fresh-coverage-${{ matrix.hops }}
+          path: ${{ runner.temp }}/fresh-coverage/
+          if-no-files-found: error
+
+  fresh-long-hop-independent-audit:
+    needs: [fresh-long-hop-controls, primary-native-sdk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fresh-coverage-*
+          path: ${{ runner.temp }}/fresh-coverage-results
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/economic-campaign
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/economic-results
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/primary-sdk
+      - name: Independently recheck native models and signed coverage receipts
+        run: |
+          test "$(cat "$RUNNER_TEMP/primary-sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/primary-sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/primary-sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_fresh_coverage_results
+          root=Path(os.environ["RUNNER_TEMP"])
+          report=audit_fresh_coverage_results(root/"economic-campaign",root/"economic-results",
+              root/"economic-audit",root/"fresh-coverage-results")
+          (root/"fresh-long-hop-independent-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-fresh-long-hop-independent-audit
+          path: ${{ runner.temp }}/fresh-long-hop-independent-audit.json
+          if-no-files-found: error
+
+  verify-cross-campaign-packet-partition:
+    needs: [economic-independent-audit, verify-global-simulation-coverage, fresh-long-hop-independent-audit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m5-three-hop-metrics-*
+          path: ${{ runner.temp }}/shard-metrics
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/economic-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-fresh-long-hop-independent-audit
+          path: ${{ runner.temp }}/fresh-coverage-audit
+      - name: Reconcile disjoint primary, economic and fresh coverage signatures
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_signature_partition
+          root=Path(os.environ["RUNNER_TEMP"])
+          reports=[json.loads(p.read_text()) for p in (root/"shard-metrics").glob("*/three-hop-shard-metrics.json")]
+          economic=json.loads((root/"economic-audit/economic-independent-audit.json").read_text())
+          coverage=json.loads((root/"fresh-coverage-audit/fresh-long-hop-independent-audit.json").read_text())
+          report=audit_signature_partition(reports,economic,coverage)
+          (root/"cross-campaign-packet-partition.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-cross-campaign-packet-partition
+          path: ${{ runner.temp }}/cross-campaign-packet-partition.json
+          if-no-files-found: error
+
+  verify-global-simulation-coverage:
+    needs: offline-simulation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m5-three-hop-metrics-*
+          path: ${{ runner.temp }}/shard-metrics
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/original-inventory
+      - name: Enforce at least 100 uniquely verified signed simulations
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"shard-metrics"
+          reports=[json.loads(p.read_text()) for p in root.glob("*/three-hop-shard-metrics.json")]
+          assert len(reports)==10, f"missing shard metrics: found {len(reports)}/10"
+          assert {r["shard"] for r in reports}==set(range(10)), "duplicate or missing shard"
+          attempts=[route_id for r in reports for route_id in r["route_ids"]]
+          verified=[route_id for r in reports for route_id in r["verified_route_ids"]]
+          assert all(r["attempted"]==14 and r["verified"]==len(r["verified_route_ids"]) for r in reports)
+          assert all(r["independently_audited"]==r["verified"] and
+                     len(r["distinct_packet_signatures"])==2*r["verified"] for r in reports)
+          original=json.loads((Path(os.environ["RUNNER_TEMP"])/"original-inventory/three-hop-inventory.json").read_text())
+          original_rows={row["id"]:row for row in original["routes"]}
+          assert len(original["routes"])==len(original_rows)==140, "invalid original source inventory"
+          assert set(attempts)==set(original_rows), "signed attempts differ from source inventory"
+          for report in reports:
+              expected=[row for j,row in enumerate(original["routes"]) if j%10==report["shard"]]
+              assert report["route_ids"]==[row["id"] for row in expected], "source shard assignment differs"
+              for receipt in report["audited_source_bindings"]:
+                  source=original_rows[receipt["id"]]
+                  assert receipt["fixture_sha256"]==source["source_fixture_sha256"], "signed fixture differs from original capture"
+                  assert receipt["start_mint"]==source["mints"][0] and receipt["pools"]==source["pools"], "signed route differs from original capture"
+              assert [r["id"] for r in report["audited_source_bindings"]]==report["verified_route_ids"], "source binding coverage mismatch"
+          from arb.m5_signed_start_mint_economics import rank_primary_economic_evidence
+          economics=[x for r in reports for x in r["economic_rows"]]
+          for report in reports:
+              bindings={x["id"]:x for x in report["audited_source_bindings"]}
+              assert set(bindings)=={x["id"] for x in report["economic_rows"]}, "economic evidence coverage mismatch"
+              for row in report["economic_rows"]:
+                  assert row["fixture_sha256"]==bindings[row["id"]]["fixture_sha256"], "economic fixture identity mismatch"
+                  assert row["start_mint"]==bindings[row["id"]]["start_mint"], "economic mint identity mismatch"
+          from arb.m5_signed_start_mint_economics import summarize_primary_size_evidence
+          size_rows=[x for r in reports for x in r["pre_sign_size_rows"]]
+          for report in reports:
+              assert [x["id"] for x in report["pre_sign_size_rows"]]==report["route_ids"], "size research shard coverage mismatch"
+              signed_amounts={x["id"]:x["amount"] for x in report["economic_rows"]}
+              for row in report["pre_sign_size_rows"]:
+                  assert row["requested_input"]==100000, "primary requested control size differs"
+                  assert row["accepted_signed_input"]==signed_amounts.get(row["id"]), "size research differs from independently audited signed input"
+                  original_row=original_rows[row["id"]]
+                  assert row["fixture_sha256"]==original_row["source_fixture_sha256"], "size research fixture differs from original capture"
+                  assert row["start_mint"]==original_row["mints"][0], "size research mint differs"
+          size_report=summarize_primary_size_evidence(size_rows,expected_ids=attempts,verified_ids=verified)
+          (Path(os.environ["RUNNER_TEMP"])/"primary-pre-sign-size-research.json").write_text(json.dumps(size_report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in size_report.items() if k!="routes"}))
+          from arb.m5_fee_conversion_audit import summarize_fee_audits
+          fee_rows=[x for r in reports for x in r["supplemental_fee_rows"]]
+          for report in reports:
+              assert [x["id"] for x in report["supplemental_fee_rows"]]==report["route_ids"], "supplemental fee audit shard coverage mismatch"
+              sizes={x["id"]:x for x in report["pre_sign_size_rows"]}
+              for row in report["supplemental_fee_rows"]:
+                  assert row["source_slot"]==sizes[row["id"]]["source_slot"], "supplemental fee audit source slot mismatch"
+          fee_report=summarize_fee_audits(fee_rows,original_rows=original_rows,verified_ids=verified)
+          (Path(os.environ["RUNNER_TEMP"])/"primary-supplemental-fee-research.json").write_text(json.dumps(fee_report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in fee_report.items() if k!="routes"}))
+          economic_report=rank_primary_economic_evidence(economics,expected_ids=verified)
+          (Path(os.environ["RUNNER_TEMP"])/"primary-route-economics.json").write_text(json.dumps(economic_report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in economic_report.items() if k not in ("groups","routes")}))
+          signatures=[s for r in reports for s in r["distinct_packet_signatures"]]
+          assert len(signatures)==2*len(verified)==len(set(signatures)), "duplicate primary packet signature across shards"
+          rejected_signatures=[s for r in reports for s in r["distinct_rejected_retry_packet_signatures"]]
+          assert len(rejected_signatures)==len(set(rejected_signatures)), "duplicate rejected retry packet across shards"
+          assert not set(signatures)&set(rejected_signatures), "accepted signature reuses rejected retry packet"
+          terminal_signatures=[s for r in reports for s in r["distinct_final_rejected_packet_signatures"]]
+          assert len(terminal_signatures)==len(set(terminal_signatures)), "duplicate final rejected packet across shards"
+          assert not set(terminal_signatures)&(set(signatures)|set(rejected_signatures)), "terminal packet reused"
+          prefix_signatures=[s for r in reports for s in r["distinct_rejected_prefix_packet_signatures"]]
+          assert len(prefix_signatures)==len(set(prefix_signatures)), "duplicate rejected prefix packet across shards"
+          assert not set(prefix_signatures)&(set(signatures)|set(rejected_signatures)|set(terminal_signatures)), "prefix packet reused"
+          print(json.dumps({"independently_rechecked_rejected_retry_packets":len(rejected_signatures),
+                            "independently_rechecked_terminal_rejected_packets":len(terminal_signatures),
+                            "independently_rechecked_rejected_prefix_packets":len(prefix_signatures)}))
+          assert len(attempts)==140 and len(set(attempts))==140, "duplicate or missing attempted routes"
+          assert len(verified)==len(set(verified)) and set(verified)<=set(attempts), "invalid verified route identities"
+          selected_starts={mint for r in reports for mint in r["selected_start_mints"]}
+          selected_pools={pool for r in reports for pool in r["selected_pools"]}
+          verified_starts={mint for r in reports for mint in r["verified_start_mints"]}
+          verified_pools={pool for r in reports for pool in r["verified_pools"]}
+          failures=[failure for r in reports for failure in r["failures"]]
+          from collections import Counter
+          failed_venues=Counter(f["venue"] or "UNATTRIBUTED" for f in failures)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write(f"Verified {len(verified)}/140 distinct signed simulations across ten shards.\n")
+              f.write(f"Coverage: {len(selected_starts)} selected start mints, {len(selected_pools)} selected pools; {len(verified_starts)} verified start mints, {len(verified_pools)} verified pools.\n")
+              f.write(f"Failure venue counts: {dict(failed_venues)}.\n")
+          print(json.dumps({"attempted":len(attempts),"fully_verified":len(verified),"required":100,
+                            "selected_start_mints":len(selected_starts),"selected_pools":len(selected_pools),
+                            "verified_start_mints":len(verified_starts),"required_verified_start_mints":40,
+                            "verified_pools":len(verified_pools),
+                            "failed_venue_counts":dict(failed_venues)}))
+          assert len(verified)>=100, "fewer than 100 distinct signed simulations verified"
+          assert len(selected_starts)>=40, "fewer than 40 distinct source-selected start mints"
+          assert len(verified_starts)>=40, "fewer than 40 distinct SIGNED AND ROLLBACK VERIFIED start mints"
+          PY
+      - name: Report every source-captured mint still lacking signed rollback evidence
+        run: |
+          python3 -m arb.m5_three_hop_mint_diagnostics \
+            --metrics "$RUNNER_TEMP/shard-metrics" \
+            --output "$RUNNER_TEMP/three-hop-mint-gaps.json"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          report=json.loads((Path(os.environ["RUNNER_TEMP"])/"three-hop-mint-gaps.json").read_text())
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+              summary.write(f"Captured but not signed-verified start mints: {report['source_captured_but_not_signed_verified_start_mints']}.\n")
+              for row in report["unverified_start_mints"]:
+                  summary.write(f"- {row['start_mint']}: {row['failure_reason_counts']}\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-three-hop-start-mint-gap-diagnostics
+          path: ${{ runner.temp }}/three-hop-mint-gaps.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-primary-route-economics
+          path: ${{ runner.temp }}/primary-route-economics.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-primary-pre-sign-size-research
+          path: ${{ runner.temp }}/primary-pre-sign-size-research.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-primary-supplemental-fee-research
+          path: ${{ runner.temp }}/primary-supplemental-fee-research.json
+          if-no-files-found: error

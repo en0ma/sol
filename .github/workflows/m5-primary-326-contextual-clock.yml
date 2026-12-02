@@ -1,0 +1,117 @@
+name: M5 Primary 326 Contextual Clock Signed Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-primary-326-contextual-clock.yml"
+      - "arb/dlmm_offline_clock.py"
+      - "arb/next_ten_signed_atomic_offline.py"
+      - "arb/m5_source_indicative_route_chain.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-clock-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ["3H-109", "3H-158"]
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+      REPLAY_CASE: ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46364564103
+          github-token: ${{ github.token }}
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46364564103
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned simulator and native SDK
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_m5_dlmm_offline_clock.py
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline fork unavailable")
+          PY
+      - name: Replay authentic source at retained Clock and independently audit signed packets
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
+          from arb.blockzilla_multihop import audit_signed_core
+          from arb.dlmm_offline_clock import audit_contextual_replay_clock
+          from arb.m5_source_indicative_route_chain import contextual_economic_model,compare_signed_time_models
+          root=Path(os.environ["RUNNER_TEMP"])
+          case=os.environ["REPLAY_CASE"]
+          name,digest,expected={
+              "3H-109":("source-108.json","fbd73cf6f9f5c8a3df6ec2f10eec367982b652d3e1567f153beb3e25d50aa02a",94051),
+              "3H-158":("source-157.json","a52c0bdfcd9a59a2e5a903a471683d23568f3962467b3bea965d0dceac961fc4",97554)
+          }[case]
+          raw=(root/"source/triangles"/name).read_bytes()
+          assert hashlib.sha256(raw).hexdigest()==digest
+          f=json.loads(raw)
+          verify(f)
+          safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+          row={"id":case,"hops":3,"source_slot":f["state_accounts_observed_slot"],
+              "legs":[dict(venue=v,pool=p,input=a,output=b) for v,p,a,b in zip(
+                  f["route_venues"],f["route_pool_addresses"],f["route_mints"],f["route_mints"][1:])]}
+          model=contextual_economic_model(f,amount_in=100000)
+          (root/"source-model.json").write_text(json.dumps(model,indent=2)+"\n")
+          assert model["output_base_units"]==expected
+          receipt=run_four_to_six_venue("http://127.0.0.1:8899",f,amount_in=100000,
+              ephemeral_source_registry=True,retain_audit_evidence=True,contextual_clock_replay=True)
+          (root/"signed-receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
+          core=audit_signed_core(receipt,f,row,100000)
+          clock=audit_contextual_replay_clock(f,receipt)
+          comparison=compare_signed_time_models(f,receipt,core,model)
+          report={"status":"PINNED_SOURCE_CLOCK_SIGNED_REPLAY_RECHECKED","case":case,
+              "source_fixture_sha256":digest,"baseline_run":46364564103,
+              "clock_audit":clock,"comparison":comparison,
+              "source_terminal_matches":core["positive_post_balances"][-1]==expected,
+              "excluded_from_primary_inventory":True,"fresh_source_capture":False,
+              "net_profit_verified":False,**safe}
+          (root/"clock-replay-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report))
+          assert report["source_terminal_matches"]
+          assert comparison["all_execution_leg_outputs_match"] is True
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-primary-326-contextual-clock-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/source-model.json
+            ${{ runner.temp }}/signed-receipt.json
+            ${{ runner.temp }}/clock-replay-audit.json
+            ${{ runner.temp }}/offline.log
+          if-no-files-found: error

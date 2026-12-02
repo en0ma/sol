@@ -1,0 +1,84 @@
+name: M5 DLMM Source Bitmap Gap Pricing
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-dlmm-source-bitmap-gap.yml"
+      - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/meteora_dlmm_source_fee_decoder.py"
+      - "arb/meteora_dlmm_source_fee_envelope.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pinned-source-native-pricing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46296481123
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/gap-source
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Reprice original authenticated initial and long bitmap gaps
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+          from arb.meteora_dlmm_source_fee_envelope import quote_fee_envelope
+          root=Path(os.environ["RUNNER_TEMP"])
+          cases=[
+              ("economic-source-00136.json",0,"135fc1232e2d367976c085128e5a4c6cf7f45f40a5855eebdaa492971a68c6ba",[-8,-9],[-7]),
+              ("economic-source-00062.json",3,"e47e88cdba005630350eb00365956942f35db7156e092733c9f022f7f77b169b",[54,57,67,68],[55,56,*range(58,67)]),
+              ("economic-source-00063.json",4,"2e7ad55ec247a47284d3f4bc5f4c299af8c847ae2149f8f99c869dacfb9939b6",[54,57,67,68],[55,56,*range(58,67)])]
+          rows=[]
+          for name,leg,digest,indexes,gaps in cases:
+              paths=list((root/"gap-source").rglob(name))
+              assert len(paths)==1
+              raw=paths[0].read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==digest
+              f=json.loads(raw)
+              verify(f)
+              clock=contextual_pricing_clock(f)
+              assert clock is not None
+              pool=f["route_pool_addresses"][leg]
+              quote=quote_fee_envelope(f,pool=pool,mint_in=f["route_mints"][leg],
+                  amount_in=100000,observed_unix=clock["clock"]["unix_timestamp"])
+              assert quote["array_indices"]==indexes
+              assert quote["bitmap_verified_empty_arrays"]==gaps
+              assert quote["protocol_exact_verified"] is False
+              effective=quote["source_derived_dynamic_fee_quote"]
+              if name=="economic-source-00136.json":
+                  assert effective["status"]=="SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED"
+                  assert effective["amount_out"]==484
+                  assert effective["authenticated_bitmap_gap_walk"]["first_priced_bin_id"]==-491
+                  assert effective["authenticated_bitmap_gap_walk"]["source_active_bin_id"]==-477
+              if effective and effective["status"]=="SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED":
+                  assert effective["authenticated_bitmap_gap_walk"]["verified_empty_arrays"]==gaps
+              rows.append({"fixture":name,"fixture_sha256":digest,"leg":leg,"pool":pool,
+                  "source_slot":f["state_accounts_observed_slot"],"quote":quote})
+          report={"status":"PINNED_DLMM_SOURCE_BITMAP_GAP_RESEARCH_ONLY",
+              "baseline_run":46296481123,"rows":rows,"fresh_source_capture":False,
+              "signed_simulation_verified":False,"protocol_exact_verified":False,
+              "net_profit_verified":False,"actionable":False,"broadcast":False,
+              "live_execution_approved":False}
+          (root/"dlmm-source-gap-report.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({"status":report["status"],"fixtures":len(rows),
+              "modeled":sum(r["quote"]["source_derived_dynamic_fee_quote"].get("status")=="SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED" for r in rows)}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-dlmm-source-gap-pricing
+          path: ${{ runner.temp }}/dlmm-source-gap-report.json
+          if-no-files-found: error

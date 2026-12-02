@@ -1,0 +1,172 @@
+name: M5 Primary 331 Footprint Aware Long Hop Coverage
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-primary-331-footprint-coverage.yml"
+      - "arb/dlmm_offline_clock.py"
+      - "arb/next_ten_signed_atomic_offline.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/m5_signed_start_mint_economics.py"
+      - "arb/m5_economic_campaign.py"
+      - "arb/raydium_clmm_native_math.py"
+      - "arb/raydium_clmm_cross_tick_quote.py"
+      - "arb/raydium_clmm_tick_decode.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-clock-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        hops: [4, 5, 6]
+    env:
+      COVERAGE_HOPS: ${{ matrix.hops }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/prior-audit
+      - name: Install pinned simulator and native SDK
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          test "$(cat "$RUNNER_TEMP/sdk/status.txt")" = OFFICIAL_SDK_BUILT
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_m5_dlmm_offline_clock.py
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else: raise SystemExit("offline fork unavailable")
+          PY
+      - name: Run footprint-aware controls against pinned #331 archived source
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import fresh_coverage_inputs,run_fresh_coverage_control
+          from arb.m5_primary_331_replay import SOURCE_HASH,REPORT_HASH,AUDIT_HASH
+          root=Path(os.environ["RUNNER_TEMP"])
+          _,binding,_,_=fresh_coverage_inputs(root/"source",root/"prior",root/"prior-audit")
+          assert binding["source_inventory_sha256"]==SOURCE_HASH
+          assert binding["offline_report_sha256"]==REPORT_HASH
+          assert binding["economic_independent_audit_sha256"]==AUDIT_HASH
+          selection=binding["selection"]
+          assert selection["covered_venues"]==sorted(["orca","raydium_cpmm","raydium_clmm","raydium_amm_v4","meteora_dlmm","meteora_damm_v2","pumpswap"])
+          assert selection["six_hop_footprints"]["EC-00034"]["resolved_account_key_estimate"]==68
+          assert selection["six_hop_footprints"]["EC-00029"]["resolved_account_key_estimate"]==59
+          assert [s["id"] for s in selection["selected"]]==["EC-00037","EC-00098","EC-00029"]
+          result=run_fresh_coverage_control("http://127.0.0.1:8899",root/"source",root/"prior",
+              root/"prior-audit",root/"rehearsal",hops=int(os.environ["COVERAGE_HOPS"]))
+          print(json.dumps({k:v for k,v in result.items() if k!="replay"}))
+          # Keep genuine rejected/preparation evidence for the independent job.
+          # A green evidence job is not a claim that all routes accepted.
+          if result["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED":
+              assert result["replay"]["source_terminal_matches"] is True
+              assert result["replay"]["source_execution_time_comparison"]["all_execution_leg_outputs_match"] is True
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fresh-coverage-${{ matrix.hops }}
+          path: ${{ runner.temp }}/rehearsal/
+          if-no-files-found: error
+  independent-cross-job-audit:
+    needs: exact-clock-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fresh-coverage-*
+          path: ${{ runner.temp }}/coverage
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/prior-audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Independently verify all source models, signed packets and rollback
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_fresh_coverage_results
+          root=Path(os.environ["RUNNER_TEMP"])
+          audit=audit_fresh_coverage_results(root/"source",root/"prior",root/"prior-audit",root/"coverage")
+          audit.update(archive_rehearsal=True,baseline_run=46540030543,fresh_source_capture=False)
+          (root/"coverage-independent-audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+          print(json.dumps({"status":audit["status"],"independently_accepted":audit["independently_accepted"],
+              "distinct_new_packets":audit["distinct_new_packets"],"source_terminal_matches":audit["source_terminal_matches"]}))
+          assert len(audit["rows"])==3
+          # Do not silently promote signed rejection to acceptance.
+          assert audit["source_terminal_matches"]==audit["independently_accepted"]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-archived-rehearsal-independent-audit
+          path: ${{ runner.temp }}/coverage-independent-audit.json
+          if-no-files-found: error
