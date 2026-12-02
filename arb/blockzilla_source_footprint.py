@@ -17,10 +17,11 @@ SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 # Solana maximum. Actual signed runtime results remain authoritative.
 PREFERRED_KEYS=64
 
-def instruction_footprint(instructions,payer):
+def instruction_footprint(instructions,payer,*,include_writable=False):
     from solders.message import Message
     from solders.hash import Hash
-    if not 2<=len(instructions)<=6 or not isinstance(payer,Pubkey):
+    if (not 2<=len(instructions)<=6 or not isinstance(payer,Pubkey)
+            or type(include_writable) is not bool):
         raise ValueError("invalid unsigned footprint instruction inventory")
     keys={payer}
     for ix in instructions:
@@ -29,7 +30,22 @@ def instruction_footprint(instructions,payer):
     message=Message.new_with_blockhash(instructions,payer,Hash.default())
     if set(message.account_keys)!=keys or len(message.account_keys)!=len(keys):
         raise ValueError("unsigned compiler and instruction key union disagree")
-    return len(keys)
+    if not include_writable:
+        return len(keys)
+    header=message.header
+    required=header.num_required_signatures
+    signed_writable=required-header.num_readonly_signed_accounts
+    unsigned_writable=len(message.account_keys)-header.num_readonly_unsigned_accounts
+    if (not 0<=signed_writable<=required<=unsigned_writable<=len(keys)
+            or required!=1 or message.account_keys[0]!=payer):
+        raise ValueError("unsigned market footprint signer/header differs")
+    writable={str(k) for i,k in enumerate(message.account_keys)
+        if i<signed_writable or required<=i<unsigned_writable}
+    declared={str(meta.pubkey) for ix in instructions for meta in ix.accounts if meta.is_writable}
+    declared.add(str(payer))
+    if writable!=declared:
+        raise ValueError("unsigned market footprint writable metadata differs")
+    return len(keys),writable
 
 def _contextual_pump_addresses(fixture,proof,state,pool,owner,source,destination,input_mint):
     """Derive unsigned V2 account identities from retained bytes only.
@@ -109,7 +125,10 @@ def _contextual_pump_addresses(fixture,proof,state,pool,owner,source,destination
     return {**addresses,"buyback_fee_recipient":buyback,"buyback_fee_recipient_authenticated":True}
 
 
-def source_footprint(fixture,*,contextual_v2=False):
+def source_footprint(fixture,*,contextual_v2=False,include_market_locks=False):
+    if (type(include_market_locks) is not bool
+            or (include_market_locks and contextual_v2 is not True)):
+        raise ValueError("explicit contextual market footprint required")
     verify(fixture)
     if any(fixture.get(k) is not False for k in SAFE):
         raise ValueError("unsafe source footprint fixture")
@@ -120,7 +139,7 @@ def source_footprint(fixture,*,contextual_v2=False):
           "manifest_sha256":fixture["state_account_manifest_sha256"],
           "preferred_key_budget":PREFERRED_KEYS,"resolved_account_key_estimate":None,
           "signed_packet_verified":False,"runtime_acceptance_verified":False,**SAFE}
-    if len(rows)!=len(proofs) or not 3<=len(rows)<=6:
+    if len(rows)!=len(proofs) or not (2 if include_market_locks else 3)<=len(rows)<=6:
         raise ValueError("source footprint route identity mismatch")
     if not contextual_v2 and any(r["venue"]=="pumpswap" for r in rows):
         return {**base,"status":"SOURCE_FOOTPRINT_RUNTIME_ACCOUNTS_UNAVAILABLE"}
@@ -197,13 +216,27 @@ def source_footprint(fixture,*,contextual_v2=False):
                         !=({evidence[(legs[i]["venue"],legs[i]["pool"])]["account_addresses"]["user_volume_accumulator"]}
                            if legs[i]["venue"]=="pumpswap" else set()))):
                 raise ValueError("unsigned footprint unexpected user account linkage")
-        count=instruction_footprint(ixs,Pubkey.from_string(owner))
+        footprint=instruction_footprint(ixs,Pubkey.from_string(owner),
+            include_writable=include_market_locks)
+        market={}
+        if include_market_locks:
+            count,writable=footprint
+            source_writable=sorted(writable-synthetic-volume_placeholders)
+            if not source_writable or len(source_writable)>128:
+                raise ValueError("invalid public writable fee-lock subset")
+            market={"market_lock_policy":"COMPILED_PUBLIC_WRITABLE_SUBSET_V1",
+                "source_writable_accounts":source_writable,
+                "uncaptured_source_writable_accounts":sorted(set(source_writable)-set(fixture["state_account_addresses"])),
+                "excluded_placeholder_writable_count":len(writable & (synthetic|volume_placeholders)),
+                "full_transaction_lock_set_verified":False}
+        else:
+            count=footprint
     except (ValueError,KeyError,TypeError,RuntimeError,OverflowError) as exc:
         return {**base,"status":"SOURCE_FOOTPRINT_BUILDER_UNAVAILABLE",
                 "error_class":type(exc).__name__,"reason":str(exc)[:180]}
     return {**base,"status":"SOURCE_UNSIGNED_INSTRUCTION_KEY_UNION",
             "resolved_account_key_estimate":count,
-            "within_preferred_key_budget":count<=PREFERRED_KEYS}
+            "within_preferred_key_budget":count<=PREFERRED_KEYS,**market}
 
 def select_six_hop_sources(rows,*,cap=2):
     """Prefer compiled footprints within the research budget, then unknown,

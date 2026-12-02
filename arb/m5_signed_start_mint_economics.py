@@ -455,7 +455,8 @@ PRIORITY_SENSITIVITY_MICROLAMPORTS=(0,1000,10000,100000,1000000)
 SHADOW_HYPOTHETICAL_COMPUTE_LIMIT=400000
 
 
-def modeled_priority_fee_sensitivity(fixture,*,sample,pricing_clock,compute_limit=SHADOW_HYPOTHETICAL_COMPUTE_LIMIT):
+def modeled_priority_fee_sensitivity(fixture,*,sample,pricing_clock,compute_limit=SHADOW_HYPOTHETICAL_COMPUTE_LIMIT,
+                                     rates=PRIORITY_SENSITIVITY_MICROLAMPORTS):
     """Research-only total-fee repricing for a complete native size sample.
 
     A hypothetical requested CU budget is not observed consumption or a
@@ -467,6 +468,10 @@ def modeled_priority_fee_sensitivity(fixture,*,sample,pricing_clock,compute_limi
     from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     verify(fixture)
+    if (not isinstance(rates,(list,tuple)) or not 1<=len(rates)<=10
+            or any(type(rate) is not int or not 0<=rate<2**64 for rate in rates)
+            or list(rates)!=sorted(set(rates)) or rates[0]!=0):
+        raise ValueError("invalid native priority scenario rates")
     clock=contextual_pricing_clock(fixture)
     if (clock is None or pricing_clock!=clock
             or any(fixture.get(k) is not False for k in SAFE)
@@ -486,11 +491,13 @@ def modeled_priority_fee_sensitivity(fixture,*,sample,pricing_clock,compute_limi
         raise ValueError("invalid positive native fee scenario sample")
     mint=fixture["route_mints"][0];slot=fixture["state_accounts_observed_slot"]
     scenarios=[]
-    for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS:
+    for rate in rates:
         priority=(compute_limit*rate+999999)//1000000
         total=MESSAGE_FEE_SCENARIO+priority
         cost=None;conversion=None
-        if mint==WSOL:
+        if total>=2**64:
+            reason="hypothetical total fee exceeds u64"
+        elif mint==WSOL:
             cost=total;reason="native WSOL valuation"
         else:
             convert=campaign_source_native_fee_conversion if policy is not None else source_native_fee_conversion
