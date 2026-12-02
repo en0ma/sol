@@ -1096,7 +1096,7 @@ def pricing_coverage(captured,rows):
 
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
-            capture_limit=None,on_captured=None,shadow_rotation_offset=None):
+            capture_limit=None,on_captured=None,shadow_rotation_offset=None,direct_upstream=False):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1110,6 +1110,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         raise ValueError("invalid economic source worker count")
     if capture_limit is not None and (type(capture_limit) is not int or capture_limit<1):
         raise ValueError("invalid economic route capture workload")
+    if type(direct_upstream) is not bool or (direct_upstream and (primary_rows or on_captured is None or workers!=1)):
+        raise ValueError("direct upstream capture is restricted to sequential independent shadow research")
     if on_captured is not None and (not callable(on_captured) or workers!=1):
         raise ValueError("inline research pricing requires sequential source capture")
     if shadow_rotation_offset is not None and (type(shadow_rotation_offset) is not int
@@ -1156,6 +1158,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if direct_upstream:
+        from arb.shadow_upstream_market import DIRECT_CAPTURE_POLICY
+        report["direct_capture_policy"]=DIRECT_CAPTURE_POLICY
     if capture_limit is not None:
         report["capture_workload_limit"]=capture_limit
     report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
@@ -1173,16 +1178,23 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         try:
             refresh={}
             captured=capture_with_context_refresh(capture,rpc,graph,i,partial,
-                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True)
+                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True,
+                **({"direct_upstream":True} if direct_upstream else {}))
             raw=partial.read_bytes()
             fixture=json.loads(raw)
             row.update(status="SOURCE_CAPTURED",source_slot=captured["source_slot"],
                 fixture_sha256=hashlib.sha256(raw).hexdigest(),
                 manifest_sha256=fixture["state_account_manifest_sha256"],source_context_refresh=refresh)
+            if direct_upstream:
+                from arb.shadow_upstream_market import verify_direct_capture
+                proof=verify_direct_capture(fixture)
+                if proof is None:
+                    raise ValueError("direct upstream capture missing proof")
+                row["direct_capture_proof"]=proof
             partial.replace(root/name)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             row.update(status="SOURCE_CAPTURE_BLOCKED",error_class=type(exc).__name__,diagnostic=str(exc)[:400])
-            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh"):
+            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh","direct_capture_proof"):
                 row.pop(k,None)
         finally:
             partial.unlink(missing_ok=True)
@@ -1276,6 +1288,11 @@ def _fixture(root, row, *, historical=False):
     fixture_identity(f,row)
     if f["state_accounts_observed_slot"] != row["source_slot"] or f["state_account_manifest_sha256"] != row["manifest_sha256"]:
         raise ValueError("economic source contextual identity mismatch")
+    if "direct_upstream_capture" in f or "direct_capture_proof" in row:
+        from arb.shadow_upstream_market import verify_direct_capture
+        proof=verify_direct_capture(f)
+        if proof is None or proof!=row.get("direct_capture_proof"):
+            raise ValueError("economic direct upstream capture provenance differs")
     if historical:
         audit_historical_fee_partition(f)
     else:

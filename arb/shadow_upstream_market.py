@@ -323,3 +323,125 @@ def observe_upstream_market(fixture,priced,*,max_slot_lag):
         "state_read":state,"fee_read":fee,"head_read":head,**SAFE}
     summary=market_summary(fixture,priced,raw,max_slot_lag)
     return {"raw":raw,"summary":summary}
+
+DIRECT_CAPTURE_POLICY="UPSTREAM_CONFIRMED_CONTEXTUAL_ROUTE_AND_PROGRAM_CAPTURE_V1"
+
+
+def direct_contextual_read(addresses):
+    """No localhost fallback, no partial merge, and no mutation methods."""
+    from solders.pubkey import Pubkey
+    if (not isinstance(addresses,list) or not 1<=len(addresses)<=100
+            or len(set(addresses))!=len(addresses)
+            or any(not isinstance(a,str) or str(Pubkey.from_string(a))!=a for a in addresses)):
+        raise ValueError("invalid direct upstream account inventory")
+    record=upstream_read("getMultipleAccounts",[addresses,
+        {"encoding":"base64","commitment":"confirmed"}])
+    ok,response=_rpc_value(record)
+    if not ok:
+        raise RuntimeError("direct upstream contextual read unavailable: "+record["error_class"])
+    return response
+
+
+def direct_head_slot():
+    ok,slot=_rpc_value(upstream_read("getSlot",[{"commitment":"processed"}]))
+    if not ok or not _u64(slot):
+        raise RuntimeError("direct upstream head slot unavailable")
+    return slot
+
+
+def direct_capture_proof(fixture,addresses,response,program_reads):
+    """Bind the chosen entire upstream response, including actual nulls.
+
+    Executable programs are separately read; their slots are not claimed
+    to be the contextual pricing bank. Do not include their bytes in a
+    single-bank state claim.
+    """
+    from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,contextual_pricing_clock
+    from arb.source_snapshot_manifest import verify
+    from arb.m5_fee_conversion_source import verify_fee_capture
+    from arb.next_ten_fork_pool_probe import PROGRAMS
+    from arb.next_ten_pair_fixture_export import LOADER
+    from solders.pubkey import Pubkey
+    verify(fixture)
+    slot=fixture["state_accounts_observed_slot"]
+    if (not isinstance(addresses,list) or len(set(addresses))!=len(addresses)
+            or not 1<=len(addresses)<=100 or CLOCK_SYSVAR not in addresses
+            or not isinstance(response,dict) or response.get("context",{}).get("slot")!=slot
+            or not isinstance(response.get("value"),list) or len(response["value"])!=len(addresses)):
+        raise ValueError("direct upstream source context identity differs")
+    state=dict(zip(addresses,response["value"]))
+    expected={k:fixture["accounts"][k] for k in fixture["state_account_addresses"]}
+    fee=fixture.get("fee_conversion_source") or {}
+    if fee.get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED":
+        part=verify_fee_capture(fixture,fee)
+        expected.update(part["accounts"])
+        if set(addresses)!=set(fee["combined_requested_addresses"]):
+            raise ValueError("direct upstream combined source inventory differs")
+    clock=fixture.get("contextual_source_clock") or {}
+    if (clock.get("account")!=state[CLOCK_SYSVAR] or clock.get("context_slot")!=slot
+            or contextual_pricing_clock(fixture) is None
+            or contextual_pricing_clock(fixture)["clock"]["slot"]!=slot):
+        raise ValueError("direct upstream capture requires exact contextual Clock")
+    if not set(expected)<=set(state) or any(state[k]!=v for k,v in expected.items()):
+        raise ValueError("direct upstream retained account bytes differ")
+    recheck=source_recheck_inventory(fixture)
+    if not set(recheck["addresses"])<=set(addresses) or any(
+            state[k] is not None for k,v in recheck["expected_fingerprints"].items() if v is None):
+        raise ValueError("direct upstream absent auxiliary source account differs")
+    if not isinstance(program_reads,list) or not program_reads:
+        raise ValueError("missing upstream program captures")
+    programs={PROGRAMS[v] for v in fixture["route_venues"]}
+    if "pumpswap" in fixture["route_venues"]:
+        from arb.pumpswap_fee_account import PROGRAM
+        programs.add(PROGRAM)
+    actual={}
+    program_slots={}
+    for read in program_reads:
+        keys=read["addresses"];observed=read["response"]
+        context=observed.get("context",{}).get("slot")
+        values=observed["value"]
+        if (not _u64(context) or context<slot or not isinstance(keys,list)
+                or not 1<=len(keys)<=100 or len(set(keys))!=len(keys)
+                or len(values)!=len(keys) or set(keys)&set(actual)):
+            raise ValueError("direct upstream program read identity differs")
+        for k,v in zip(keys,values):
+            if v is None or account_fingerprint(v) is None:
+                raise ValueError("missing upstream program account")
+            actual[k]=v;program_slots[k]=context
+    required=set(programs)
+    for program in programs:
+        info=actual[program]
+        raw=base64.b64decode(info["data"][0],validate=True)
+        if (info["owner"]!=LOADER or info["executable"] is not True
+                or len(raw)<36 or raw[:4]!=bytes([2,0,0,0])):
+            raise ValueError("direct upstream executable pointer differs")
+        pd=str(Pubkey.from_bytes(raw[4:36]))
+        required.add(pd)
+        data=actual[pd]
+        binary=base64.b64decode(data["data"][0],validate=True)
+        if (data["owner"]!=LOADER or binary[:4]!=bytes([3,0,0,0])
+                or binary[45:49]!=bytes([127,69,76,70])
+                or program_slots[pd]<program_slots[program]):
+            raise ValueError("direct upstream program data differs")
+    if (set(actual)!=required or set(fixture["accounts"])-set(fixture["state_account_addresses"])!=required
+            or any(fixture["accounts"][k]!=v for k,v in actual.items())):
+        raise ValueError("direct upstream program inventory differs")
+    return {"policy":DIRECT_CAPTURE_POLICY,"context_slot":slot,
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "requested_addresses":addresses,"contextual_response_sha256":_digest(response),
+        "absent_addresses":sorted(k for k,v in state.items() if v is None),
+        "program_read_slots":dict(sorted(program_slots.items())),
+        "program_account_fingerprints_sha256":_digest({k:account_fingerprint(v) for k,v in actual.items()}),
+        "programs_same_bank_attested":False,"provider_consensus_attested":False,**SAFE}
+
+
+def verify_direct_capture(fixture):
+    record=fixture.get("direct_upstream_capture")
+    if record is None:
+        return None
+    if not isinstance(record,dict) or set(record)!={"proof","addresses","response","program_reads"}:
+        raise ValueError("invalid direct upstream capture envelope")
+    rebuilt=direct_capture_proof(fixture,record["addresses"],record["response"],record["program_reads"])
+    if record["proof"]!=rebuilt:
+        raise ValueError("direct upstream capture proof differs")
+    return rebuilt

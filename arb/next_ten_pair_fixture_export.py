@@ -15,7 +15,7 @@ from arb.next_ten_atomic_routes import BATCH_10,route_batch
 from arb.damm_cpmm_atomic_offline import _fetch, LOADER
 from arb.source_snapshot_manifest import digest
 
-def program_data_accounts(rpc, programs):
+def program_data_accounts(rpc, programs, *, read_accounts=None):
     found={}
     ordered=sorted(set(programs))
     if not ordered or len(ordered)>100:
@@ -23,7 +23,8 @@ def program_data_accounts(rpc, programs):
     # Batch the small upgradeable executable pointers in one RPC. Keep the
     # multi-megabyte ProgramData ELF reads separate to bound response size.
     # No cached executable or ProgramData bytes are reused across fixtures.
-    headers=_fetch(rpc,ordered)
+    read_accounts=read_accounts or (lambda addresses:_fetch(rpc,addresses))
+    headers=read_accounts(ordered)
     for program in ordered:
         account=headers[program]
         raw=base64.b64decode(account["data"][0],validate=True)
@@ -31,7 +32,7 @@ def program_data_accounts(rpc, programs):
                 or raw[:4]!=bytes([2,0,0,0]) or len(raw)<36):
             raise ValueError("invalid authenticated upgradeable executable")
         pd_address=str(Pubkey.from_bytes(raw[4:36]))
-        pd=_fetch(rpc,[pd_address])[pd_address]
+        pd=read_accounts([pd_address])[pd_address]
         raw_pd=base64.b64decode(pd["data"][0],validate=True)
         if (pd["owner"]!=LOADER or raw_pd[:4]!=bytes([3,0,0,0])
                 or raw_pd[45:49]!=bytes([127,69,76,70])):

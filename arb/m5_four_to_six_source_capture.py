@@ -194,8 +194,13 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
 
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
-            capture_context_clock=False,allow_sparse_orca=False):
+            capture_context_clock=False,allow_sparse_orca=False,direct_upstream=False):
     local_rpc_only(rpc)
+    if type(direct_upstream) is not bool or (direct_upstream and not capture_context_clock):
+        raise ValueError("direct upstream capture requires contextual Clock")
+    if direct_upstream:
+        from arb.shadow_upstream_market import source_provider_endpoint,direct_contextual_read
+        source_provider_endpoint()
     if type(capture_context_clock) is not bool or type(allow_sparse_orca) is not bool:
         raise ValueError("explicit contextual Clock capture option required")
     if (not isinstance(graph,dict) or
@@ -294,11 +299,15 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                 if leg["venue"]=="meteora_dlmm" else [])
+    read_accounts=(direct_contextual_read if direct_upstream else
+        lambda keys:call(rpc,"getMultipleAccounts",
+            [keys,{"encoding":"base64","commitment":"confirmed"}]))
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
         route_addresses,fee_prepared,required_addresses=required_addresses,
-        max_recaptures=3 if capture_context_clock else 1,
-        read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
-            [keys,{"encoding":"base64","commitment":"confirmed"}]))
+        max_recaptures=3 if capture_context_clock else 1,read_accounts=read_accounts)
+    if direct_upstream:
+        direct_addresses=list(addresses)
+        direct_response=response
     slot=response.get("context",{}).get("slot")
     values=response.get("value")
     if (type(slot)is not int or slot<0 or not isinstance(values,list) or
@@ -393,7 +402,15 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     if any(l["venue"]=="pumpswap" for l in legs):
         from arb.pumpswap_fee_account import PROGRAM as FEE
         programs.add(FEE)
-    accounts.update(program_data_accounts(rpc,programs))
+    program_reads=[]
+    if direct_upstream:
+        def read_programs(keys):
+            response=direct_contextual_read(keys)
+            program_reads.append({"addresses":list(keys),"response":response})
+            return dict(zip(keys,response["value"]))
+        accounts.update(program_data_accounts(rpc,programs,read_accounts=read_programs))
+    else:
+        accounts.update(program_data_accounts(rpc,programs))
     result={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
             "fixture_kind":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE",
             "route_venues":[l["venue"] for l in legs],
@@ -455,6 +472,16 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                     "diagnostic":str(exc)[:300],"conversion_quoted":False,**SAFE}
         else:
             result["fee_conversion_source"]=fee_prepared
+    if direct_upstream:
+        from arb.shadow_upstream_market import direct_capture_proof
+        result["direct_upstream_capture"]={"addresses":direct_addresses,"response":direct_response,
+            "program_reads":program_reads,"proof":direct_capture_proof(result,direct_addresses,
+                direct_response,program_reads)}
+        # Reuse the existing native fundamental decoder before advertising
+        # a captured route; changed upstream vaults cannot be hidden by stale
+        # preflight state.
+        from arb.fixture_pool_fundamentals import extract
+        extract(result)
     Path(output).write_text(json.dumps(result,sort_keys=True,indent=2)+"\n")
     return {"status":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_FIXTURE",
             "hops":len(legs),"source_slot":slot,"state_account_count":len(addresses),**SAFE}
