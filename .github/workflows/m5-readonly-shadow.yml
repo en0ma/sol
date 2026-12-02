@@ -56,14 +56,15 @@ jobs:
           root=Path(os.environ["RUNNER_TEMP"])
           registry=json.loads(Path("arb/pool_registry.json").read_bytes())
           run(ProductionSourceRPC(),registry,root/"shadow",max_scans=2,interval_seconds=1,
-              candidate_budget=3,shadow=True,shadow_capture_seconds=120,
+              candidate_budget=6,shadow=True,shadow_capture_seconds=180,
               shadow_pricing_seconds=120,shadow_max_slot_lag=16,
               shadow_upstream_market=True,shadow_direct_upstream=True)
           reports=[json.loads(line) for line in (root/"shadow/history.jsonl").read_text().splitlines()]
           assert len(reports)==2 and all(r["status"]=="READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED" for r in reports)
           assert reports[1]["capture_rotation"]["requested_offset"]==reports[0]["capture_attempts"]
           assert all(r["signed_attempts"]==0 and r["source_pool_count_limit"] is None
-              and 0<r["capture_attempts"]<=3 and r["pricing_attempted_candidates"]>0 for r in reports)
+              and 0<r["capture_attempts"]<=6 and r["pricing_attempted_candidates"]>0 for r in reports)
+          assert all(r["capture_rotation"]["policy"]=="CANONICAL_DIVERSE_MIXED_START_CIRCULAR_WINDOW_V2" for r in reports)
           assert all(r["upstream_market_attempts"]==r["pricing_attempted_candidates"] for r in reports)
           assert all(r["source_transport"]=="PRODUCTION_RPC_READ_ONLY_V1"
               and r["positive_peak_refinement"] is True

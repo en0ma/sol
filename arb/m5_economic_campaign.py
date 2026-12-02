@@ -403,17 +403,27 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
         meta["positive_peak_rounds"]=rounds
     integer_rounds=[]
     if capacity_refinement==INTEGER_ROUTE_REFINEMENT_POLICY:
-        for _ in range(INTEGER_ROUTE_REFINEMENT_ROUNDS):
-            proposal=native_integer_route_proposal(plan["samples"],grid["additional_size_bound_base_units"])
-            if proposal is None:
-                break
-            refined=primary_economic_size_plan(fixture,amount_in=BASE,
-                amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True,**options)
-            plan=merge_economic_sample_plans(plan,refined)
-            integer_rounds.append(proposal)
+        plan,integer_rounds=extend_native_integer_plan(fixture,grid,plan,native_pricing_policy)
     if integer_rounds:
         meta["native_integer_route_rounds"]=integer_rounds
     return plan,meta if extras or rounds or integer_rounds or "dlmm_capacity_refinement" in meta or "native_dust_refinement" in meta or "native_range_refinement" in meta else None
+
+
+def extend_native_integer_plan(fixture,grid,plan,native_pricing_policy):
+    """Share exactly the same V4 pass between fresh pricing and pinned replay."""
+    from arb.m5_source_indicative_route_chain import (INTEGER_ROUTE_REFINEMENT_ROUNDS,
+        native_integer_route_proposal,primary_economic_size_plan)
+    options={"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}
+    rounds=[]
+    for _ in range(INTEGER_ROUTE_REFINEMENT_ROUNDS):
+        proposal=native_integer_route_proposal(plan["samples"],grid["additional_size_bound_base_units"])
+        if proposal is None:
+            break
+        refined=primary_economic_size_plan(fixture,amount_in=BASE,
+            amounts=sorted({BASE,*proposal["additional_amounts"]}),retain_blocked_prefix=True,**options)
+        plan=merge_economic_sample_plans(plan,refined)
+        rounds.append(proposal)
+    return plan,rounds
 
 
 def economic_fee_acquisition_research(fixture,plan):
@@ -2162,6 +2172,12 @@ PRIMARY_332_DIGESTS={
     "economic-independent-audit.json":"68f0d58d38cbb327ef1177c4b41388bc13e257136e6e784bc0dc894d60db1887",
 }
 PRIMARY_332_TIMESTAMP_POSITIVE_POLICY="ARCHIVED_332_TIMESTAMP_POSITIVE_PREPARATION_REPLAY_V1"
+PRIMARY_333_RUN=46798568316
+PRIMARY_333_DIGESTS={
+    "economic-source-inventory.json":"36067bf00b72f6749a07fe2905f33d54f0567bf74cae40bed371c75407993b84",
+    "economic-offline-report.json":"6cc6aace416e9abe43ba380fe11d9f6f09955aecd5916eb39bfdf5aaf5f38295",
+    "economic-independent-audit.json":"15db7c49e38170a642d9bf8242ecb619ed7d6a95e8465aa2d0243d9b74d72d55"}
+PRIMARY_333_INTEGER_REPLAY_POLICY="ARCHIVED_333_NATIVE_INTEGER_ROUTE_BOUNDARIES_V4"
 
 
 def archived_capacity_inputs(source_directory,results_directory,audit_directory,*,baseline_run):
@@ -2179,6 +2195,17 @@ def archived_capacity_inputs(source_directory,results_directory,audit_directory,
                 or report["attempts"][0].get("status")!="SIGNED_PREPARATION_BLOCKED"):
             raise ValueError("archived #332 positive preparation failure identity differs")
         return originals,report,prior,PRIMARY_332_DIGESTS
+    if baseline_run==PRIMARY_333_RUN:
+        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
+        for root,name in zip((source_directory,results_directory,audit_directory),PRIMARY_333_DIGESTS):
+            if hashlib.sha256((Path(root)/name).read_bytes()).hexdigest()!=PRIMARY_333_DIGESTS[name]:
+                raise ValueError("archived #333 original artifact digest differs: "+name)
+        originals,binding,report,prior=fresh_coverage_inputs(source_directory,results_directory,audit_directory)
+        if (len(originals)!=228 or len(prior)!=6 or binding["original_distinct_packets"]!=6
+                or len(report["ranked_positive"])!=3 or report.get("independently_accepted")!=3
+                or report.get("capacity_refinement_policy")!=RANGE_CAPACITY_REFINEMENT_POLICY):
+            raise ValueError("archived #333 V3 source and packet partition differs")
+        return originals,report,prior,PRIMARY_333_DIGESTS
     from arb.m5_primary_331_replay import RUN,SOURCE_HASH,REPORT_HASH,AUDIT_HASH
     if baseline_run!=RUN:
         raise ValueError("unknown archived native capacity baseline")
@@ -2471,6 +2498,99 @@ def archived_332_timestamp_positive_plan(source_directory,results_directory,audi
         "net_profit_verified":False,**SAFE}
 
 
+def archived_333_integer_route_plan(source_directory,results_directory,audit_directory):
+    """Extend only independently audited V3 plans using original retained bytes."""
+    originals,report,prior,digests=archived_capacity_inputs(source_directory,results_directory,
+        audit_directory,baseline_run=PRIMARY_333_RUN)
+    from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+    rows=[];recovered=[];blocked=defaultdict(int);attempted=0
+    old_positive={r["id"] for r in report["ranked_positive"]}
+    for old in report["pricing_rows"]:
+        plan=old.get("size_plan")
+        if plan is None:
+            continue
+        prefixes=[s["blocked_native_prefix"] for s in plan["samples"] if s.get("blocked_native_prefix")]
+        if not prefixes:
+            continue
+        for prefix in prefixes:
+            blocked[prefix["blocked_venue"]]+=1
+        original=originals[old["id"]];f=_fixture(Path(source_directory),original)
+        grid=source_size_grid(f)
+        if grid!=old["size_grid"]:
+            raise ValueError("archived #333 original size grid differs")
+        with fixture_decode_scope(f):
+            extended,rounds=extend_native_integer_plan(f,grid,plan,report["native_pricing_policy"])
+        if not rounds:
+            continue
+        prior_by_amount={s["amount"]:s for s in plan["samples"]}
+        by_amount={s["amount"]:s for s in extended["samples"]}
+        if any(by_amount.get(a)!=s for a,s in prior_by_amount.items()):
+            raise ValueError("V4 changed an archived V3 native sample")
+        new_amounts=sorted(set(by_amount)-set(prior_by_amount))
+        if new_amounts!=sorted(a for r in rounds for a in r["additional_amounts"]):
+            raise ValueError("V4 archived native probe coverage differs")
+        attempted+=len(new_amounts)
+        row={**old,"size_plan":extended,"size_refinement":{
+            **(old.get("size_refinement") or refinement_metadata(
+                [s for s in plan["samples"] if s["amount"] in grid["amounts"]],
+                grid["additional_size_bound_base_units"])),"native_integer_route_rounds":rounds}}
+        # rank_positive independently validates the full persisted grid/metadata.
+        rank_positive([row]);rows.append(row)
+        old_complete=any(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in plan["samples"])
+        old_costed=any(type(s.get("estimated_net")) is int for s in plan["samples"])
+        for a in new_amounts:
+            sample=by_amount[a]
+            if sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+                continue
+            item={k:original[k] for k in ("id","hops","start_mint","source_slot","manifest_sha256","fixture_sha256")}
+            item.update(amount=a,output=sample["output"],gross=sample["gross"],
+                estimated_net=sample["estimated_net"],original_route_complete=old_complete,
+                original_route_costed=old_costed,original_route_positive=old["id"] in old_positive,
+                net_profit_verified=False,**SAFE)
+            if sample.get("campaign_native_pricing_policy") is not None:
+                item["campaign_native_pricing_policy"]=sample["campaign_native_pricing_policy"]
+            recovered.append(item)
+    # Compare net only within a mint; prefer entirely new positive routes.
+    positive=[x for x in recovered if type(x["estimated_net"]) is int and x["estimated_net"]>0]
+    by_mint=defaultdict(list)
+    for item in positive:
+        by_mint[item["start_mint"]].append(item)
+    for group in by_mint.values():
+        group.sort(key=lambda x:(x["original_route_positive"],-x["estimated_net"],x["id"],x["amount"]))
+    selected=[];used=set()
+    for mint in sorted(by_mint):
+        item=next((x for x in by_mint[mint] if x["id"] not in used),None)
+        if item is None:
+            continue
+        selected.append({**item,"control":"positive-"+item["id"],"nonpositive":False})
+        used.add(item["id"])
+        if len(selected)==3:
+            break
+    for h in (6,5,4):
+        choices=[x for x in recovered if x["id"] not in used and x["hops"]==h
+            and type(x["estimated_net"]) is int and x["estimated_net"]<=0]
+        if choices:
+            item=min(choices,key=lambda x:(x["original_route_complete"],x["original_route_costed"],
+                x["id"],abs(x["amount"]-BASE),x["amount"]))
+            selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
+            used.add(item["id"])
+    return {"status":"ARCHIVED_333_NATIVE_INTEGER_REFINEMENT_RESEARCH_ONLY",
+        "policy":PRIMARY_333_INTEGER_REPLAY_POLICY,"baseline_run":PRIMARY_333_RUN,
+        "baseline_artifact_digests":digests,"original_packets":sorted(prior),
+        "original_blocked_samples_by_venue":dict(sorted(blocked.items())),
+        "original_blocked_samples":sum(blocked.values()),"refined_routes":len(rows),
+        "new_native_probes":attempted,"new_complete_samples":len(recovered),
+        "new_complete_routes":len({r["id"] for r in recovered}),
+        "previously_unpriced_routes_recovered":len({r["id"] for r in recovered if not r["original_route_complete"]}),
+        "previously_uncosted_routes_recovered":len({r["id"] for r in recovered if not r["original_route_costed"]
+            and type(r["estimated_net"]) is int}),
+        "new_positive_samples":len(positive),
+        "new_positive_routes":len({r["id"] for r in positive if not r["original_route_positive"]}),
+        "pricing_rows":rows,"recovered":recovered,"selected":selected,
+        "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
+        "fresh_source_capture":False,"net_profit_verified":False,**SAFE}
+
+
 def archived_dlmm_control_binding(source_directory,results_directory,audit_directory,plan,control):
     originals,_,prior,digests=archived_capacity_inputs(source_directory,results_directory,audit_directory,
         baseline_run=plan.get("baseline_run"))
@@ -2599,6 +2719,8 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         rebuilt=archived_timestamp_activation_plan(source_directory,results_directory,audit_directory)
     elif plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY:
         rebuilt=archived_332_timestamp_positive_plan(source_directory,results_directory,audit_directory)
+    elif plan.get("policy")==PRIMARY_333_INTEGER_REPLAY_POLICY:
+        rebuilt=archived_333_integer_route_plan(source_directory,results_directory,audit_directory)
     else:
         from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
@@ -2640,7 +2762,12 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
             if plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY else
             "ARCHIVED_TIMESTAMP_ACTIVATION_PACKETS_INDEPENDENTLY_RECHECKED"
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else
+            "ARCHIVED_333_NATIVE_INTEGER_PACKETS_INDEPENDENTLY_RECHECKED"
+            if plan.get("policy")==PRIMARY_333_INTEGER_REPLAY_POLICY else
             "ARCHIVED_DLMM_CAPACITY_PACKETS_INDEPENDENTLY_RECHECKED"),
+        **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","new_native_probes","refined_routes",
+            "previously_uncosted_routes_recovered","new_positive_samples","new_positive_routes")}
+            if plan.get("policy")==PRIMARY_333_INTEGER_REPLAY_POLICY else {}),
         **({"original_preparation_failure":rebuilt["original_preparation_failure"],
             "timestamp_activation":rebuilt["timestamp_activation"]}
             if plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY else {}),
