@@ -156,5 +156,35 @@ class ShadowPriorityFeeTests(unittest.TestCase):
                     pricing_clock=clock)
 
 
+class ShadowRotationTests(unittest.TestCase):
+    def test_rotation_retains_full_manifest_and_wraps(self):
+        from arb.m5_economic_campaign import rotate_shadow_candidates,candidate_manifest
+        rows=[]
+        for i in range(3):
+            legs=[{"venue":"orca","pool":f"p{i}","input":"A","output":"B"},
+                {"venue":"raydium_cpmm","pool":f"q{i}","input":"B","output":"A"}]
+            rows.append({"hops":2,"start_mint":"A","legs":legs,**SAFE})
+        rotated,proof=rotate_shadow_candidates(rows,4)
+        self.assertEqual(rotated,rows[1:]+rows[:1])
+        self.assertEqual(proof["normalized_offset"],1)
+        self.assertEqual(proof["canonical_candidate_inventory_sha256"],candidate_manifest(rows)[1])
+        self.assertEqual(rotate_shadow_candidates([],4)[0],[])
+        with self.assertRaises(ValueError):
+            rotate_shadow_candidates(rows,-1)
+
+    def test_continuous_rotation_advances_by_actual_attempts(self):
+        offsets=[]
+        def scan(*args,**kwargs):
+            offset=kwargs["shadow_rotation_offset"]
+            offsets.append(offset)
+            if len(offsets)==2:
+                raise ValueError("source unavailable")
+            return {"capture_attempts":2,"capture_rotation":{"requested_offset":offset},**SAFE}
+        with tempfile.TemporaryDirectory() as root,patch("arb.continuous_source_scanner.local_rpc_only"):
+            run(RPC,{"pools":[]},root,max_scans=3,candidate_budget=3,shadow=True,
+                interval_seconds=1,sleeper=lambda _:None,scan=scan)
+        self.assertEqual(offsets,[0,2,2])
+
+
 if __name__=="__main__":
     unittest.main()

@@ -18,7 +18,8 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
 def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
               source_probe=None,route_builder=None,shadow_directory=None,
-              shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16):
+              shadow_capture_seconds=60,shadow_pricing_seconds=60,shadow_max_slot_lag=16,
+              shadow_rotation_offset=None):
     """Separate authenticated topology coverage from executable/quoted starts."""
     from arb.m5_seven_venue_route_scan import ORDER
     from arb.m5_three_hop_atomic_inventory import diversified_three_hop_graph
@@ -69,7 +70,8 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
     if shadow:
         return shadow_economic_scan(rpc,readiness,shadow_directory,capture_limit=candidate_budget,
             capture_seconds=shadow_capture_seconds,pricing_seconds=shadow_pricing_seconds,
-            max_slot_lag=shadow_max_slot_lag,target_unique_starts=target_unique_starts)
+            max_slot_lag=shadow_max_slot_lag,target_unique_starts=target_unique_starts,
+            rotation_offset=shadow_rotation_offset)
     route_builder=route_builder or diversified_three_hop_graph
     graph=route_builder(readiness,maximum=candidate_budget,
                         allow_start_rotations=True)
@@ -135,7 +137,7 @@ def shadow_freshness(source_slot,before,after,max_slot_lag):
 
 
 def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
-                         pricing_seconds,max_slot_lag,target_unique_starts):
+                         pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset=None):
     """Capture fresh 2–6-hop source fixtures then price on original bytes.
 
     This process never invokes the isolated signer or simulation methods.
@@ -188,7 +190,7 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
             "within_slot_budget_positive_models":shadow_current_candidates(local_rank,
                 observations[-1:],after,max_slot_lag),"net_profit_verified":False,**SAFE})
     source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
-        capture_limit=capture_limit,on_captured=price_now)
+        capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset)
     raw=(root/"economic-source-inventory.json").read_bytes()
     if json.loads(raw)!=source:
         raise ValueError("shadow retained source inventory differs")
@@ -203,6 +205,9 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
         "observed_at":datetime.now(timezone.utc).isoformat(),"source_inventory_sha256":hashlib.sha256(raw).hexdigest(),
         "source_pool_count_limit":None,"source_authenticated_pool_count":source["source_pool_count"],
         "candidate_count":source["candidate_count"],"capture_attempts":len(source["routes"]),
+        **({"capture_rotation":source["search"]["shadow_capture_rotation"],
+            "attempted_route_identities":[r["legs"] for r in source["routes"]]}
+            if rotation_offset is not None else {}),
         "source_captured":len(captured),"source_unattempted_candidates":source["unattempted_candidates"],
         "target_unique_start_mints":target_unique_starts,"target_met_on_verified_execution":False,
         "source_captured_start_mints":len({r["start_mint"] for r in captured}),
@@ -286,6 +291,10 @@ def audit_shadow_scan(directory):
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified",
                 "priority_cost_included","target_met_on_verified_execution"))):
         raise ValueError("shadow report source or safety identity differs")
+    rotation=source["search"].get("shadow_capture_rotation")
+    if rotation is not None and (report.get("capture_rotation")!=rotation
+            or report.get("attempted_route_identities")!=[r["legs"] for r in source["routes"]]):
+        raise ValueError("shadow attempted route rotation evidence differs")
     rows=report["pricing_rows"];observations=report["slot_observations"]
     coverage=pricing_coverage(captured,rows)
     if (any(report.get(k)!=v for k,v in coverage.items())
@@ -369,6 +378,7 @@ def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
     if shadow:
         validate_shadow_limits(shadow_capture_seconds,shadow_pricing_seconds,shadow_max_slot_lag)
     n=0
+    rotation_offset=0
     while max_scans==0 or n<max_scans:
         n+=1
         try:
@@ -377,10 +387,16 @@ def run(rpc,registry,directory,*,interval_seconds=60,max_scans=0,
                 import uuid
                 options={"shadow_directory":Path(directory)/("shadow-"+uuid.uuid4().hex),
                     "shadow_capture_seconds":shadow_capture_seconds,"shadow_pricing_seconds":shadow_pricing_seconds,
-                    "shadow_max_slot_lag":shadow_max_slot_lag}
+                    "shadow_max_slot_lag":shadow_max_slot_lag,
+                    "shadow_rotation_offset":rotation_offset}
             report=scan(rpc,registry,candidate_budget=candidate_budget,
                         target_unique_starts=target_unique_starts,**options)
             if shadow:
+                attempts=report.get("capture_attempts")
+                if (type(attempts) is not int or not 0<=attempts<=candidate_budget
+                        or report.get("capture_rotation",{}).get("requested_offset")!=rotation_offset):
+                    raise ValueError("shadow rotation progress differs")
+                rotation_offset+=attempts
                 report={**report,"evidence_directory":str(options["shadow_directory"])}
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             # An authentication/RPC failure is explicit and cannot inherit

@@ -1008,6 +1008,20 @@ def candidate_manifest(rows):
     return result,hashlib.sha256(raw).hexdigest()
 
 
+SHADOW_ROTATION_POLICY="CANONICAL_DIVERSE_CAPTURE_CIRCULAR_WINDOW_V1"
+
+
+def rotate_shadow_candidates(routes,offset):
+    """Rotate the full canonical route sequence, never truncate pool inventory."""
+    if type(offset) is not int or offset<0 or not isinstance(routes,list):
+        raise ValueError("invalid shadow capture rotation")
+    canonical,digest=candidate_manifest(routes)
+    index=offset%len(routes) if routes else 0
+    return routes[index:]+routes[:index],{"policy":SHADOW_ROTATION_POLICY,
+        "requested_offset":offset,"normalized_offset":index,
+        "canonical_candidate_inventory_sha256":digest,"candidate_count":len(canonical),**SAFE}
+
+
 def validate_candidate_manifest(source, primary_rows=None):
     rows=source.get("candidate_routes")
     canonical,checksum=candidate_manifest(rows)
@@ -1031,6 +1045,14 @@ def validate_candidate_manifest(source, primary_rows=None):
             raise ValueError("economic candidate duplicates original primary control")
         if search.get("capture_order")==DIVERSE_CAPTURE_ORDER:
             reordered=diverse_capture_order(canonical,primary_rows)
+            rotation=search.get("shadow_capture_rotation")
+            if rotation is not None:
+                if primary_rows or source.get("capture_workload_limit") is None:
+                    raise ValueError("shadow rotation is restricted to bounded independent research")
+                reordered,expected_rotation=rotate_shadow_candidates(reordered,rotation["requested_offset"])
+                if rotation!=expected_rotation:
+                    raise ValueError("economic shadow capture rotation differs")
+                reordered,_=candidate_manifest(reordered)
             if reordered!=canonical:
                 raise ValueError("economic diverse capture order differs from source manifest")
     for actual,expected in zip(source["routes"],canonical):
@@ -1074,7 +1096,7 @@ def pricing_coverage(captured,rows):
 
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
-            capture_limit=None,on_captured=None):
+            capture_limit=None,on_captured=None,shadow_rotation_offset=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1090,6 +1112,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         raise ValueError("invalid economic route capture workload")
     if on_captured is not None and (not callable(on_captured) or workers!=1):
         raise ValueError("inline research pricing requires sequential source capture")
+    if shadow_rotation_offset is not None and (type(shadow_rotation_offset) is not int
+            or shadow_rotation_offset<0 or primary_rows or capture_limit is None or on_captured is None):
+        raise ValueError("invalid independent shadow rotation request")
     if workers>1:
         import os,math
         # Do not permit concurrent reads to bypass the shared RPC limiter.
@@ -1117,6 +1142,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     start = time.monotonic(); deadline = start+seconds
     routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
         anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
+    if shadow_rotation_offset is not None:
+        routes,rotation=rotate_shadow_candidates(routes,shadow_rotation_offset)
+        search_report["shadow_capture_rotation"]=rotation
     index = FeeConversionIndex(pools)
     graph = {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY", "routes":routes,
         "full_pool_discovery":{"pool_count_limit":None},
