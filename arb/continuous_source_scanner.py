@@ -348,6 +348,138 @@ def audit_shadow_scan(directory):
         "net_profit_verified":False,**coverage,**SAFE}
 
 
+def audit_shadow_series(directory):
+    """Reopen each completed scan and independently recompute its rotation.
+
+    History covers only the recorded bounded session, not an attestation of
+    continuous upstream bank state. Repeated topology is counted explicitly.
+    """
+    import hashlib
+    from arb.m5_economic_campaign import identity,BASE,rank_positive
+    root=Path(directory)
+    raw=(root/"history.jsonl").read_bytes()
+    if not raw or not raw.endswith(b"\n"):
+        raise ValueError("incomplete shadow series history")
+    history=[json.loads(line) for line in raw.splitlines()]
+    offset=0;seen=set();folders=set();summaries=[];choices=[]
+    prior_final=None
+    for item in history:
+        if any(item.get(k) is not False for k in SAFE):
+            raise ValueError("unsafe shadow series history")
+        if item["status"]=="SOURCE_SCAN_FAILED":
+            summaries.append({"status":"SOURCE_SCAN_FAILED","error_class":item["error_class"],**SAFE})
+            continue
+        folder=Path(item["evidence_directory"]).name
+        if (folder in folders or not folder.startswith("shadow-")
+                or len(folder)!=39 or any(x not in "0123456789abcdef" for x in folder[7:])):
+            raise ValueError("invalid shadow series evidence folder")
+        folders.add(folder)
+        audit=audit_shadow_scan(root/folder)
+        report=json.loads((root/folder/"shadow-economic-report.json").read_bytes())
+        if report!={k:v for k,v in item.items() if k!="evidence_directory"}:
+            raise ValueError("shadow series history differs from retained scan")
+        if report["capture_rotation"]["requested_offset"]!=offset:
+            raise ValueError("shadow series rotation offset differs")
+        offset+=report["capture_attempts"]
+        keys=[identity(legs) for legs in report["attempted_route_identities"]]
+        novel=sum(k not in seen for k in keys)
+        seen.update(keys)
+        final=report["final_observed_slot"]
+        if prior_final is not None and final<prior_final:
+            raise ValueError("shadow series source slot regressed")
+        prior_final=final
+        observations={o["id"]:o for o in report["slot_observations"]}
+        ranked={r["id"]:r for r in rank_positive(report["pricing_rows"])}
+        for row in report["pricing_rows"]:
+            observation=observations[row["id"]]
+            if not observation["freshness"]["within_slot_lag_budget"] or row["size_plan"] is None:
+                continue
+            samples=[s for s in row["size_plan"]["samples"] if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+                and type(s["estimated_net"]) is int]
+            if row["id"] in ranked:
+                best=ranked[row["id"]]
+                sample=next(s for s in samples if s["amount"]==best["amount"])
+            elif row["hops"] in (4,5,6) and samples:
+                sample=min(samples,key=lambda s:(abs(s["amount"]-BASE),s["amount"]))
+            else:
+                continue
+            selected={k:row[k] for k in ("id","hops","start_mint","source_slot","manifest_sha256","fixture_sha256")}
+            selected.update(control="shadow-"+row["id"],amount=sample["amount"],output=sample["output"],
+                gross=sample["gross"],estimated_net=sample["estimated_net"],nonpositive=sample["estimated_net"]<=0,
+                net_profit_verified=False,**SAFE)
+            if sample.get("campaign_native_pricing_policy") is not None:
+                selected["campaign_native_pricing_policy"]=sample["campaign_native_pricing_policy"]
+            choices.append({"evidence_folder":folder,"selected":selected,"freshness":observation["freshness"],**SAFE})
+        summaries.append({"status":audit["status"],"evidence_folder":folder,
+            "report_sha256":audit["report_sha256"],"capture_attempts":len(keys),
+            "novel_attempted_routes":novel,"repeated_attempted_routes":len(keys)-novel,
+            "within_slot_budget_at_quote_count":report["within_slot_budget_at_quote_count"],
+            "within_slot_budget_at_publication_count":report["within_slot_budget_at_publication_count"],
+            "complete_model_samples":audit["complete_model_samples"],**SAFE})
+    # Prefer a modeled positive control, otherwise demonstrate a long hop.
+    # Do not compare net base units across different starting mints.
+    selected=min(choices,key=lambda x:(x["selected"]["nonpositive"],
+        -x["selected"]["hops"],x["selected"]["source_slot"],x["selected"]["id"])) if choices else None
+    return {"status":"SHADOW_SERIES_NATIVE_AND_ROTATION_RECHECKED",
+        "history_sha256":hashlib.sha256(raw).hexdigest(),"recorded_scans":len(history),
+        "successful_scans":len(folders),"capture_attempts":offset,"distinct_attempted_routes":len(seen),
+        "scans":summaries,"selected_control":selected,"net_profit_verified":False,
+        "source_rpc_independently_attested":False,**SAFE}
+
+
+def shadow_signed_control_binding(directory,series):
+    from arb.m5_economic_campaign import _fixture,validate_source_inventory
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    if series!=audit_shadow_series(directory) or series["selected_control"] is None:
+        raise ValueError("no independently bound shadow signed control")
+    choice=series["selected_control"];selected=choice["selected"]
+    root=Path(directory)/choice["evidence_folder"]
+    inventory=json.loads((root/"economic-source-inventory.json").read_bytes())
+    matches=[r for r in validate_source_inventory(inventory) if r["id"]==selected["id"]]
+    if len(matches)!=1:
+        raise ValueError("shadow signed source selection differs")
+    original=matches[0];fixture=_fixture(root,original)
+    model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
+        native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("output_base_units")!=selected["output"]
+            or model.get("estimated_net_delta")!=selected["estimated_net"]
+            or model.get("gross_delta")!=selected["gross"]):
+        raise ValueError("shadow selected native source model differs")
+    return fixture,original,selected,model
+
+
+def run_shadow_signed_control(rpc,directory,series,output):
+    from arb.m5_economic_campaign import run_bound_native_control
+    fixture,original,selected,model=shadow_signed_control_binding(directory,series)
+    return run_bound_native_control(rpc,fixture,original,selected,model,set(),output,control=selected["control"])
+
+
+def audit_shadow_signed_control(directory,series,control_directory):
+    import hashlib
+    from arb.m5_economic_campaign import reconcile_archived_dlmm_receipt
+    fixture,original,selected,model=shadow_signed_control_binding(directory,series)
+    root=Path(control_directory)
+    row=json.loads((root/"control-result.json").read_bytes())
+    if (row.get("control")!=selected["control"] or row.get("selected")!=selected
+            or json.loads((root/"source-model.json").read_bytes())!=model
+            or any(row.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))):
+        raise ValueError("shadow signed receipt source binding differs")
+    raw_path=root/"signed-receipt.json"
+    if row.get("receipt_sha256") is None:
+        if raw_path.exists() or row.get("status")!="SIGNED_PREPARATION_BLOCKED" or row.get("new_packets")!=[]:
+            raise ValueError("shadow signed preparation evidence differs")
+        return {"status":"SHADOW_SIGNED_PREPARATION_BLOCKED","row":row,**SAFE}
+    raw=raw_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=row["receipt_sha256"]:
+        raise ValueError("shadow signed receipt digest differs")
+    result=reconcile_archived_dlmm_receipt(fixture,original,selected,model,json.loads(raw),set())
+    if any(row.get(k)!=v for k,v in result.items()):
+        raise ValueError("shadow signed independent reconciliation differs")
+    return {"status":"SHADOW_SIGNED_PACKET_INDEPENDENTLY_RECHECKED","row":row,
+        "fresh_source_capture":False,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
 def write_snapshot(directory,result):
     root=Path(directory)
     root.mkdir(parents=True,exist_ok=True)

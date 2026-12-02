@@ -57,22 +57,17 @@ jobs:
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.continuous_source_scanner import scan_once
+          from arb.continuous_source_scanner import run
           root=Path(os.environ["RUNNER_TEMP"])
           registry=json.loads(Path("arb/pool_registry.json").read_bytes())
-          report=scan_once("http://127.0.0.1:8899",registry,candidate_budget=3,
-              shadow_directory=root/"shadow",shadow_capture_seconds=120,
+          run("http://127.0.0.1:8899",registry,root/"shadow",max_scans=2,interval_seconds=1,
+              candidate_budget=3,shadow=True,shadow_capture_seconds=120,
               shadow_pricing_seconds=120,shadow_max_slot_lag=16)
-          assert report["signed_attempts"]==0 and report["source_pool_count_limit"] is None
-          assert report["capture_attempts"]<=3
-          assert report["source_captured"]>0 and report["pricing_attempted_candidates"]>0
-          assert report["inline_pricing"] is True
-          assert report["within_slot_budget_at_quote_count"]<=report["pricing_attempted_candidates"]
-          assert report["within_slot_budget_at_publication_count"]<=report["within_slot_budget_at_quote_count"]
-          print(json.dumps({k:report[k] for k in ("within_slot_budget_at_quote_count",
-              "within_slot_budget_at_publication_count","source_authenticated_pool_count","candidate_count",
-              "source_captured","priced_candidates","costed_candidates","positive_model_count",
-              "within_slot_budget_positive_model_count","final_observed_slot","elapsed_seconds")}))
+          reports=[json.loads(line) for line in (root/"shadow/history.jsonl").read_text().splitlines()]
+          assert len(reports)==2 and all(r["status"]=="READ_ONLY_NATIVE_ECONOMIC_SHADOW_NOT_EXECUTION_VERIFIED" for r in reports)
+          assert reports[1]["capture_rotation"]["requested_offset"]==reports[0]["capture_attempts"]
+          assert all(r["signed_attempts"]==0 and r["source_pool_count_limit"] is None
+              and 0<r["capture_attempts"]<=3 and r["pricing_attempted_candidates"]>0 for r in reports)
           PY
       - name: Stop source fork
         if: always()
@@ -86,6 +81,8 @@ jobs:
           if-no-files-found: error
   independent-native-audit:
     needs: fresh-source-shadow
+    outputs:
+      selected: ${{ steps.audit.outputs.selected }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -107,18 +104,131 @@ jobs:
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m pip install --disable-pip-version-check solders==0.26.0
       - name: Recompute native economics from retained source bytes without RPC
+        id: audit
         run: |
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.continuous_source_scanner import audit_shadow_scan
+          from arb.continuous_source_scanner import audit_shadow_series
           root=Path(os.environ["RUNNER_TEMP"])
-          report=audit_shadow_scan(root/"shadow")
+          report=audit_shadow_series(root/"shadow")
+          assert report["successful_scans"]==2
           (root/"shadow-independent-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("selected="+("true" if report["selected_control"] else "false")+"\n")
           print(json.dumps(report))
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: shadow-independent-audit
           path: ${{ runner.temp }}/shadow-independent-audit.json
+          if-no-files-found: error
+
+  isolated-shadow-control:
+    needs: independent-native-audit
+    if: needs.independent-native-audit.outputs.selected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-source-evidence
+          path: ${{ runner.temp }}/shadow
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Start isolated simulator and run selected signed control
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/shadow-offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time,json,os
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.continuous_source_scanner import run_shadow_signed_control
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):
+                  time.sleep(1)
+          else:
+              raise SystemExit("offline simulator unavailable")
+          root=Path(os.environ["RUNNER_TEMP"])
+          series=json.loads((root/"audit/shadow-independent-audit.json").read_bytes())
+          report=run_shadow_signed_control("http://127.0.0.1:8899",root/"shadow",series,root/"control")
+          print(json.dumps({k:report.get(k) for k in ("status","new_packets","source_terminal_matches")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shadow-isolated-control
+          path: ${{ runner.temp }}/control/
+          if-no-files-found: error
+  independent-signed-audit:
+    needs: [independent-native-audit, isolated-shadow-control]
+    if: needs.isolated-shadow-control.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-source-evidence
+          path: ${{ runner.temp }}/shadow
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: shadow-isolated-control
+          path: ${{ runner.temp }}/control
+      - name: Independently recheck signed CPI, token balances and rollback
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.continuous_source_scanner import audit_shadow_signed_control
+          root=Path(os.environ["RUNNER_TEMP"])
+          series=json.loads((root/"audit/shadow-independent-audit.json").read_bytes())
+          report=audit_shadow_signed_control(root/"shadow",series,root/"control")
+          (root/"shadow-signed-independent-audit.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({"status":report["status"],"signed_status":report["row"]["status"]}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadow-signed-independent-audit
+          path: ${{ runner.temp }}/shadow-signed-independent-audit.json
           if-no-files-found: error

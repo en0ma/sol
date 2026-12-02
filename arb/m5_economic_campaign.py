@@ -2435,6 +2435,13 @@ def reconcile_archived_dlmm_receipt(fixture,original,selected,model,receipt,prio
 
 
 def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_directory,plan,output,*,control):
+    fixture,original,selected,model,prior=archived_dlmm_control_binding(
+        source_directory,results_directory,audit_directory,plan,control)
+    return run_bound_native_control(rpc,fixture,original,selected,model,prior,output,control=control)
+
+
+def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,control):
+    """Shared isolated source-bound signed control; never uses source RPC."""
     import os
     from arb.pumpswap_local_simulation import local_rpc_only
     from arb.next_ten_signed_atomic_offline import run_four_to_six_venue
@@ -2442,8 +2449,19 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
     local_rpc_only(rpc)
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("DLMM archive controls require isolated offline fork")
-    fixture,original,selected,model,prior=archived_dlmm_control_binding(
-        source_directory,results_directory,audit_directory,plan,control)
+    from arb.blockzilla_multihop import fixture_identity
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    fixture_identity(fixture,original)
+    if (selected["id"]!=original["id"] or selected["control"]!=control
+            or any(selected[k]!=original[k] for k in ("source_slot","manifest_sha256","fixture_sha256","start_mint","hops"))
+            or any(selected.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or model!=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
+                native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+            or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("output_base_units")!=selected["output"]
+            or model.get("estimated_net_delta")!=selected["estimated_net"]
+            or selected["nonpositive"] is not (selected["estimated_net"]<=0)):
+        raise ValueError("isolated native control binding differs")
     root=Path(output);root.mkdir(parents=True,exist_ok=False)
     _write(root/"source-model.json",model)
     result={"control":control,"selected":selected,"status":"SIGNED_PREPARATION_BLOCKED",
