@@ -118,3 +118,68 @@ class ReadOnlyPairedFixtureTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class FreshProgramDataBatchTests(unittest.TestCase):
+    def setup_accounts(self):
+        import base64
+        from solders.pubkey import Pubkey
+        from arb.next_ten_pair_fixture_export import LOADER
+        programs=sorted(str(Pubkey.new_unique()) for _ in range(3))
+        pointers={p:str(Pubkey.new_unique()) for p in programs}
+        def account(raw,executable):
+            return {"owner":LOADER,"executable":executable,"space":len(raw),
+                    "data":[base64.b64encode(raw).decode(),"base64"]}
+        values={p:account(b"\x02\x00\x00\x00"+bytes(Pubkey.from_string(a)),True)
+                for p,a in pointers.items()}
+        for i,a in enumerate(pointers.values()):
+            values[a]=account(b"\x03\x00\x00\x00"+bytes(41)+b"\x7fELF"+bytes(i+1),False)
+        return programs,pointers,values
+
+    def test_size_hints_only_group_fresh_full_bytes(self):
+        from arb.next_ten_pair_fixture_export import program_data_accounts
+        import base64
+        programs,pointers,values=self.setup_accounts()
+        sizes={};first={};second={}
+        with patch("arb.next_ten_pair_fixture_export._fetch",side_effect=lambda rpc,keys:
+                    {a:values[a] for a in keys}) as fetch:
+            program_data_accounts("http://localhost:8899",programs,size_hints=sizes,read_evidence=first)
+            self.assertEqual(fetch.call_count,4)
+            a=next(iter(pointers.values()))
+            raw=base64.b64decode(values[a]["data"][0])+b"new"
+            values[a]["data"][0]=base64.b64encode(raw).decode();values[a]["space"]=len(raw)
+            result=program_data_accounts("http://localhost:8899",programs,size_hints=sizes,read_evidence=second)
+            self.assertEqual(fetch.call_count,6)
+            self.assertEqual(result[a],values[a])
+            self.assertEqual(sizes[a],len(raw))
+            self.assertFalse(second["reused_program_bytes"])
+            self.assertEqual(second["full_account_read_count"],1)
+
+    def test_response_size_failure_splits_but_owner_failure_does_not(self):
+        from arb.next_ten_pair_fixture_export import program_data_accounts
+        from arb.rpc import RPCError
+        programs,pointers,values=self.setup_accounts()
+        sizes={a:values[a]["space"] for a in pointers.values()}
+        def fetch(rpc,keys):
+            if len(keys)>1 and keys[0] in sizes:raise RPCError("response too large")
+            return {a:values[a] for a in keys}
+        proof={}
+        with patch("arb.next_ten_pair_fixture_export._fetch",side_effect=fetch) as read:
+            program_data_accounts("http://localhost:8899",programs,size_hints=sizes,read_evidence=proof)
+            self.assertEqual(read.call_count,5)
+            self.assertEqual(proof["reads"][0]["status"],"RESPONSE_SIZE_REJECTED")
+            self.assertEqual(proof["full_account_read_count"],4)
+        values[next(iter(sizes))]["owner"]="wrong"
+        with patch("arb.next_ten_pair_fixture_export._fetch",side_effect=lambda rpc,keys:
+                    {a:values[a] for a in keys}) as read:
+            with self.assertRaises(ValueError):
+                program_data_accounts("http://localhost:8899",programs,size_hints=sizes,read_evidence={})
+            self.assertEqual(read.call_count,2)
+
+    def test_large_or_unknown_programdata_remains_single_read(self):
+        from arb.next_ten_pair_fixture_export import programdata_read_groups
+        self.assertEqual(programdata_read_groups(["a","b","c","d","e"],
+            {"a":2174397,"b":2229821,"c":10485760,"d":793869,"e":1700205}),
+            [["a"],["b"],["c"],["d","e"]])
+        self.assertEqual(programdata_read_groups(["a","b","c"],{"a":20,"c":20}),
+                         [["a"],["b"],["c"]])

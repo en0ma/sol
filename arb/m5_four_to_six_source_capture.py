@@ -194,7 +194,7 @@ def read_pricing_context(route_addresses,prepared,*,required_addresses,read_acco
 
 
 def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=False,
-            capture_context_clock=False,allow_sparse_orca=False):
+            capture_context_clock=False,allow_sparse_orca=False,program_size_hints=None):
     local_rpc_only(rpc)
     if type(capture_context_clock) is not bool or type(allow_sparse_orca) is not bool:
         raise ValueError("explicit contextual Clock capture option required")
@@ -393,7 +393,13 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     if any(l["venue"]=="pumpswap" for l in legs):
         from arb.pumpswap_fee_account import PROGRAM as FEE
         programs.add(FEE)
-    accounts.update(program_data_accounts(rpc,programs))
+    program_read_evidence=None
+    if program_size_hints is None:
+        accounts.update(program_data_accounts(rpc,programs))
+    else:
+        program_read_evidence={}
+        accounts.update(program_data_accounts(rpc,programs,size_hints=program_size_hints,
+                                              read_evidence=program_read_evidence))
     result={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
             "fixture_kind":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE",
             "route_venues":[l["venue"] for l in legs],
@@ -404,6 +410,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             "state_account_manifest_sha256":digest(accounts,addresses,slot),
             "accounts":accounts,"signed_atomic_simulation_verified":False,
             "rollback_failure_case_verified":False,**SAFE}
+    if program_read_evidence is not None:
+        result["programdata_fresh_read_evidence"]=program_read_evidence
     if clock_proof is not None:
         result["contextual_source_clock"]=clock_proof
         result["contextual_clock_recapture"]=clock_recapture

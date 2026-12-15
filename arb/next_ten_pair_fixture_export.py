@@ -15,29 +15,119 @@ from arb.next_ten_atomic_routes import BATCH_10,route_batch
 from arb.damm_cpmm_atomic_offline import _fetch, LOADER
 from arb.source_snapshot_manifest import digest
 
-def program_data_accounts(rpc, programs):
+PROGRAMDATA_BATCH_POLICY="FRESH_ELF_SIZE_HINT_BATCH_V1"
+PROGRAMDATA_BATCH_RAW_LIMIT=4*1024*1024
+
+
+def programdata_read_groups(addresses,size_hints):
+    """Bound expected response bytes, not the inventory or actual account sizes."""
+    if (not isinstance(addresses,list) or len(set(addresses))!=len(addresses)
+            or not isinstance(size_hints,dict)
+            or any(not isinstance(a,str) or not a for a in addresses)
+            or any(not isinstance(k,str) or type(v) is not int or not 0<v<=10*1024*1024
+                   for k,v in size_hints.items())):
+        raise ValueError("invalid program data read planning inventory")
+    groups=[];pending=[];size=0
+    for address in addresses:
+        hint=size_hints.get(address)
+        if hint is None or hint>PROGRAMDATA_BATCH_RAW_LIMIT:
+            if pending:
+                groups.append(pending);pending=[];size=0
+            groups.append([address])
+        else:
+            if pending and (size+hint>PROGRAMDATA_BATCH_RAW_LIMIT or len(pending)>=100):
+                groups.append(pending);pending=[];size=0
+            pending.append(address);size+=hint
+    if pending:
+        groups.append(pending)
+    return groups
+
+
+def _programdata_response_too_large(exc):
+    from urllib.error import HTTPError
+    from arb.rpc import RPCError
+    return ((isinstance(exc,HTTPError) and exc.code==413)
+        or (isinstance(exc,RPCError) and any(x in str(exc).lower() for x in
+            ("response too large","response size limit","response body too large","payload too large"))))
+
+
+def _programdata_bytes(account,*,executable):
+    if (not isinstance(account,dict) or account.get("owner")!=LOADER
+            or account.get("executable") is not executable):
+        raise ValueError("invalid captured upgradeable program account owner or executable flag")
+    encoded=account.get("data")
+    if not isinstance(encoded,list) or len(encoded)!=2 or encoded[1]!="base64":
+        raise ValueError("invalid captured upgradeable program account encoding")
+    raw=base64.b64decode(encoded[0],validate=True)
+    if "space" in account and (type(account["space"]) is not int or account["space"]!=len(raw)):
+        raise ValueError("captured upgradeable program data size differs")
+    if executable:
+        if len(raw)<36 or raw[:4]!=bytes([2,0,0,0]):
+            raise ValueError("invalid authenticated upgradeable executable")
+    elif not 49<=len(raw)<=10*1024*1024 or raw[:4]!=bytes([3,0,0,0]) or raw[45:49]!=b"\x7fELF":
+        raise ValueError("missing authenticated venue ELF")
+    return raw
+
+
+def program_data_accounts(rpc, programs, *, size_hints=None, read_evidence=None):
     found={}
     ordered=sorted(set(programs))
     if not ordered or len(ordered)>100:
         raise ValueError("invalid executable program inventory")
-    # Batch the small upgradeable executable pointers in one RPC. Keep the
-    # multi-megabyte ProgramData ELF reads separate to bound response size.
-    # No cached executable or ProgramData bytes are reused across fixtures.
+    if (size_hints is None)!=(read_evidence is None) or (size_hints is not None and
+            (not isinstance(size_hints,dict) or not isinstance(read_evidence,dict))):
+        raise ValueError("explicit paired program data batching arguments required")
+    # Fresh pointers and full ELF bytes for every fixture; only previous
+    # account lengths may influence grouping. No cached executable bytes.
     headers=_fetch(rpc,ordered)
+    pointers={}
     for program in ordered:
         account=headers[program]
-        raw=base64.b64decode(account["data"][0],validate=True)
-        if (account["owner"]!=LOADER or account.get("executable") is not True
-                or raw[:4]!=bytes([2,0,0,0]) or len(raw)<36):
-            raise ValueError("invalid authenticated upgradeable executable")
+        raw=_programdata_bytes(account,executable=True)
         pd_address=str(Pubkey.from_bytes(raw[4:36]))
-        pd=_fetch(rpc,[pd_address])[pd_address]
-        raw_pd=base64.b64decode(pd["data"][0],validate=True)
-        if (pd["owner"]!=LOADER or raw_pd[:4]!=bytes([3,0,0,0])
-                or raw_pd[45:49]!=bytes([127,69,76,70])):
-            raise ValueError("missing authenticated venue ELF")
+        if pd_address in pointers.values() or pd_address in ordered:
+            raise ValueError("duplicate upgradeable ProgramData pointer")
+        pointers[program]=pd_address
         found[program]=account
-        found[pd_address]=pd
+    pd_addresses=list(pointers.values())
+    if size_hints is None:
+        groups=[[a] for a in pd_addresses]
+    else:
+        groups=programdata_read_groups(pd_addresses,size_hints)
+    observed={};reads=[]
+    def read_group(keys):
+        result=_fetch(rpc,keys)
+        lengths={}
+        for address in keys:
+            raw=_programdata_bytes(result[address],executable=False)
+            lengths[address]=len(raw)
+        for address in keys:
+            found[address]=result[address]
+            observed[address]=lengths[address]
+        reads.append({"addresses":keys,"status":"FRESH_FULL_ACCOUNTS","raw_lengths":lengths})
+    for group in groups:
+        try:
+            read_group(group)
+        except (RuntimeError,OSError) as exc:
+            # A response-size rejection may split once into single reads.
+            # Do not retry account/authentication failures or throttling here.
+            if len(group)==1 or not _programdata_response_too_large(exc):
+                raise
+            reads.append({"addresses":group,"status":"RESPONSE_SIZE_REJECTED"})
+            for address in group:
+                read_group([address])
+    if set(observed)!=set(pd_addresses):
+        raise ValueError("program data fresh read inventory incomplete")
+    if size_hints is not None:
+        read_evidence.update(policy=PROGRAMDATA_BATCH_POLICY,
+            programdata_addresses=pointers,
+            prior_raw_length_hints={a:size_hints[a] for a in pd_addresses if a in size_hints},
+            planned_groups=groups,reads=reads,full_account_read_count=len(reads),
+            single_read_baseline_count=len(pd_addresses),fresh_raw_lengths=observed,
+            reused_program_bytes=False,source_program_slot_attested=False,
+            actionable=False,broadcast=False,live_execution_approved=False)
+        # Update only after every full program has authenticated.
+        size_hints.update(observed)
     return found
 
 def optional_source_accounts(rpc,addresses):

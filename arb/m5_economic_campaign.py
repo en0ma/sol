@@ -1269,9 +1269,10 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if capture_limit is not None:
         report["capture_workload_limit"]=capture_limit
     report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
+    report["programdata_read_policy"]="FRESH_ELF_SIZE_HINT_BATCH_V1"
     report["source_capture_checkpoint_interval"]=16
     capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
-    def capture_one(i,cache):
+    def capture_one(i,cache,program_sizes):
         route=routes[i]
         row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
         name=row["fixture"]
@@ -1283,27 +1284,32 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         try:
             refresh={}
             captured=capture_with_context_refresh(capture,rpc,graph,i,partial,
-                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True)
+                venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True,
+                program_size_hints=program_sizes)
             raw=partial.read_bytes()
             fixture=json.loads(raw)
             row.update(status="SOURCE_CAPTURED",source_slot=captured["source_slot"],
                 fixture_sha256=hashlib.sha256(raw).hexdigest(),
-                manifest_sha256=fixture["state_account_manifest_sha256"],source_context_refresh=refresh)
+                manifest_sha256=fixture["state_account_manifest_sha256"],source_context_refresh=refresh,
+                programdata_fresh_read_evidence=fixture["programdata_fresh_read_evidence"])
             partial.replace(root/name)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             row.update(status="SOURCE_CAPTURE_BLOCKED",error_class=type(exc).__name__,diagnostic=str(exc)[:400])
-            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh"):
+            for k in ("source_slot","fixture_sha256","manifest_sha256","source_context_refresh","programdata_fresh_read_evidence"):
                 row.pop(k,None)
         finally:
             partial.unlink(missing_ok=True)
         return row
-    from threading import Lock
+    from threading import Lock,local
     index_lock=Lock()
+    worker_program_sizes=local()
     def work(i,cache):
+        if not hasattr(worker_program_sizes,"sizes"):
+            worker_program_sizes.sizes={}
         route=routes[i]
         with index_lock:
             route["fee_conversion_path_candidates"]=index.candidates(route["start_mint"],route["legs"],diverse=True)
-        return capture_one(i,cache)
+        return capture_one(i,cache,worker_program_sizes.sizes)
     checkpoint=0
     journal=root/"economic-source-attempts.jsonl"
     with journal.open("w") as stream:
