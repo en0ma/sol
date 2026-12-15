@@ -2427,6 +2427,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 "original_route_complete":any(
                     s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in old_plan["samples"]),
                 "net_profit_verified":False,**SAFE})
+    if observed_boundary:
+        comparison_by_id={r["id"]:r for r in policy_comparisons}
+        for item in recovered:
+            item["new_complete_size_vs_v4"]=item["amount"] in comparison_by_id[item["id"]]["new_complete_amounts"]
     ranked=rank_positive(rows)
     eligible={(r["id"],r["amount"]):r for r in recovered}
     positive=[eligible[(c["id"],c["amount"])] for c in ranked if (c["id"],c["amount"]) in eligible]
@@ -2440,7 +2444,9 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         choices=[r for r in recovered if r["hops"]==h and r["id"] not in used
             and type(r["estimated_net"]) is int and r["estimated_net"]<=0]
         if choices:
-            item=min(choices,key=lambda r:(r["original_route_complete"],r["id"],abs(r["amount"]-BASE),r["amount"]))
+            item=min(choices,key=lambda r:(
+                not r["new_complete_size_vs_v4"] if observed_boundary else False,
+                r["original_route_complete"],r["id"],abs(r["amount"]-BASE),r["amount"]))
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
@@ -2622,6 +2628,13 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
     from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
     model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
         native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+    if "observed_policy_comparison" in plan:
+        comparisons=[r for r in plan["observed_policy_comparison"]["rows"] if r["id"]==selected["id"]]
+        if (len(comparisons)!=1 or comparisons[0]["fixture_sha256"]!=original["fixture_sha256"]
+                or comparisons[0]["source_slot"]!=original["source_slot"]
+                or selected.get("new_complete_size_vs_v4") is not (
+                    selected["amount"] in comparisons[0]["new_complete_amounts"])):
+            raise ValueError("DLMM observed signed control policy comparison differs")
     if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
             or model.get("campaign_native_pricing_policy")!=selected.get("campaign_native_pricing_policy")
             or model.get("source_slot")!=selected["source_slot"]
@@ -2777,6 +2790,10 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
             if plan.get("policy")==TIMESTAMP_ACTIVATION_REPLAY_POLICY else {}),
         **({k:rebuilt[k] for k in ("original_blocked_samples_by_venue","recovered_by_refinement","dlmm_blocker_counts","dlmm_blocker_observations")}
             if "recovered_by_refinement" in rebuilt else {}),
+        **({"observed_policy_comparison":rebuilt["observed_policy_comparison"],
+            "accepted_new_v5_size_controls":sum(r["selected"]["new_complete_size_vs_v4"] for r in accepted),
+            "exact_native_parity_new_v5_size_controls":sum(r["selected"]["new_complete_size_vs_v4"] for r in matched)}
+            if "observed_policy_comparison" in rebuilt else {}),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),
@@ -3457,6 +3474,12 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
                 raise ValueError("economic blocked pricing lacks explicit error")
             if "size_grid" in priced and source_size_grid(f)!=priced["size_grid"]:
                 raise ValueError("economic blocked pricing grid differs")
+            if capacity_refinement==OBSERVED_BOUNDARY_REFINEMENT_POLICY:
+                rebuilt=price_captured_route(f,original,
+                    optimize_positive=report.get("positive_peak_policy")==PEAK_REFINEMENT_POLICY,
+                    native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement)
+                if rebuilt!=priced:
+                    raise ValueError("economic blocked V5 pricing does not reproduce independently")
             continue
         grid=source_size_grid(f)
         if grid!=priced.get("size_grid"):
