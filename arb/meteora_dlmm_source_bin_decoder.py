@@ -750,8 +750,31 @@ def order_aware_size_candidates(bins,rates,*,amount_in,x_to_y,fee_on_input,bin_s
             "candidates":candidates}
 
 
+def observed_capacity_probe_seeds(boundaries,observed_inputs,*,total):
+    """Choose bounded integer probes near actual failed inputs and retained edges."""
+    from bisect import bisect_left
+    if (not isinstance(observed_inputs,list) or not 1<=len(observed_inputs)<=40
+            or any(type(n) is not int or not 0<n<2**64 for n in observed_inputs)
+            or type(total) is not int or not 0<total<2**64 or not boundaries):
+        raise ValueError("invalid observed DLMM target request")
+    edges=[int(r["cumulative_input_capacity"]) for r in boundaries]
+    if edges!=sorted(edges) or edges[0]<=0:
+        raise ValueError("invalid retained DLMM capacity edges")
+    observed=sorted(set(observed_inputs))
+    seeds=[]
+    for amount in sorted({observed[0],observed[len(observed)//2],observed[-1]}):
+        n=min(amount,total)
+        seeds.extend((n,n-1,n//2,n//4))
+        index=bisect_left(edges,n)
+        for k in (index-1,index,index+1):
+            if 0<=k<len(edges):
+                edge=min(total,edges[k])
+                seeds.extend((edge,edge-1,edge+1))
+    return list(dict.fromkeys(n for n in seeds if 0<n<=total))[:32]
+
+
 def contextual_capacity_probe_targets(bins,rates,*,x_to_y,fee_on_input,
-                                      limit_order_support,bin_step,bin_range,protocol_share):
+                                      limit_order_support,bin_step,bin_range,protocol_share,observed_inputs=None):
     """Produce measured small and large native exact-input targets from a retained walk.
 
     Use cumulative layer boundaries, not a guessed slippage fraction of a
@@ -787,6 +810,8 @@ def contextual_capacity_probe_targets(bins,rates,*,x_to_y,fee_on_input,
     for row in (rows[len(rows)//2],rows[-1]):
         edge=min(int(row["cumulative_input_capacity"]),total)
         seeds.extend((edge,edge-1))
+    if observed_inputs is not None:
+        seeds=observed_capacity_probe_seeds(rows,observed_inputs,total=total)+seeds
     enriched=[{**b,"effective_fee_rate":r["effective_fee_rate"]} for b,r in zip(bins,rates)]
     options={"model_limit_orders":True,"protocol_share":protocol_share,
              "source_bin_step":bin_step,"source_bin_range":bin_range} if limit_order_support else {}
@@ -815,12 +840,24 @@ def contextual_capacity_probe_targets(bins,rates,*,x_to_y,fee_on_input,
     targets.sort(key=lambda t:t["input"])
     # Keep endpoints plus one interior target; every target is a direct
     # quote, not a claim that all integers between them are feasible.
-    if len(targets)>3:
-        targets=[targets[0],targets[len(targets)//2],targets[-1]]
+    if observed_inputs is None:
+        if len(targets)>3:
+            targets=[targets[0],targets[len(targets)//2],targets[-1]]
+    elif len(targets)>6:
+        chosen=[]
+        for n in sorted({min(observed_inputs),max(observed_inputs),
+                         sorted(observed_inputs)[len(observed_inputs)//2]}):
+            below=[r for r in targets if r["input"]<=n]
+            closest=min(below or targets,key=lambda r:(abs(r["input"]-n),r["input"]))
+            if closest not in chosen:chosen.append(closest)
+        for r in (targets[0],targets[-1],targets[len(targets)//2],*targets):
+            if len(chosen)>=6:break
+            if r not in chosen:chosen.append(r)
+        targets=chosen
     return {**coverage,"targets":targets,"retained_window_only":True}
 
 
-def source_contextual_capacity_probe_targets(fixture,leg_index):
+def source_contextual_capacity_probe_targets(fixture,leg_index,*,observed_inputs=None):
     """Bind native target inputs to original account bytes and contextual Clock."""
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
     from arb.meteora_dlmm import decode
@@ -842,8 +879,11 @@ def source_contextual_capacity_probe_targets(fixture,leg_index):
     targets=contextual_capacity_probe_targets(bins,schedule["rates"],x_to_y=evidence["input_is_x"],
         fee_on_input=evidence["fee_on_input"],limit_order_support=evidence["limit_order_support"],
         bin_step=state["bin_step"],bin_range=(max(-443636,static["min_bin_id"]),
-            min(443636,static["max_bin_id"])),protocol_share=static["protocol_share"])
+            min(443636,static["max_bin_id"])),protocol_share=static["protocol_share"],
+        observed_inputs=observed_inputs)
     return {**evidence,"pricing_clock":clock,"targets":targets["targets"],
+        **({"observed_blocked_leg_inputs":sorted(set(observed_inputs)),
+            "target_selection_policy":"OBSERVED_RETAINED_LAYER_BOUNDARIES_V2"} if observed_inputs is not None else {}),
         "modeled_gross_input_capacity":targets["gross_input_capacity"],
         "modeled_gross_output_capacity":targets["gross_output_capacity"],
         "modeled_order_bins":targets["matching_order_bins"],

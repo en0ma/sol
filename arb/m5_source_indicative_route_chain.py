@@ -590,9 +590,10 @@ def bounded_native_prefix_target_probes(seeds,*,target,upper,measure,max_probes=
 
 
 DLMM_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_MEASURED_CAPACITY_TARGETS_V1"
+DLMM_OBSERVED_CAPACITY_POLICY="SOURCE_CLOCK_DLMM_OBSERVED_LAYER_TARGETS_V2"
 
 
-def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_policy=None):
+def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_policy=None,observed_targets=False):
     """Map captured per-leg native fill targets to bounded start-mint probes.
 
     Do not invert a price ratio or assume a monotone full route. A new
@@ -604,14 +605,14 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
     from arb.source_snapshot_manifest import verify
     verify(fixture)
     if (type(upper) is not int or not 0<=upper<2**64 or not isinstance(samples,list)
-            or not 1<=len(samples)<=24 or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
+            or type(observed_targets) is not bool or not 1<=len(samples)<=24 or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or any(fixture.get(k) is not False for k in SAFE)):
         raise ValueError("invalid DLMM route capacity refinement request")
     existing=[s["amount"] for s in samples]
     if existing!=sorted(set(existing)) or any(type(n) is not int or not 0<n<2**64 for n in existing):
         raise ValueError("invalid DLMM refinement sample grid")
     venues=fixture["route_venues"];pools=fixture["route_pool_addresses"];mints=fixture["route_mints"]
-    groups={}
+    groups={};observed_inputs={}
     for sample in samples:
         prefix=sample.get("blocked_native_prefix")
         if not isinstance(prefix,dict) or prefix.get("blocked_venue")!="meteora_dlmm":
@@ -624,8 +625,9 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
                 or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
             raise ValueError("DLMM refinement blocked sample identity differs")
         groups.setdefault(i,[]).append(sample["amount"])
+        observed_inputs.setdefault(i,[]).append(prefix["blocked_leg_input"])
     clock=contextual_pricing_clock(fixture)
-    result={"policy":DLMM_CAPACITY_REFINEMENT_POLICY,"upper_start_input":upper,
+    result={"policy":DLMM_OBSERVED_CAPACITY_POLICY if observed_targets else DLMM_CAPACITY_REFINEMENT_POLICY,"upper_start_input":upper,
         "source_slot":fixture["state_accounts_observed_slot"],
         "manifest_sha256":fixture["state_account_manifest_sha256"],"pricing_clock":clock,
         "eligible_blocked_legs":sorted(groups),"legs":[],"additional_amounts":[],
@@ -667,7 +669,8 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
     selected=set()
     for i in sorted(groups,key=lambda i:(-len(groups[i]),i))[:2]:
         try:
-            capacity=source_contextual_capacity_probe_targets(fixture,i)
+            capacity=source_contextual_capacity_probe_targets(fixture,i,
+                **({"observed_inputs":observed_inputs[i]} if observed_targets else {}))
         except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError) as exc:
             result["legs"].append({"leg_index":i,"status":"SOURCE_CAPACITY_UNAVAILABLE","error_class":type(exc).__name__})
             continue
@@ -678,11 +681,14 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
                 or any(capacity.get(k) is not False for k in (*SAFE,"protocol_exact_verified"))):
             raise ValueError("DLMM refinement source capacity identity differs")
         targets=capacity["targets"]
-        if not isinstance(targets,list) or len(targets)>3:
+        if not isinstance(targets,list) or len(targets)>(6 if observed_targets else 3):
             raise ValueError("invalid DLMM native target count")
         row={"leg_index":i,"pool":pools[i],"capacity":capacity,"searches":[],"selected_amounts":[]}
         result["legs"].append(row)
+        if observed_targets and targets and capacity.get("observed_blocked_leg_inputs")!=sorted(set(observed_inputs[i])):
+            raise ValueError("DLMM observed target source binding differs")
         for target in targets:
+            if len(row["selected_amounts"])>=3:break
             n=target.get("input")
             if (type(n) is not int or not 0<n<2**64 or type(target.get("output")) is not int
                     or target["output"]<=0 or any(target.get(k) is not False for k in SAFE)):
@@ -704,7 +710,7 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
                 observations=[o for o in search["observations"] if o["leg_input"] is not None
                     and o["start_input"] not in existing and o["start_input"] not in selected]
                 observations.sort(key=lambda o:(abs(o["leg_input"]-n),o["start_input"]))
-                candidates=[o["start_input"] for o in observations[:3]]
+                candidates=[o["start_input"] for o in observations[:(6 if observed_targets else 3)]]
             for amount in candidates:
                 if amount in existing or amount in selected:
                     continue
@@ -723,6 +729,7 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
 DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2"
 RANGE_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3"
 EXACT_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_NATIVE_INTEGER_BOUNDARY_TARGETS_V4"
+OBSERVED_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_OBSERVED_NATIVE_BOUNDARY_TARGETS_V5"
 RANGE_REASONS={
     "orca":("Orca adaptive fee source model could not fully fill",
             "Orca source arrays exhausted before exact input"),

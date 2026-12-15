@@ -227,3 +227,34 @@ class RetainedOutputCeilingTests(unittest.TestCase):
         result=retained_mm_output_ceiling(b,[{"bin_id":0,"effective_fee_rate":0}],
             x_to_y=True,fee_on_input=False,limit_order_support=False)
         self.assertEqual(result["net_output_ceiling"],"1")
+
+
+class ObservedDlmmBoundaryProbeTests(unittest.TestCase):
+    def test_observed_target_seeds_are_bounded_and_include_nearby_edges(self):
+        from arb.meteora_dlmm_source_bin_decoder import observed_capacity_probe_seeds
+        rows=[{"cumulative_input_capacity":str(n)} for n in (100,200,300)]
+        got=observed_capacity_probe_seeds(rows,[125,290,10000],total=300)
+        self.assertIn(200,got)
+        self.assertIn(290,got)
+        self.assertTrue(all(0<n<=300 for n in got))
+        self.assertEqual(len(set(got)),len(got))
+        with self.assertRaises(ValueError):
+            observed_capacity_probe_seeds(rows,[True],total=300)
+
+    def test_observed_target_forward_quote(self):
+        from arb.meteora_dlmm_source_bin_decoder import contextual_capacity_probe_targets
+        from arb.meteora_dlmm_bin_quote import Q,quote_bins
+        bins=[{"bin_id":-i,"price_q64":Q,"amount_x":0,"amount_y":1000,
+               "processed_order_remaining_amount":0,"open_order_amount":0,
+               "limit_order_ask_side":0} for i in range(4)]
+        rates=[{"bin_id":b["bin_id"],"effective_fee_rate":100000} for b in bins]
+        result=contextual_capacity_probe_targets(bins,rates,x_to_y=True,fee_on_input=True,
+            limit_order_support=False,bin_step=1,bin_range=(-100,100),protocol_share=0,
+            observed_inputs=[1700,2500,5000])
+        self.assertLessEqual(len(result["targets"]),6)
+        self.assertGreater(len(result["targets"]),3)
+        for r in result["targets"]:
+            q=quote_bins(amount_in=r["input"],swap_x_for_y=True,
+                bins=[{**b,"effective_fee_rate":100000} for b in bins],
+                total_fee_rate=0,max_bins=4,fee_on_input=True)
+            self.assertEqual(q["amount_out"],r["output"])
