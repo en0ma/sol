@@ -722,6 +722,7 @@ def source_dlmm_capacity_refinement(fixture,samples,*,upper,native_pricing_polic
 
 DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2"
 RANGE_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3"
+EXACT_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_NATIVE_INTEGER_BOUNDARY_TARGETS_V4"
 RANGE_REASONS={
     "orca":("Orca adaptive fee source model could not fully fill",
             "Orca source arrays exhausted before exact input"),
@@ -769,7 +770,7 @@ def native_dust_probe_amounts(observed,upper):
 
 
 def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=None,
-                                  range_only=False):
+                                  range_only=False,exact_boundaries=False):
     """Reprice native dust failures on the retained Clock, then the full route.
 
     CPMM's existing integer inverse model provides direct per-leg targets.
@@ -782,7 +783,7 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
     verify(fixture)
     if (type(upper) is not int or not 0<=upper<2**64
             or not isinstance(samples,list) or not 1<=len(samples)<=40
-            or type(range_only) is not bool
+            or type(range_only) is not bool or type(exact_boundaries) is not bool
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or any(fixture.get(k) is not False for k in SAFE)):
         raise ValueError("invalid native dust refinement request")
@@ -811,7 +812,8 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
             raise ValueError("native dust blocked sample source identity differs")
         groups.setdefault(i,[]).append((sample["amount"],prefix["blocked_leg_input"]))
     clock=contextual_pricing_clock(fixture)
-    result={"policy":RANGE_CAPACITY_REFINEMENT_POLICY if range_only else DUST_CAPACITY_REFINEMENT_POLICY,
+    result={"policy":(EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundaries else
+        RANGE_CAPACITY_REFINEMENT_POLICY if range_only else DUST_CAPACITY_REFINEMENT_POLICY),
         "source_slot":slot,"manifest_sha256":manifest,
         "pricing_clock":clock,"upper_start_input":upper,"eligible_blocked_legs":sorted(groups),
         "legs":[],"additional_amounts":[],"interpolated_prices_used":False,
@@ -911,10 +913,53 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
                     raise ValueError("native CPMM dust boundary identity differs")
                 row["cpmm_boundaries"]=boundaries
                 proposed.update(boundaries["candidate_amounts"])
+        boundary_candidates=[]
+        if exact_boundaries and not range_only and venue=="raydium_amm_v4":
+            from arb.raydium_amm_v4_fixture_quote import source_amm_v4_output_boundaries
+            try:
+                boundaries=source_amm_v4_output_boundaries(fixture,leg_index=i,
+                    targets=(1,16,128),maximum_input=leg_upper)
+            except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                boundaries=None
+            if boundaries is not None:
+                if (boundaries["pool"]!=pools[i] or boundaries["source_slot"]!=slot
+                        or boundaries["manifest_sha256"]!=manifest or boundaries["leg_index"]!=i
+                        or boundaries["input_mint"]!=mints[i] or boundaries["output_mint"]!=mints[i+1]
+                        or any(boundaries.get(k) is not False for k in (*SAFE,"protocol_exact_verified","net_profit_verified"))):
+                    raise ValueError("native AMM v4 dust boundary identity differs")
+                row["amm_v4_boundaries"]=boundaries
+                boundary_candidates.extend(boundaries["candidate_amounts"])
+        if exact_boundaries and range_only and venue=="meteora_damm_v2":
+            from arb.meteora_damm_v2 import source_directional_range_capacity
+            try:
+                boundary=source_directional_range_capacity(fixture,i)
+            except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                boundary=None
+            if boundary is not None:
+                if (boundary["pool"]!=pools[i] or boundary["source_slot"]!=slot
+                        or boundary["manifest_sha256"]!=manifest or boundary["leg_index"]!=i
+                        or boundary["input_mint"]!=mints[i] or boundary["output_mint"]!=mints[i+1]
+                        or any(boundary.get(k) is not False for k in (*SAFE,"protocol_exact_verified"))):
+                    raise ValueError("native DAMM range boundary identity differs")
+                row["damm_range_boundary"]=boundary
+                cap=int(boundary["gross_output_capacity"])
+                edge=int(boundary["fee_excluded_boundary_input_rounded_up"])
+                if cap==0:
+                    # The captured concentrated curve has zero gross output;
+                    # no positive SDK quote can exist at this source price.
+                    row["zero_gross_range_output"]=True
+                    continue
+                # These are merely probes, not gross-input capacity. Fee mode
+                # and activation remain the pinned SDK's responsibility.
+                boundary_candidates.extend(n for n in (edge-1,edge,edge//2,edge//4,edge+1)
+                    if 0<n<=leg_upper)
+        if boundary_candidates:
+            remainder=proposed_order if range_only else sorted(proposed)
+            proposed_order=list(dict.fromkeys(boundary_candidates+remainder))
         # At most three actual positive per-leg measurements, sampled in
         # ascending integer order. No assumed minimum or exact executable size.
         targets=[]
-        for amount in (proposed_order if range_only else sorted(proposed)):
+        for amount in (proposed_order if proposed_order is not None else sorted(proposed)):
             if type(amount) is not int or not 0<amount<=leg_upper:
                 raise ValueError("invalid native dust target input")
             try:

@@ -70,3 +70,48 @@ def quote_from_fixture(fixture,*,pool,input_mint,amount_in,observed_unix):
             native["fee_rounding_output_interval_base_units"],
         "signed_swap_accuracy_verified":False,
         "source_rpc_provenance_independently_attested":False,**SAFE}
+
+
+def source_amm_v4_output_boundaries(fixture,*,leg_index,targets,maximum_input):
+    """Derive dust thresholds only from retained native fee and effective reserves."""
+    from arb.raydium_amm_v4_fee_state import minimum_input_for_native_output
+    from arb.source_snapshot_manifest import verify
+    verify(fixture)
+    venues=fixture["route_venues"];pools=fixture["route_pool_addresses"];mints=fixture["route_mints"]
+    if (fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL"
+            or any(fixture.get(k) is not False for k in SAFE)
+            or type(leg_index) is not int or not 0<=leg_index<len(venues)
+            or venues[leg_index]!="raydium_amm_v4" or len(pools)!=len(venues)
+            or len(mints)!=len(pools)+1 or type(maximum_input) is not int
+            or not 0<maximum_input<2**64 or not isinstance(targets,(tuple,list))
+            or not 1<=len(targets)<=16 or any(type(n) is not int or not 0<n<2**64 for n in targets)):
+        raise ValueError("invalid AMM v4 source output boundary request")
+    pool=pools[leg_index]
+    rows=[r for r in derive_v4(fixture)["pricing"] if r["address"]==pool]
+    if len(rows)!=1:
+        raise ValueError("AMM v4 inverse source pool absent")
+    row=rows[0]
+    if (set(row["mints"])!={mints[leg_index],mints[leg_index+1]}
+            or row["slot"]!=fixture["state_accounts_observed_slot"]
+            or any(row.get(k) is not True for k in ("market_accounts_authenticated",
+                "effective_reserves_authenticated","native_fraction_fee_authenticated"))):
+        raise ValueError("AMM v4 inverse source reserves or fee not authenticated")
+    boundaries=[]
+    for target in sorted(set(targets)):
+        boundary=minimum_input_for_native_output(row["effective_reserves_base_units"],row["mints"],
+            mints[leg_index],target,row["native_fee_numerator"],row["native_fee_denominator"])
+        if boundary is None or boundary["minimum_input"]>maximum_input:
+            continue
+        direct=quote_native_fraction(row["effective_reserves_base_units"],row["mints"],
+            mints[leg_index],boundary["minimum_input"],row["native_fee_numerator"],row["native_fee_denominator"])
+        if direct["protocol_fee_ceiling_amount_out"]!=boundary["output_at_boundary"]:
+            raise ValueError("AMM v4 inverse boundary differs from forward native quote")
+        boundaries.append(boundary)
+    return {"status":"SOURCE_AMM_V4_NATIVE_OUTPUT_BOUNDARIES_ONLY","pool":pool,
+        "leg_index":leg_index,"input_mint":mints[leg_index],"output_mint":mints[leg_index+1],
+        "source_slot":row["slot"],"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "effective_reserves_base_units":row["effective_reserves_base_units"],
+        "fee_fraction":[row["native_fee_numerator"],row["native_fee_denominator"]],
+        "maximum_input":maximum_input,"boundaries":boundaries,
+        "candidate_amounts":sorted({r["minimum_input"] for r in boundaries}),
+        "protocol_exact_verified":False,"net_profit_verified":False,**SAFE}

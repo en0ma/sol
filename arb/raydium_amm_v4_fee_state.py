@@ -88,3 +88,36 @@ def derive_v4(fixture):
           "native_fraction_fee_authenticated":True,**reserve})
     return {"status":"AMM_V4_ACCOUNT_DERIVED_INDICATIVE_PRICING",
         "pricing":results,"signed_quote_parity_verified":False,**SAFE}
+
+
+def minimum_input_for_native_output(reserves,mints,input_mint,target,numerator,denominator):
+    """Invert the existing ceil-fee constant-product exact-input model.
+
+    floor(x*(den-num)/den) is the actual net input after rounded fee.
+    Two integer ceilings give the first gross amount reaching a target.
+    This is an indicative native model, not a signed execution guarantee.
+    """
+    if (not isinstance(reserves,list) or len(reserves)!=2
+            or any(type(r) is not int or not 0<r<2**64 for r in reserves)
+            or not isinstance(mints,list) or len(mints)!=2 or len(set(mints))!=2
+            or input_mint not in mints or type(target) is not int or target<=0
+            or type(numerator) is not int or type(denominator) is not int
+            or not 0<numerator<denominator<2**64):
+        raise ValueError("invalid AMM v4 inverse native quote state")
+    i=mints.index(input_mint)
+    rin,rout=reserves[i],reserves[1-i]
+    if target>=rout:
+        return None
+    net=(target*rin+rout-target-1)//(rout-target)
+    gross=(net*denominator+denominator-numerator-1)//(denominator-numerator)
+    if not 0<gross<2**64:
+        return None
+    def forward(n):
+        effective=n-(n*numerator+denominator-1)//denominator
+        return rout*effective//(rin+effective)
+    if forward(gross)<target or forward(gross-1)>=target:
+        raise ValueError("AMM v4 inverse integer boundary inconsistent")
+    return {"target_output":target,"minimum_input":gross,"output_at_boundary":forward(gross),
+            "output_before_boundary":forward(gross-1),
+            "net_curve_input":gross-(gross*numerator+denominator-1)//denominator,
+            "protocol_exact_verified":False,**SAFE}

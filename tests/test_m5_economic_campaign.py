@@ -1182,3 +1182,27 @@ class RetainedPositiveArtifactPinTests(unittest.TestCase):
             path.write_bytes(b'{"amount":3163}')
             with self.assertRaisesRegex(ValueError,"digest differs"):
                 read_pinned_json(path,digest)
+
+
+class AmmV4NativeBoundaryTests(unittest.TestCase):
+    def test_inverse_matches_ceil_fee_exhaustive(self):
+        from arb.raydium_amm_v4_fee_state import minimum_input_for_native_output
+        for reserves in ([11,73],[73,11],[17,17]):
+            for mint in ("A","B"):
+                i=["A","B"].index(mint)
+                for numerator,denominator in ((1,1000),(3,17),(9,10)):
+                    for target in (1,2,5):
+                        boundary=minimum_input_for_native_output(reserves,["A","B"],mint,target,numerator,denominator)
+                        n=boundary["minimum_input"]
+                        forward=lambda x:reserves[1-i]*(x-x*numerator//denominator-(x*numerator%denominator!=0))//(
+                            reserves[i]+x-x*numerator//denominator-(x*numerator%denominator!=0))
+                        self.assertGreaterEqual(forward(n),target)
+                        self.assertLess(forward(n-1),target)
+                        self.assertEqual(boundary["output_at_boundary"],forward(n))
+                        self.assertFalse(boundary["protocol_exact_verified"])
+    def test_unreachable_target_or_overflow(self):
+        from arb.raydium_amm_v4_fee_state import minimum_input_for_native_output
+        self.assertIsNone(minimum_input_for_native_output([1,2],["A","B"],"A",2,1,1000))
+        self.assertIsNone(minimum_input_for_native_output([2**64-1,2],["A","B"],"A",1,1,2))
+        with self.assertRaises(ValueError):
+            minimum_input_for_native_output([1,2],["A","B"],"A",True,1,1000)
