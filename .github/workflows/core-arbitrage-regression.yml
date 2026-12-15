@@ -60,6 +60,7 @@ jobs:
             test_m5_pumpswap_native_fee_rounding_scenarios.py \
             test_m5_directional_cache_provenance.py \
             test_m5_directional_source_capture.py \
+            test_whirlpool_preflight.py \
             test_adaptive_n_leg_cpi.py \
             test_orca_multitick_quote.py \
             test_m5_signed_start_mint_economics.py \

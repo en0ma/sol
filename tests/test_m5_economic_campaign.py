@@ -1206,3 +1206,75 @@ class AmmV4NativeBoundaryTests(unittest.TestCase):
         self.assertIsNone(minimum_input_for_native_output([2**64-1,2],["A","B"],"A",1,1,2))
         with self.assertRaises(ValueError):
             minimum_input_for_native_output([1,2],["A","B"],"A",True,1,1000)
+
+
+class EconomicRefinementPolicyDispatchTests(unittest.TestCase):
+    def test_all_policy_versions_dispatch_real_shared_sizing_entry(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import economic_size_plan,economic_refinement_phases
+        from arb.m5_source_indicative_route_chain import (
+            DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,
+            EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+        policies=[
+            (False,False,False,False,False,False),
+            (True,True,False,False,False,False),
+            (DUST_CAPACITY_REFINEMENT_POLICY,True,True,False,False,False),
+            (RANGE_CAPACITY_REFINEMENT_POLICY,True,True,True,False,False),
+            (EXACT_BOUNDARY_REFINEMENT_POLICY,True,True,True,True,False),
+            (OBSERVED_BOUNDARY_REFINEMENT_POLICY,True,True,True,True,True)]
+        plan=row("EC-00000","A",-2)["size_plan"]
+        grid={"amounts":plan["grid"],"additional_size_bound_base_units":max(plan["grid"])}
+        empty={"eligible_blocked_legs":[],"additional_amounts":[]}
+        f={}
+        for policy,dlmm,dust,ranges,exact,observed in policies:
+            with self.subTest(policy=policy):
+                self.assertEqual(economic_refinement_phases(policy),
+                    {"dlmm":dlmm,"dust":dust,"range":ranges,"exact_boundaries":exact,"observed_dlmm":observed})
+                with patch("arb.m5_source_indicative_route_chain.primary_economic_size_plan",return_value=plan) as native,patch(
+                    "arb.m5_source_indicative_route_chain.source_dlmm_capacity_refinement",return_value=empty) as cap,patch(
+                    "arb.m5_source_indicative_route_chain.source_native_dust_refinement",return_value=empty) as boundary:
+                    actual,meta=economic_size_plan(f,grid,capacity_refinement=policy)
+                    self.assertEqual(actual,plan)
+                    self.assertIsNone(meta)
+                    native.assert_called_once()
+                    self.assertEqual(cap.call_count,int(dlmm))
+                    if dlmm:
+                        self.assertEqual(cap.call_args.kwargs.get("observed_targets",False),observed)
+                    self.assertEqual(boundary.call_count,int(dust)+int(ranges))
+                    for i,call in enumerate(boundary.call_args_list):
+                        self.assertEqual(call.kwargs.get("range_only",False),i==1)
+                        self.assertEqual(call.kwargs.get("exact_boundaries",False),exact)
+        for invalid in (None,0,1,[],{}, "V6"):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                economic_refinement_phases(invalid)
+
+    def test_refinement_reopens_original_control_and_retains_extra_measured_grid(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import economic_size_plan,validate_refined_grid
+        from arb.m5_source_indicative_route_chain import (
+            OBSERVED_BOUNDARY_REFINEMENT_POLICY,DLMM_OBSERVED_CAPACITY_POLICY)
+        original=row("EC-00000","A",-2)
+        plan=original["size_plan"];bound=max(plan["grid"])
+        amount=next(n for n in range(1,100) if n not in plan["grid"])
+        grid={"amounts":plan["grid"],"additional_size_bound_base_units":bound}
+        extra={**plan["samples"][0],"amount":amount,"output":amount,"gross":0,"estimated_net":-2}
+        refined={**plan,"grid":sorted([BASE,amount]),"samples":sorted(
+            [next(x for x in plan["samples"] if x["amount"]==BASE),extra],key=lambda x:x["amount"])}
+        capacity={"policy":DLMM_OBSERVED_CAPACITY_POLICY,"source_slot":original["source_slot"],
+            "manifest_sha256":original["manifest_sha256"],"pricing_clock":plan["pricing_clock"],
+            "upper_start_input":bound,"eligible_blocked_legs":[0],"additional_amounts":[amount],
+            "legs":[{"selected_amounts":[{"amount":amount}]}],"interpolated_prices_used":False,
+            "net_profit_verified":False,**SAFE}
+        empty={"eligible_blocked_legs":[],"additional_amounts":[]}
+        with patch("arb.m5_source_indicative_route_chain.primary_economic_size_plan",side_effect=[plan,refined]),patch(
+            "arb.m5_source_indicative_route_chain.source_dlmm_capacity_refinement",return_value=capacity),patch(
+            "arb.m5_source_indicative_route_chain.source_native_dust_refinement",return_value=empty):
+            merged,meta=economic_size_plan({},grid,capacity_refinement=OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+        self.assertEqual(merged["grid"],sorted([*plan["grid"],amount]))
+        self.assertEqual(validate_refined_grid({**original,"size_plan":merged,"size_grid":grid,
+            "size_refinement":meta},plan["grid"]),merged["grid"])
+        tampered=deepcopy(meta)
+        tampered["dlmm_capacity_refinement"]["additional_amounts"]=[amount+1]
+        with self.assertRaises(ValueError):
+            validate_refined_grid({**original,"size_plan":merged,"size_grid":grid,
+                "size_refinement":tampered},plan["grid"])

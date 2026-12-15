@@ -323,13 +323,35 @@ def merge_economic_sample_plans(base,refined):
         "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
 
 
+def economic_refinement_phases(policy):
+    """Resolve the immutable policy before entering any native pricing phase.
+
+    Keep historical behavior: True means the original DLMM-only policy,
+    False means no native capacity refinement. Strings select explicit
+    versioned extensions; integers, unknown policies and null are rejected.
+    """
+    from arb.m5_source_indicative_route_chain import (
+        DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,
+        EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+    if type(policy) is bool:
+        return {"dlmm":policy,"dust":False,"range":False,
+                "exact_boundaries":False,"observed_dlmm":False}
+    if type(policy) is not str or policy not in (DUST_CAPACITY_REFINEMENT_POLICY,
+            RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,
+            OBSERVED_BOUNDARY_REFINEMENT_POLICY):
+        raise ValueError("explicit economic refinement policies required")
+    return {"dlmm":True,"dust":True,
+            "range":policy!=DUST_CAPACITY_REFINEMENT_POLICY,
+            "exact_boundaries":policy in (EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY),
+            "observed_dlmm":policy==OBSERVED_BOUNDARY_REFINEMENT_POLICY}
+
+
 def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
                        capacity_refinement=False):
     """Reuse only decoded source rows; all amounts still use native models."""
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
-    if (type(optimize_positive) is not bool or (type(capacity_refinement) is not bool
-            and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY))):
+    if type(optimize_positive) is not bool:
         raise ValueError("explicit economic refinement policies required")
+    economic_refinement_phases(capacity_refinement)
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
     with fixture_decode_scope(fixture):
         return _economic_size_plan(fixture,grid,optimize_positive=optimize_positive,
@@ -339,6 +361,7 @@ def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_pol
 def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
                         capacity_refinement=False):
     from arb.m5_source_indicative_route_chain import primary_economic_size_plan,FRESH_PUMP_FLAT_NATIVE_POLICY
+    phases=economic_refinement_phases(capacity_refinement)
     if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY):
         raise ValueError("unknown economic native pricing policy")
     options={"native_pricing_policy":native_pricing_policy} if native_pricing_policy is not None else {}
@@ -351,11 +374,11 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
         refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*extras}),
             retain_blocked_prefix=True,**options)
         plan=merge_economic_sample_plans(plan,refined)
-    if capacity_refinement:
+    if phases["dlmm"]:
         from arb.m5_source_indicative_route_chain import source_dlmm_capacity_refinement
         capacity=source_dlmm_capacity_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
-            **({"observed_targets":True} if capacity_refinement==OBSERVED_BOUNDARY_REFINEMENT_POLICY else {}))
+            **({"observed_targets":True} if phases["observed_dlmm"] else {}))
         amounts=capacity["additional_amounts"]
         if capacity["eligible_blocked_legs"]:
             meta["dlmm_capacity_refinement"]=capacity
@@ -363,23 +386,22 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
             refined=primary_economic_size_plan(fixture,amount_in=BASE,amounts=sorted({BASE,*amounts}),
                 retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
-    if capacity_refinement in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY):
+    if phases["dust"]:
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         dust=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
-            **({"exact_boundaries":True} if capacity_refinement in (EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY) else {}))
+            **({"exact_boundaries":True} if phases["exact_boundaries"] else {}))
         if dust["eligible_blocked_legs"]:
             meta["native_dust_refinement"]=dust
         if dust["additional_amounts"]:
             refined=primary_economic_size_plan(fixture,amount_in=BASE,
                 amounts=sorted({BASE,*dust["additional_amounts"]}),retain_blocked_prefix=True,**options)
             plan=merge_economic_sample_plans(plan,refined)
-    if capacity_refinement in (RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY):
+    if phases["range"]:
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         ranges=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
-            range_only=True,**({"exact_boundaries":True} if capacity_refinement in (EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY) else {}))
+            range_only=True,**({"exact_boundaries":True} if phases["exact_boundaries"] else {}))
         if ranges["eligible_blocked_legs"]:
             meta["native_range_refinement"]=ranges
         if ranges["additional_amounts"]:
