@@ -1327,3 +1327,19 @@ class DownstreamBoundaryTests(unittest.TestCase):
         from arb.m5_source_indicative_route_chain import DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
         self.assertEqual(economic_refinement_phases(DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY),
             {"dlmm":True,"dust":True,"range":True,"exact_boundaries":True,"observed_dlmm":True})
+
+
+class RetainedPositiveBaselineTests(unittest.TestCase):
+    def test_later_positive_source_is_distinct_and_digest_pinned(self):
+        from arb.m5_retained_positive_replay import retained_positive_baseline,DEC15_RUN,DEC15_LATER_RUN
+        a=retained_positive_baseline(DEC15_RUN);b=retained_positive_baseline(DEC15_LATER_RUN)
+        self.assertEqual(a["output"],b["output"])
+        self.assertEqual(a["gross"],b["gross"])
+        self.assertEqual(a["net"]-b["net"],b["fee"]-a["fee"])
+        self.assertGreater(b["source_slot"],a["source_slot"])
+        self.assertNotEqual(a["fixture_sha256"],b["fixture_sha256"])
+        self.assertNotEqual(a["manifest_sha256"],b["manifest_sha256"])
+        a["digests"].clear()
+        self.assertEqual(len(retained_positive_baseline(DEC15_RUN)["digests"]),4)
+        for invalid in (True,"49576845841",1):
+            with self.assertRaises(ValueError):retained_positive_baseline(invalid)
