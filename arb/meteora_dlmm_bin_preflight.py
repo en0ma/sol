@@ -239,9 +239,11 @@ def _authenticated_bitmap_array(pool,index,address,account):
             "authenticated":True,"byte_length":len(raw)}
 
 
-def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
+def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8,linked_oracle=None):
     require_loopback_rpc(rpc)
     ext=bitmap_extension_pda(pool)
+    if linked_oracle is not None:
+        Pubkey.from_string(linked_oracle)
     def read_plan():
         response=call(rpc,"getMultipleAccounts",[[pool,ext],
             {"encoding":"base64","commitment":"confirmed"}])
@@ -249,25 +251,34 @@ def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
         if not isinstance(values,list) or len(values)!=2:
             raise ValueError("incomplete DLMM pool/bitmap source read")
         accounts={pool:values[0]}
+        if linked_oracle is not None and decode(_source_account_bytes(values[0],"bitmap pool"))["oracle"]!=linked_oracle:
+            raise ValueError("DLMM linked oracle changed during bitmap preflight")
         if values[1] is not None:
             accounts[ext]=values[1]
         return initialized_bitmap_path(pool,accounts,input_is_x=input_is_x,max_arrays=max_arrays)
     def read_arrays(plan):
         indexes=plan["initialized_indexes"]
         addresses=[bin_array_pda(pool,i) for i in indexes]
-        response=call(rpc,"getMultipleAccounts",[addresses,
+        keys=addresses if linked_oracle is None else [*addresses,linked_oracle]
+        if len(set(keys))!=len(keys):
+            raise ValueError("DLMM oracle aliases bin array")
+        response=call(rpc,"getMultipleAccounts",[keys,
             {"encoding":"base64","commitment":"confirmed"}])
         values=response.get("value");slot=response.get("context",{}).get("slot")
-        if (not isinstance(values,list) or len(values)!=len(addresses)
+        if (not isinstance(values,list) or len(values)!=len(keys)
                 or type(slot) is not int or slot<0):
             raise ValueError("incomplete DLMM initialized array source read")
+        oracle_proof=None
+        if linked_oracle is not None:
+            oracle_proof=authenticate_pool_oracle_account(linked_oracle,values[-1])
+            values=values[:-1]
         # Malformed present accounts never trigger recovery.
         for i,a,v in zip(indexes,addresses,values):
             if v is not None:
                 _authenticated_bitmap_array(pool,i,a,v)
-        return addresses,values,slot
+        return addresses,values,slot,oracle_proof
     plan=read_plan()
-    addresses,values,slot=read_arrays(plan)
+    addresses,values,slot,oracle_proof=read_arrays(plan)
     if any(v is None for v in values):
         # A set bitmap bit followed by a null PDA can be a race, not proof
         # of emptiness. Only a changed authenticated plan permits one retry.
@@ -275,7 +286,7 @@ def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
         if refreshed==plan:
             raise ValueError("DLMM initialized bitmap array missing with unchanged path")
         plan=refreshed
-        addresses,values,slot=read_arrays(plan)
+        addresses,values,slot,oracle_proof=read_arrays(plan)
         if any(v is None for v in values):
             raise ValueError("DLMM initialized bitmap array missing after path refresh")
     indexes=plan["initialized_indexes"]
@@ -283,6 +294,7 @@ def inspect_initialized_bitmap_path(rpc,pool,*,input_is_x,max_arrays=8):
                   for i,a,v in zip(indexes,addresses,values)]
     return {**plan,"pool":pool,"source_context_slot":slot,
             "bin_arrays":addresses,"observations":observations,
+            **({"batched_oracle_observation":oracle_proof} if oracle_proof is not None else {}),
             "source_authenticated":True,"executable_liquidity_or_quote_verified":False,
             "actionable":False,"broadcast":False,"live_execution_approved":False}
 
@@ -306,6 +318,15 @@ def verify_initialized_bitmap_snapshot(pool,source,accounts):
                   for i,a in zip(indexes,addresses)]
     if source.get("bin_arrays")!=addresses or source.get("observations")!=observations:
         raise ValueError("DLMM initialized array source evidence mismatch")
+    if "batched_oracle_observation" in source:
+        state=decode(_source_account_bytes(accounts.get(pool),"bitmap pool"))
+        oracle=state["oracle"]
+        prior=source["batched_oracle_observation"]
+        if not isinstance(prior,dict) or prior.get("oracle")!=oracle or prior.get("authenticated") is not True:
+            raise ValueError("DLMM linked oracle changed across source snapshot")
+        # The observation index may advance naturally between preflight
+        # and capture. Reauthenticate the complete current account.
+        authenticate_pool_oracle_account(oracle,accounts.get(oracle))
     return True
 
 
@@ -433,15 +454,15 @@ def verify_directional_bin_snapshot(pool,source,accounts):
     return True
 
 
-def verify_pool_oracle(rpc, oracle):
-    """Authenticate the oracle account linked by an on-chain DLMM LbPair."""
-    require_loopback_rpc(rpc)
+def authenticate_pool_oracle_account(oracle,info):
+    """Authenticate oracle bytes from a retained or fresh account read."""
     Pubkey.from_string(oracle)
-    info=call(rpc,"getAccountInfo",[
-        oracle,{"encoding":"base64","commitment":"confirmed"}])["value"]
-    if not info or info.get("owner")!=PROGRAM or info.get("executable"):
+    if not isinstance(info,dict) or info.get("owner")!=PROGRAM or info.get("executable") is not False:
         raise ValueError("DLMM oracle missing or owner mismatch")
-    raw=base64.b64decode(info["data"][0],validate=True)
+    encoded=info.get("data")
+    if not isinstance(encoded,list) or len(encoded)!=2 or encoded[1]!="base64":
+        raise ValueError("DLMM oracle encoding mismatch")
+    raw=base64.b64decode(encoded[0],validate=True)
     if len(raw)<32 or raw[:8]!=ORACLE_DISC:
         raise ValueError("DLMM oracle discriminator/size mismatch")
     idx=int.from_bytes(raw[8:16],"little")
@@ -453,6 +474,15 @@ def verify_pool_oracle(rpc, oracle):
             "account_size_bytes":len(raw),
             "observation_index":idx,"active_observation_size":active_size,
             "observation_capacity":length}
+
+def verify_pool_oracle(rpc,oracle):
+    """Authenticate the oracle account linked by an on-chain DLMM LbPair."""
+    require_loopback_rpc(rpc)
+    Pubkey.from_string(oracle)
+    info=call(rpc,"getAccountInfo",[
+        oracle,{"encoding":"base64","commitment":"confirmed"}])["value"]
+    return authenticate_pool_oracle_account(oracle,info)
+
 
 def check_active_bin_array(rpc,pool):
     require_loopback_rpc(rpc)

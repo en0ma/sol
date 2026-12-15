@@ -31,6 +31,8 @@ def source_direction_cache_key(graph,leg):
 CACHE_CONTEXT_DRIFT=frozenset((
     "DLMM active bin shifted across source snapshot",
     "DLMM initialized bitmap path changed across source snapshot",
+    "DLMM linked oracle changed across source snapshot",
+    "DLMM linked oracle changed during bitmap preflight",
     "DLMM contextual bin array path diverged from preflight",
     "CLMM contextual directional traversal changed",
     "CLMM contextual extension traversal changed",

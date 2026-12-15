@@ -449,7 +449,8 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                 if bitmap_dlmm:
                     from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
                     source_direction=inspect_initialized_bitmap_path(
-                        rpc,pool,input_is_x=mints[0]==state["token_x_mint"])
+                        rpc,pool,input_is_x=mints[0]==state["token_x_mint"],
+                        **({"linked_oracle":state["oracle"]} if reuse_authenticated_header else {}))
                     if source_direction["active_bin_array_index"]!=active:
                         raise ValueError("DLMM active index shifted during bitmap preflight")
                 else:
@@ -476,7 +477,9 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                     directional_fallback_status="AUTHENTICATED_LEGACY_THREE_ARRAYS",
                     signed_simulation_verified=False)
             else:
-                oracle_proof=verify_pool_oracle(rpc,state["oracle"])
+                oracle_proof=source_direction.get("batched_oracle_observation")
+                if oracle_proof is None:
+                    oracle_proof=verify_pool_oracle(rpc,state["oracle"])
                 bins=source_direction["bin_arrays"]
                 preflight={"status":("DIRECTIONAL_SOURCE_BITMAP_PATH_AUTHENTICATED" if bitmap_dlmm
                                     else "DIRECTIONAL_SOURCE_ACTIVE_ARRAY_AUTHENTICATED"),

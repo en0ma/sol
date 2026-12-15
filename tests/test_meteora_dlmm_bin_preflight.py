@@ -59,3 +59,40 @@ class BitmapExtensionSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"parent"):
             contextual_bitmap_extension(pool,{address:{**record,
                 "data":[base64.b64encode(raw).decode(),"base64"]}})
+
+
+class DlmmOracleAccountTests(unittest.TestCase):
+    def test_authenticated_oracle_bytes_and_bounds(self):
+        import base64
+        from arb.meteora_dlmm_bin_preflight import authenticate_pool_oracle_account,ORACLE_DISC
+        oracle=str(Pubkey.new_unique())
+        raw=ORACLE_DISC+(2).to_bytes(8,"little")+(3).to_bytes(8,"little")+(4).to_bytes(8,"little")
+        account={"owner":PROGRAM,"executable":False,"data":[base64.b64encode(raw).decode(),"base64"]}
+        got=authenticate_pool_oracle_account(oracle,account)
+        self.assertEqual(got["observation_index"],2)
+        self.assertEqual(got["observation_capacity"],4)
+        for bad in (None,{**account,"owner":"wrong"},{**account,"executable":True},
+                    {**account,"data":[base64.b64encode(raw).decode(),"jsonParsed"]},
+                    {**account,"data":[base64.b64encode(raw[:24]+bytes(8)).decode(),"base64"]}):
+            with self.assertRaises(ValueError):
+                authenticate_pool_oracle_account(oracle,bad)
+    def test_bitmap_oracle_is_read_with_arrays_not_separately(self):
+        from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path,bitmap_extension_pda,bin_array_pda
+        pool=str(Pubkey.new_unique());oracle=str(Pubkey.new_unique())
+        array=bin_array_pda(pool,0);ext=bitmap_extension_pda(pool)
+        plan={"initialized_indexes":[0],"active_bin_array_index":0}
+        calls=[]
+        def rpc(rpc,method,params):
+            calls.append((method,params[0]))
+            if params[0]==[pool,ext]:return {"value":[{},None]}
+            return {"value":[{},{}],"context":{"slot":42}}
+        proof={"oracle":oracle,"authenticated":True}
+        with patch("arb.meteora_dlmm_bin_preflight.call",side_effect=rpc),patch(
+                "arb.meteora_dlmm_bin_preflight._source_account_bytes",return_value=b"pool"),patch(
+                "arb.meteora_dlmm_bin_preflight.decode",return_value={"oracle":oracle}),patch(
+                "arb.meteora_dlmm_bin_preflight.initialized_bitmap_path",return_value=plan),patch(
+                "arb.meteora_dlmm_bin_preflight._authenticated_bitmap_array",return_value={"pda":array}),patch(
+                "arb.meteora_dlmm_bin_preflight.authenticate_pool_oracle_account",return_value=proof):
+            got=inspect_initialized_bitmap_path("http://127.0.0.1:8899",pool,input_is_x=True,linked_oracle=oracle)
+        self.assertEqual(calls,[("getMultipleAccounts",[pool,ext]),("getMultipleAccounts",[array,oracle])])
+        self.assertEqual(got["batched_oracle_observation"],proof)
