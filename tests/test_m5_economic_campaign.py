@@ -1223,6 +1223,8 @@ class EconomicRefinementPolicyDispatchTests(unittest.TestCase):
             (EXACT_BOUNDARY_REFINEMENT_POLICY,True,True,True,True,False),
             (OBSERVED_BOUNDARY_REFINEMENT_POLICY,True,True,True,True,True)]
         plan=row("EC-00000","A",-2)["size_plan"]
+        for sample in plan["samples"]:
+            sample.update(output=sample["amount"],gross=0,estimated_net=-2)
         grid={"amounts":plan["grid"],"additional_size_bound_base_units":max(plan["grid"])}
         empty={"eligible_blocked_legs":[],"additional_amounts":[]}
         f={}
@@ -1255,6 +1257,8 @@ class EconomicRefinementPolicyDispatchTests(unittest.TestCase):
             OBSERVED_BOUNDARY_REFINEMENT_POLICY,DLMM_OBSERVED_CAPACITY_POLICY)
         original=row("EC-00000","A",-2)
         plan=original["size_plan"];bound=max(plan["grid"])
+        for sample in plan["samples"]:
+            sample.update(output=sample["amount"],gross=0,estimated_net=-2)
         amount=next(n for n in range(1,100) if n not in plan["grid"])
         grid={"amounts":plan["grid"],"additional_size_bound_base_units":bound}
         extra={**plan["samples"][0],"amount":amount,"output":amount,"gross":0,"estimated_net":-2}
@@ -1278,3 +1282,27 @@ class EconomicRefinementPolicyDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_refined_grid({**original,"size_plan":merged,"size_grid":grid,
                 "size_refinement":tampered},plan["grid"])
+
+
+class NativeRefinementComparisonTests(unittest.TestCase):
+    def test_policy_comparison_distinguishes_replaced_sizes_and_new_coverage(self):
+        from arb.m5_economic_campaign import compare_native_refinement_grids
+        base=row("EC-00000","A",-2)["size_plan"]
+        old=deepcopy(base);new=deepcopy(base)
+        def extra(plan,amount):
+            sample={**plan["samples"][0],"amount":amount,"output":amount-1,"gross":-1,
+                "estimated_net":-3}
+            plan["samples"]=sorted([*plan["samples"],sample],key=lambda r:r["amount"])
+            plan["grid"]=[r["amount"] for r in plan["samples"]]
+        extra(old,100);extra(new,200)
+        comparison=compare_native_refinement_grids(old,new)
+        self.assertEqual(comparison["new_complete_amounts"],[200])
+        self.assertEqual(comparison["legacy_only_complete_amounts"],[100])
+        self.assertEqual(comparison["shared_samples"],len(base["samples"]))
+        self.assertTrue(comparison["legacy_route_complete"])
+        self.assertTrue(comparison["observed_route_complete"])
+        changed=deepcopy(new)
+        changed["samples"][1]["output"]+=1
+        with self.assertRaises(ValueError):compare_native_refinement_grids(old,changed)
+        changed=deepcopy(new);changed["source_slot"]+=1
+        with self.assertRaises(ValueError):compare_native_refinement_grids(old,changed)

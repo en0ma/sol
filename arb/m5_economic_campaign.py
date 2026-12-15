@@ -2259,6 +2259,43 @@ def archived_capacity_inputs(source_directory,results_directory,audit_directory,
     return originals,report,prior,digests
 
 
+def compare_native_refinement_grids(legacy,observed):
+    """Compare two actual complete grids for the same retained source state.
+
+    A V5 target can replace, rather than add to, a V4 target. Report both
+    directions so a recovered sample against an older campaign cannot be
+    mislabeled an improvement over the immediately preceding policy.
+    """
+    if any(legacy.get(k)!=observed.get(k) for k in ("source_slot","manifest_sha256",
+            "start_mint","pricing_clock","requested_input","native_pricing_policy",*SAFE)):
+        raise ValueError("native refinement comparison source identity differs")
+    def samples(plan):
+        rows=plan["samples"]
+        amounts=[r["amount"] for r in rows]
+        if amounts!=sorted(set(amounts)) or plan["grid"]!=amounts:
+            raise ValueError("native refinement comparison grid differs")
+        for row in rows:
+            if (type(row["amount"]) is not int or row["amount"]<=0
+                    or any(row.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+                raise ValueError("native refinement comparison sample identity differs")
+        return {r["amount"]:r for r in rows}
+    old=samples(legacy);new=samples(observed)
+    shared=old.keys()&new.keys()
+    if any(old[n]!=new[n] for n in shared):
+        raise ValueError("native refinement comparison changed a shared source quote")
+    complete=lambda r:r["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+    old_complete={n for n,r in old.items() if complete(r)}
+    new_complete={n for n,r in new.items() if complete(r)}
+    return {"shared_samples":len(shared),"legacy_samples":len(old),"observed_samples":len(new),
+        "legacy_complete_samples":len(old_complete),"observed_complete_samples":len(new_complete),
+        "new_complete_amounts":sorted(new_complete-old_complete),
+        "legacy_only_complete_amounts":sorted(old_complete-new_complete),
+        "legacy_route_complete":bool(old_complete),"observed_route_complete":bool(new_complete),
+        "legacy_best_positive":best_positive_sample(list(old.values())),
+        "observed_best_positive":best_positive_sample(list(new.values())),
+        "net_profit_verified":False,**SAFE}
+
+
 def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN,
                                 extended_range=False,exact_boundary=False,observed_boundary=False):
     """Replay only archived DLMM-blocked rows, retaining original grid coverage.
@@ -2285,6 +2322,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     blocked_by_venue=defaultdict(int)
     dlmm_blockers=defaultdict(int)
     dlmm_observations=[]
+    policy_comparisons=[]
     for old in report["pricing_rows"]:
         old_plan=old.get("size_plan")
         def eligible(sample):
@@ -2346,6 +2384,11 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
                 RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
                 DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True))
+        if observed_boundary:
+            legacy_plan,_=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
+                capacity_refinement=EXACT_BOUNDARY_REFINEMENT_POLICY)
+            policy_comparisons.append({"id":original["id"],"fixture_sha256":original["fixture_sha256"],
+                "source_slot":original["source_slot"],**compare_native_refinement_grids(legacy_plan,plan)})
         old_by_size={s["amount"]:s for s in old_plan["samples"]}
         for sample in plan["samples"]:
             if sample["amount"] in old_by_size and sample!=old_by_size[sample["amount"]]:
@@ -2412,6 +2455,15 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 for key in (("dlmm_capacity_refinement",) if observed_boundary else
                             ("native_dust_refinement","native_range_refinement") if exact_boundary else
                             ("dlmm_capacity_refinement","native_range_refinement"))}} if extended_range or exact_boundary or observed_boundary else {}),
+        **({"observed_policy_comparison":{"legacy_policy":EXACT_BOUNDARY_REFINEMENT_POLICY,
+            "compared_routes":len(policy_comparisons),
+            "new_complete_samples_vs_v4":sum(len(r["new_complete_amounts"]) for r in policy_comparisons),
+            "legacy_only_complete_samples":sum(len(r["legacy_only_complete_amounts"]) for r in policy_comparisons),
+            "newly_priced_routes_vs_v4":sum(r["observed_route_complete"] and not r["legacy_route_complete"]
+                for r in policy_comparisons),
+            "lost_complete_routes_vs_v4":sum(r["legacy_route_complete"] and not r["observed_route_complete"]
+                for r in policy_comparisons),
+            "rows":policy_comparisons,"net_profit_verified":False,**SAFE}} if observed_boundary else {}),
         "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
         "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
         "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
