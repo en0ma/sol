@@ -1,0 +1,79 @@
+name: M5 Economic Queue Terminal Coverage Audit
+on:
+  workflow_call:
+    inputs:
+      baseline_run:
+        type: string
+        default: ""
+      queue_artifact:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  terminal-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.queue_artifact }}
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/base-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/base-audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/base-primary
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m5-economic-continuation-evidence-*
+          path: ${{ runner.temp }}/windows
+        continue-on-error: true
+      - name: Rebuild complete economic candidate coverage and fail closed on remaining debt
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_continuation import rebuild_terminal_queue_coverage,read_json
+          from arb.m5_economic_campaign import _write
+          root=Path(os.environ["RUNNER_TEMP"])
+          primary=read_json(root/"base-primary/three-hop-inventory.json")["routes"]
+          if primary!=read_json(root/"queue/three-hop-inventory.json")["routes"]:
+              raise ValueError("terminal primary exclusion identity differs")
+          report=rebuild_terminal_queue_coverage(root/"queue/economic-source-inventory.json",
+              root/"base-results/economic-offline-report.json",root/"base-audit/economic-independent-audit.json",
+              primary,root/"windows")
+          _write(root/"economic-queue-terminal-coverage.json",report)
+          summary={k:v for k,v in report.items() if k not in ("packet_signatures","capture_failure_counts",
+              "pricing_blocked_sample_counts","positive_candidates_by_start_mint","windows")}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as stream:
+              stream.write("## Economic queue terminal coverage\n\n"+json.dumps(summary,indent=2)+"\n")
+          if not report["coverage_complete"]:
+              raise RuntimeError("economic candidate queue remains incomplete: "+str(report["unattempted_candidates"]))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/economic-queue-terminal-coverage.json
+          if-no-files-found: error

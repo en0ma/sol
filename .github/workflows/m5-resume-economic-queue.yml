@@ -86,3 +86,11 @@ jobs:
       max_routes: 900
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  terminal-coverage:
+    needs: [resume, resume-2, resume-3, resume-4]
+    if: ${{ always() && github.event_name == 'push' }}
+    uses: ./.github/workflows/m5-economic-queue-final-audit.yml
+    with:
+      baseline_run: "49576845841"
+      queue_artifact: m5-economic-continuation-inputs-1

@@ -149,3 +149,34 @@ class HistoricalQueueArtifactTests(unittest.TestCase):
             primary.write_text(json.dumps({"routes":[]},indent=2))
             with self.assertRaisesRegex(ValueError,"independent original"):
                 reopen_historical_queue(src,root/"legacy",primary,root/"bad")
+
+
+class TerminalQueueCoverageTests(unittest.TestCase):
+    def test_terminal_rebuild_reports_remaining_then_reconciles_full_queue(self):
+        from arb.m5_economic_continuation import rebuild_terminal_queue_coverage
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);base=source([route(i) for i in range(5)],1)
+            baseline=artifact_set(root/"base",base)
+            progress=initial_progress(*baseline,[])
+            windows=root/"windows";windows.mkdir()
+            report=rebuild_terminal_queue_coverage(*baseline,[],windows)
+            self.assertFalse(report["coverage_complete"])
+            self.assertEqual(report["next_unattempted_candidate_id"],"EC-00001")
+            self.assertEqual(report["unattempted_candidates"],4)
+            for n in (1,2):
+                window=plan_window(base,progress,base_sha256=raw_digest(baseline[0]),max_routes=2)
+                part=windows/("m5-economic-continuation-evidence-%d"%n)
+                local=artifact_set(part,source(window["candidate_routes"],2,window=window))
+                progress=advance_progress(baseline[0],progress,*local,[],max_routes=2)
+                (part/"progress.json").write_text(json.dumps(progress))
+            report=rebuild_terminal_queue_coverage(*baseline,[],windows)
+            self.assertTrue(report["coverage_complete"])
+            self.assertEqual(report["attempted_candidates"],5)
+            self.assertEqual(report["source_capture_blocked"],2)
+            self.assertEqual(report["coverage_by_hops"]["2"]["unattempted"],0)
+            self.assertIsNone(report["next_unattempted_candidate_id"])
+            first=windows/"m5-economic-continuation-evidence-1"/"progress.json"
+            forged=json.loads(first.read_bytes());forged["unattempted_candidates"]=0
+            first.write_text(json.dumps(forged))
+            with self.assertRaisesRegex(ValueError,"checkpoint differs"):
+                rebuild_terminal_queue_coverage(*baseline,[],windows)

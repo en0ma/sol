@@ -159,7 +159,7 @@ jobs:
           print({k:report[k] for k in ("candidate_count","source_captured","unattempted_candidates","capture_elapsed_seconds","stop_reason")})
           PY
       - uses: actions/upload-artifact@v4
-        if: steps.plan.outputs.has_work == 'true'
+        if: steps.plan.outcome == 'success'
         with:
           name: m5-economic-continuation-inputs-${{ inputs.window }}
           path: ${{ runner.temp }}/queue/
@@ -345,3 +345,16 @@ jobs:
           name: m5-economic-continuation-independent-audit-${{ inputs.window }}
           path: ${{ runner.temp }}/window-results/economic-independent-audit.json
           if-no-files-found: error
+      - name: Preserve compact evidence for terminal queue reconstruction
+        run: |
+          mkdir -p "$RUNNER_TEMP/window-evidence"
+          cp "$RUNNER_TEMP/window-source/economic-source-inventory.json" "$RUNNER_TEMP/window-evidence/"
+          cp "$RUNNER_TEMP/window-results/economic-offline-report.json" "$RUNNER_TEMP/window-evidence/"
+          cp "$RUNNER_TEMP/window-results/economic-independent-audit.json" "$RUNNER_TEMP/window-evidence/"
+          cp "$RUNNER_TEMP/window-results/progress.json" "$RUNNER_TEMP/window-evidence/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-economic-continuation-evidence-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-evidence/
+          if-no-files-found: error
+          overwrite: true

@@ -361,3 +361,125 @@ def advance_progress(base_path,previous,source_path,report_path,audit_path,prima
         "attempts":rows,"packet_signatures":sorted(prior|packets),
         **progress_counts(rows,base["candidate_count"])}
     return validate_progress(base,progress,base_sha256=base_sha)
+
+
+FINAL_COVERAGE_POLICY="REBUILT_ECONOMIC_QUEUE_TERMINAL_COVERAGE_V1"
+
+
+def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_rows,windows_directory):
+    """Rebuild the cursor from the original and every compact independently audited window.
+
+    Individual window auditors re-open the full source fixtures and signed
+    receipts. This terminal audit rebinds their exact manifests and reports,
+    not a fresh simulation or another independent SVM. Partial coverage is
+    a durable output, never a successful queue exhaustion claim.
+    """
+    base=read_json(base_path)
+    progress=initial_progress(base_path,report_path,audit_path,primary_rows)
+    root=Path(windows_directory)
+    prefix="m5-economic-continuation-evidence-"
+    entries={}
+    if root.exists():
+        for path in root.iterdir():
+            suffix=path.name.removeprefix(prefix)
+            if (not path.is_dir() or not path.name.startswith(prefix)
+                    or not suffix.isdigit() or str(int(suffix))!=suffix or int(suffix)<1):
+                raise ValueError("terminal economic window artifact name differs")
+            entries[int(suffix)]=path
+    if sorted(entries)!=list(range(1,len(entries)+1)):
+        raise ValueError("terminal economic window artifacts contain a missing checkpoint")
+    windows=[]
+    batches=[(base,read_json(report_path),read_json(audit_path),0)]
+    for n,path in sorted(entries.items()):
+        expected={"economic-source-inventory.json","economic-offline-report.json",
+            "economic-independent-audit.json","progress.json"}
+        if {p.name for p in path.iterdir()}!=expected:
+            raise ValueError("terminal economic window artifact inventory differs")
+        src=path/"economic-source-inventory.json";report=path/"economic-offline-report.json"
+        audit=path/"economic-independent-audit.json";source=read_json(src)
+        window=source["continuation_window"]
+        start=window["start_offset"];stop=window["stop_offset"]
+        if start!=progress["next_candidate_offset"]:
+            raise ValueError("terminal economic continuation window starts at wrong cursor")
+        rebuilt=advance_progress(base_path,progress,src,report,audit,primary_rows,max_routes=stop-start)
+        if rebuilt!=read_json(path/"progress.json") or rebuilt["completed_windows"]!=n:
+            raise ValueError("terminal economic checkpoint differs from independently audited artifacts")
+        progress=rebuilt
+        windows.append({"window":n,**rebuilt["last_window"],
+            "remaining":progress["unattempted_candidates"],"progress_sha256":canonical_digest(progress)})
+        batches.append((source,read_json(report),read_json(audit),start))
+    from collections import Counter,defaultdict
+    by_hop={str(h):{"candidates":0,"attempted":0,"captured":0,"capture_blocked":0,
+        "pricing_attempted":0,"complete_model":0,"costed_model":0,"positive_model":0,
+        "signed_attempted":0,"independently_accepted":0} for h in range(2,7)}
+    for row in base["candidate_routes"]:by_hop[str(row["hops"])]["candidates"]+=1
+    for row,attempt in zip(base["candidate_routes"],progress["attempts"]):
+        count=by_hop[str(row["hops"])]
+        count["attempted"]+=1
+        count["captured"]+=int(attempt["status"]=="SOURCE_CAPTURED")
+        count["capture_blocked"]+=int(attempt["status"]=="SOURCE_CAPTURE_BLOCKED")
+        for key in ("pricing_attempted","complete_model","costed_model","positive_model",
+                    "signed_attempted","independently_accepted"):
+            count[key]+=int(attempt[key])
+    for count in by_hop.values():
+        count["unattempted"]=count["candidates"]-count["attempted"]
+        count["unpriced"]=count["captured"]-count["complete_model"]
+    capture_failures=Counter();pricing_failures=Counter();signing_outcomes=Counter()
+    positives=defaultdict(list)
+    for source,report,audit,start in batches:
+        originals={r["id"]:r for r in source["routes"]}
+        signed={r["id"]:r for r in report["attempts"]}
+        accepted={r["id"]:r for r in audit["accepted"]}
+        for row in source["routes"]:
+            if row["status"]=="SOURCE_CAPTURE_BLOCKED":
+                capture_failures[(row.get("error_class","UNSPECIFIED"),row.get("diagnostic","UNSPECIFIED"))]+=1
+        for row in report["pricing_rows"]:
+            plan=row.get("size_plan")
+            if plan is None:
+                pricing_failures[("PRICING_ERROR",row.get("pricing_error_class","UNSPECIFIED"))]+=1
+            else:
+                for sample in plan["samples"]:
+                    if sample["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY":
+                        blocker=sample.get("blocked_native_prefix") or {}
+                        pricing_failures[(blocker.get("blocked_venue","UNATTRIBUTED"),
+                            blocker.get("native_reason",sample["status"]))]+=1
+        for attempt in signed.values():signing_outcomes[attempt["status"]]+=1
+        for candidate in report["ranked_positive"]:
+            rid=candidate["id"];original=originals[rid];global_id="EC-%05d"%(start+int(rid[3:]))
+            receipt=accepted.get(rid)
+            positives[candidate["start_mint"]].append({"id":global_id,
+                "window_local_id":rid,"source_slot":original["source_slot"],
+                "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
+                "amount":candidate["amount"],"modeled_net":candidate["modeled_net"],
+                "signed_status":signed.get(rid,{}).get("status","NOT_ATTEMPTED"),
+                "independently_accepted":receipt is not None,
+                "signed_estimated_net":receipt["economics"].get("estimated_net_delta_start_mint_base_units")
+                    if receipt is not None else None,
+                "receipt_sha256":receipt.get("receipt_sha256") if receipt else None,
+                "net_profit_verified":False,**SAFE})
+    groups=[{"start_mint":mint,"ranked":sorted(rows,key=lambda r:(-r["modeled_net"],r["id"]))}
+        for mint,rows in sorted(positives.items())]
+    if (sum(capture_failures.values())!=progress["source_capture_blocked"]
+            or sum(signing_outcomes.values())!=progress["signed_attempted"]
+            or sum(len(g["ranked"]) for g in groups)!=progress["positive_model"]):
+        raise ValueError("terminal economic outcome population differs")
+    complete=(progress["all_sampled_candidates_attempted"]
+        and progress["all_captured_candidates_pricing_attempted"]
+        and progress["all_positive_candidates_signed_attempted"])
+    return {"status":"ECONOMIC_QUEUE_ATTEMPT_COVERAGE_COMPLETE" if complete else "ECONOMIC_QUEUE_ATTEMPT_COVERAGE_INCOMPLETE",
+        "policy":FINAL_COVERAGE_POLICY,"coverage_complete":complete,
+        "parent_source_inventory_sha256":progress["parent_source_inventory_sha256"],
+        "parent_candidate_inventory_sha256":progress["parent_candidate_inventory_sha256"],
+        "candidate_count":progress["candidate_count"],"completed_windows":progress["completed_windows"],
+        **progress_counts(progress["attempts"],progress["candidate_count"]),
+        "coverage_by_hops":by_hop,"windows":windows,
+        "capture_failure_counts":[{"error_class":k[0],"diagnostic":k[1],"count":v}
+            for k,v in sorted(capture_failures.items())],
+        "pricing_blocked_sample_counts":[{"venue":k[0],"reason":k[1],"count":v}
+            for k,v in sorted(pricing_failures.items())],
+        "signing_outcome_counts":dict(sorted(signing_outcomes.items())),
+        "positive_candidates_by_start_mint":groups,"distinct_audited_packets":len(progress["packet_signatures"]),
+        "packet_signatures":progress["packet_signatures"],"progress_sha256":canonical_digest(progress),
+        "next_unattempted_candidate_id":None if complete else "EC-%05d"%progress["next_candidate_offset"],
+        "cycle_search_exhaustive":False,"same_bank_or_continuous_profitability_verified":False,
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}

@@ -11,6 +11,7 @@ on:
       - "arb/m5_economic_campaign.py"
       - "arb/m5_economic_continuation.py"
       - ".github/workflows/m5-economic-continuation-window.yml"
+      - ".github/workflows/m5-economic-queue-final-audit.yml"
       - "arb/m5_fee_conversion_paths.py"
       - "arb/m5_fee_conversion_source.py"
       - "arb/m5_fee_conversion_audit.py"
@@ -1100,3 +1101,10 @@ jobs:
       max_routes: 900
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  economic-terminal-coverage:
+    needs: [economic-independent-audit, economic-continuation-1, economic-continuation-2, economic-continuation-3, economic-continuation-4]
+    if: ${{ always() && needs.economic-independent-audit.result == 'success' }}
+    uses: ./.github/workflows/m5-economic-queue-final-audit.yml
+    with:
+      queue_artifact: m5-economic-candidate-queue
