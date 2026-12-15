@@ -658,3 +658,25 @@ class FeeConversionRuntimeAvailabilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"non-authenticated"):
                 signed_net_economics(SignedStartMintEconomicsTests().receipt(),
                     start_mint="RAY",source_slot=42,fixture=fixture,observed_unix=100)
+
+
+class PriorityBoundaryResearchTests(unittest.TestCase):
+    def test_measured_integer_transition_without_global_threshold_claim(self):
+        from arb.m5_signed_start_mint_economics import priority_transition_probes,SAFE
+        def measure(rate):
+            return {"micro_lamports_per_cu":rate,"modeled_net":31-rate,**SAFE}
+        got=priority_transition_probes([measure(0),measure(100)],measure=measure,max_probes=16)
+        self.assertEqual(got["highest_measured_positive_rate"],30)
+        self.assertEqual(got["observed_sign_transitions"],
+            [{"lower_rate":30,"upper_rate":31,"lower_modeled_net":1,"upper_modeled_net":0}])
+        self.assertFalse(got["global_break_even_verified"])
+        self.assertFalse(got["monotonicity_assumed"])
+    def test_unknown_middle_never_becomes_zero_or_bound(self):
+        from arb.m5_signed_start_mint_economics import priority_transition_probes,SAFE
+        def measure(rate):
+            return {"micro_lamports_per_cu":rate,"modeled_net":None if rate==50 else 25-rate,**SAFE}
+        got=priority_transition_probes([measure(0),measure(100)],measure=measure,max_probes=8)
+        self.assertEqual(got["new_measured_rates"],[50])
+        self.assertEqual(got["unknown_conversion_count"],1)
+        self.assertEqual(got["observed_sign_transitions"],[])
+        self.assertFalse(got["global_break_even_verified"])

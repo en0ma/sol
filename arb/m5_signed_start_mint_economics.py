@@ -600,6 +600,111 @@ def signed_priority_fee_sensitivity(fixture,receipt,core,*,native_pricing_policy
     return result
 
 
+PRIORITY_BOUNDARY_POLICY="BOUNDED_MEASURED_PRIORITY_FEE_TRANSITION_V1"
+
+
+def priority_transition_probes(observations,*,measure,max_probes=16):
+    """Measure integer priority-rate neighborhoods, never infer a global limit.
+
+    Unknown conversions remain explicit holes. Search adjacent observations
+    with opposite positive/nonpositive signs; no monotonicity assumption.
+    """
+    if type(max_probes) is not int or not 1<=max_probes<=32 or not callable(measure):
+        raise ValueError("invalid priority boundary workload")
+    rows={}
+    def add(row):
+        rate=row.get("micro_lamports_per_cu");net=row.get("modeled_net")
+        if (type(rate) is not int or not 0<=rate<=1000000 or rate in rows
+                or (net is not None and type(net) is not int)
+                or any(row.get(k) is not False for k in SAFE)):
+            raise ValueError("invalid measured priority observation")
+        rows[rate]=row
+    for row in observations:add(row)
+    if not rows:raise ValueError("priority observations required")
+    seeds=sorted(rows)
+    new=[]
+    for _ in range(max_probes):
+        rates=sorted(rows)
+        transitions=[]
+        for lo,hi in zip(rates,rates[1:]):
+            a,b=rows[lo]["modeled_net"],rows[hi]["modeled_net"]
+            if a is None or b is None or (a>0)==(b>0) or hi-lo<=1:
+                continue
+            transitions.append((hi-lo,lo,hi))
+        if not transitions:break
+        _,lo,hi=max(transitions,key=lambda x:(x[0],-x[1]))
+        rate=(lo+hi)//2
+        measured=measure(rate)
+        if not isinstance(measured,dict) or measured.get("micro_lamports_per_cu")!=rate:
+            raise ValueError("priority boundary measured rate differs")
+        add(measured);new.append(rate)
+    ordered=[rows[r] for r in sorted(rows)]
+    positive=[r for r in ordered if type(r["modeled_net"]) is int and r["modeled_net"]>0]
+    transitions=[]
+    for a,b in zip(ordered,ordered[1:]):
+        x,y=a["modeled_net"],b["modeled_net"]
+        if x is not None and y is not None and (x>0)!=(y>0):
+            transitions.append({"lower_rate":a["micro_lamports_per_cu"],"upper_rate":b["micro_lamports_per_cu"],
+                "lower_modeled_net":x,"upper_modeled_net":y})
+    return {"policy":PRIORITY_BOUNDARY_POLICY,"seed_rates":seeds,"new_measured_rates":new,
+        "observations":ordered,"observed_sign_transitions":transitions,
+        "highest_measured_positive_rate":positive[-1]["micro_lamports_per_cu"] if positive else None,
+        "unknown_conversion_count":sum(r["modeled_net"] is None for r in ordered),
+        "global_break_even_verified":False,"monotonicity_assumed":False,
+        "net_profit_verified":False,**SAFE}
+
+
+def source_priority_transition_research(fixture,sensitivity,*,native_pricing_policy=None):
+    """Reprice additional exact integer fees on the signed source observation."""
+    from arb.source_snapshot_manifest import verify
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.fixture_quote_execution_pipeline import fixture_decode_scope
+    verify(fixture)
+    slot=fixture["state_accounts_observed_slot"];mint=fixture["route_mints"][0]
+    clock=contextual_pricing_clock(fixture)
+    limit=sensitivity.get("hypothetical_compute_limit")
+    base=sensitivity.get("base_message_estimate_lamports")
+    gross=sensitivity.get("signed_gross")
+    if (sensitivity.get("status")!="SIGNED_PRIORITY_FEE_SENSITIVITY_RESEARCH_ONLY"
+            or sensitivity.get("source_slot")!=slot or sensitivity.get("start_mint")!=mint
+            or sensitivity.get("manifest_sha256")!=fixture["state_account_manifest_sha256"]
+            or clock is None or sensitivity.get("pricing_clock")!=clock
+            or type(limit) is not int or not 0<limit<=1400000
+            or type(base) is not int or not 0<base<2**64
+            or type(gross) is not int or not -2**64<gross<2**64
+            or any(sensitivity.get(k) is not False for k in (*SAFE,"net_profit_verified"))):
+        raise ValueError("priority transition source identity differs")
+    def measure(rate):
+        priority=(limit*rate+999999)//1000000
+        total=base+priority
+        cost=proof=None;reason="hypothetical total fee exceeds u64"
+        if total<2**64:
+            if mint==WSOL:
+                cost=total;reason="native WSOL valuation"
+            else:
+                cost,proof,reason=campaign_source_native_fee_conversion(fixture,start_mint=mint,
+                    source_slot=slot,fee_lamports=total,observed_unix=clock["clock"]["unix_timestamp"],
+                    native_pricing_policy=native_pricing_policy)
+        if cost is not None and (type(cost) is not int or not 0<cost<2**64):
+            raise ValueError("invalid priority boundary valuation")
+        if cost is not None and mint!=WSOL and (not isinstance(proof,dict)
+                or proof.get("source_fee_lamports")!=total or proof.get("modeled_start_mint_fee_units")!=cost
+                or proof.get("source_slot")!=slot or any(proof.get(k) is not False for k in SAFE)):
+            raise ValueError("priority boundary fee conversion identity differs")
+        return {"micro_lamports_per_cu":rate,"hypothetical_priority_fee_lamports":priority,
+            "total_estimated_fee_lamports":total,"modeled_fee_start_mint":cost,
+            "modeled_net":gross-cost if cost is not None else None,"conversion":proof,"cost_reason":reason,**SAFE}
+    with fixture_decode_scope(fixture):
+        seeds=[measure(rate) for rate in PRIORITY_SENSITIVITY_MICROLAMPORTS]
+        if seeds!=sensitivity["scenarios"]:
+            raise ValueError("priority boundary initial scenarios differ from signed sensitivity")
+        refined=priority_transition_probes(seeds,measure=measure)
+    return {**refined,"source_slot":slot,"manifest_sha256":fixture["state_account_manifest_sha256"],
+        "start_mint":mint,"signed_gross":gross,"hypothetical_compute_limit":limit,
+        "base_message_estimate_lamports":base,"priority_cost_paid_verified":False,
+        "account_funding_included":False,"fee_acquisition_cost_verified":False}
+
+
 def compact_primary_economic_evidence(entry):
     """Export independently checked gross/cost evidence without large traces."""
     audit=entry["audit"]
