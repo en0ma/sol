@@ -1160,6 +1160,11 @@ def validate_candidate_manifest(source, primary_rows=None):
             or source.get("candidate_count")!=len(canonical)):
         raise ValueError("economic candidate inventory digest or identity mismatch")
     search=source.get("search",{})
+    if "continuation_window" in source:
+        from arb.m5_economic_continuation import validate_window_manifest,CONTINUATION_ORDER
+        validate_window_manifest(source["continuation_window"],canonical)
+        if search.get("capture_order")!=CONTINUATION_ORDER:
+            raise ValueError("economic continuation capture order differs")
     lengths=search.get("per_length",{})
     if set(lengths)!={str(h) for h in range(2,7)} or any(
             type(lengths[str(h)].get("routes")) is not int or
@@ -1236,7 +1241,7 @@ def pricing_coverage(captured,rows):
 
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
-            capture_limit=None,on_captured=None,shadow_rotation_offset=None):
+            capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1244,8 +1249,11 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     from arb.opportunity_graph import cycles
     from arb.pumpswap_local_simulation import local_rpc_only
     local_rpc_only(rpc)
-    if type(seconds) is not int or not 60 <= seconds <= 1800:
+    maximum_seconds=7200 if continuation_window is not None else 1800
+    if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
+    if continuation_window is not None and (capture_limit is not None or on_captured is not None or shadow_rotation_offset is not None):
+        raise ValueError("continuation window has its own explicit route partition")
     if type(workers) is not int or not 1<=workers<=4:
         raise ValueError("invalid economic source worker count")
     if capture_limit is not None and (type(capture_limit) is not int or capture_limit<1):
@@ -1280,8 +1288,13 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     _,_,lengths = topology(pools)
     root = Path(directory); root.mkdir(parents=True,exist_ok=True)
     start = time.monotonic(); deadline = start+seconds
-    routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
-        anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
+    if continuation_window is None:
+        routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
+            anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
+    else:
+        from arb.m5_economic_continuation import validate_window_pool_topology,window_search_metadata
+        routes=validate_window_pool_topology(continuation_window,pools,primary_rows)
+        search_report=window_search_metadata(continuation_window,primary_rows)
     if shadow_rotation_offset is not None:
         routes,rotation=rotate_shadow_candidates(routes,shadow_rotation_offset)
         search_report["shadow_capture_rotation"]=rotation
@@ -1296,6 +1309,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if continuation_window is not None:
+        report["continuation_window"]=continuation_window
     if capture_limit is not None:
         report["capture_workload_limit"]=capture_limit
     report["capture_schedule"]="BOUNDED_ROLLING_WINDOW_WORKER_LOCAL_PREFLIGHT_V2"
@@ -3282,7 +3297,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     local_rpc_only(rpc)
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE") != "1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("economic campaign requires isolated offline fork")
-    if any(type(n) is not int or not 1 <= n <= 1800 for n in (pricing_seconds,signing_seconds)):
+    if any(type(n) is not int or not 1 <= n <= 3600 for n in (pricing_seconds,signing_seconds)):
         raise ValueError("invalid economic offline runtime budgets")
     root = Path(directory)
     raw = (root/"economic-source-inventory.json").read_bytes()
@@ -3425,7 +3440,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
     from arb.m5_signed_start_mint_economics import signed_net_economics
     from arb.next_ten_fork_pool_probe import contextual_pricing_clock
-    if type(audit_seconds) is not int or not 1<=audit_seconds<=1800:
+    if type(audit_seconds) is not int or not 1<=audit_seconds<=3600:
         raise ValueError("invalid economic independent audit budget")
     root=Path(directory)
     results=Path(results_directory) if results_directory is not None else root
