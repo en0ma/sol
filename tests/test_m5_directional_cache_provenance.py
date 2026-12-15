@@ -231,3 +231,23 @@ class SharedDirectionPreflightTests(unittest.TestCase):
         self.assertEqual(a.acquire(self.key,lambda:self.value(44))[0]["slot"],44)
         self.assertEqual(a.evidence()["blocked_loads"],1)
         self.assertEqual(a.evidence()["refresh_count"],1)
+
+
+    def test_journal_reuse_requires_fresh_origin_and_fixture_slot_matches(self):
+        from arb.m5_shared_direction_preflight import audit_shared_preflight_rows,audit_fixture_preflight_binding
+        a,b=self.shared.session(),self.shared.session()
+        a.acquire(self.key,self.value);b.acquire(self.key,self.value)
+        leg={"venue":"orca","pool":"p","input":"A","output":"B"}
+        rows=[{"legs":[leg],"shared_direction_preflight_evidence":x.evidence(),
+            "source_context_refresh":{"fresh_capture_succeeded":False}} for x in (a,b)]
+        summary=audit_shared_preflight_rows(rows)
+        self.assertEqual(summary["fresh_loads"],1)
+        self.assertEqual(summary["shared_reuses"],1)
+        self.assertTrue(audit_fixture_preflight_binding(rows[1],{"leg_evidence_by_index":[
+            {"venue":"orca","pool":"p","source_slot":42}]}))
+        with self.assertRaises(ValueError):
+            audit_fixture_preflight_binding(rows[1],{"leg_evidence_by_index":[
+                {"venue":"orca","pool":"p","source_slot":43}]})
+        with self.assertRaisesRegex(ValueError,"fresh origin"):audit_shared_preflight_rows(rows[1:])
+        rows[1]["shared_direction_preflight_evidence"]["shared_reuses"]=2
+        with self.assertRaisesRegex(ValueError,"totals"):audit_shared_preflight_rows(rows)

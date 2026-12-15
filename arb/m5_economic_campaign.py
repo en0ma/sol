@@ -1241,7 +1241,8 @@ def pricing_coverage(captured,rows):
 
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
-            capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None):
+            capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
+            shared_direction_preflight=False):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1249,6 +1250,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     from arb.opportunity_graph import cycles
     from arb.pumpswap_local_simulation import local_rpc_only
     local_rpc_only(rpc)
+    if type(shared_direction_preflight) is not bool or (shared_direction_preflight and workers<2):
+        raise ValueError("shared preflight requires explicit parallel capture")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1309,6 +1312,11 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    shared_cache=None
+    if shared_direction_preflight:
+        from arb.m5_shared_direction_preflight import SharedDirectionalPreflight,POLICY
+        shared_cache=SharedDirectionalPreflight()
+        report["shared_direction_preflight_policy"]=POLICY
     if continuation_window is not None:
         report["continuation_window"]=continuation_window
     if capture_limit is not None:
@@ -1318,6 +1326,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     report["source_capture_checkpoint_interval"]=16
     capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
     def capture_one(i,cache,program_sizes):
+        if shared_cache is not None:
+            cache=shared_cache.session()
         route=routes[i]
         row={**candidate_rows[i],"status":"SOURCE_CAPTURE_BLOCKED"}
         name=row["fixture"]
@@ -1344,6 +1354,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
                 row.pop(k,None)
         finally:
             partial.unlink(missing_ok=True)
+            if shared_cache is not None:
+                if row["status"]!="SOURCE_CAPTURED":cache.discard_used()
+                row["shared_direction_preflight_evidence"]=cache.evidence()
         return row
     from threading import Lock,local
     index_lock=Lock()
@@ -1374,6 +1387,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
                 capture_inventory_checkpoint(root,report,completed=False,elapsed=time.monotonic()-start)
                 checkpoint=len(report["routes"])
     report["capture_journal_sha256"]=hashlib.sha256(journal.read_bytes()).hexdigest()
+    if shared_cache is not None:
+        from arb.m5_shared_direction_preflight import audit_shared_preflight_rows
+        report["shared_direction_preflight_summary"]=audit_shared_preflight_rows(report["routes"])
     validate_candidate_manifest(report,primary_rows)
     verify_capture_journal(root,report)
     capture_inventory_checkpoint(root,report,completed=True,elapsed=time.monotonic()-start)
@@ -1442,6 +1458,9 @@ def _fixture(root, row, *, historical=False):
     if f.get("programdata_fresh_read_evidence") is not None:
         from arb.next_ten_pair_fixture_export import audit_programdata_fresh_reads
         audit_programdata_fresh_reads(f)
+    if row.get("shared_direction_preflight_evidence") is not None:
+        from arb.m5_shared_direction_preflight import audit_fixture_preflight_binding
+        audit_fixture_preflight_binding(row,f)
     if historical:
         audit_historical_fee_partition(f)
     else:
@@ -1483,9 +1502,21 @@ def verify_capture_journal(root,source):
     actual={p.name for p in root.glob("economic-source-*.json") if p.name!="economic-source-inventory.json"}
     if actual!=expected or any(root.glob(".economic-source-*.partial")):
         raise ValueError("economic capture fixture inventory differs")
-    return {"status":"ECONOMIC_CAPTURE_JOURNAL_RECHECKED",
+    result={"status":"ECONOMIC_CAPTURE_JOURNAL_RECHECKED",
         "journal_sha256":claimed,"attempts":len(lines),"captured":len(expected),
         "workers":source["capture_workers"],"independent_svm_replay":False,**SAFE}
+    if source.get("shared_direction_preflight_policy") is not None:
+        from arb.m5_shared_direction_preflight import POLICY,audit_shared_preflight_rows
+        if source["shared_direction_preflight_policy"]!=POLICY or source["capture_workers"]<2:
+            raise ValueError("shared direction preflight policy differs")
+        summary=audit_shared_preflight_rows(source["routes"])
+        if summary!=source.get("shared_direction_preflight_summary"):
+            raise ValueError("shared direction preflight summary differs")
+        result["shared_direction_preflight_summary"]=summary
+    elif ("shared_direction_preflight_summary" in source or any(
+            "shared_direction_preflight_evidence" in r for r in source["routes"])):
+        raise ValueError("shared direction evidence lacks campaign policy")
+    return result
 
 
 def validate_source_inventory(source):
