@@ -87,6 +87,9 @@ def hydrate(rpc, fixture, *, program_cache=None, batch=BATCH_10):
         from arb.pumpswap_fee_account import PROGRAM as FEE_PROGRAM
         programs.add(FEE_PROGRAM)
     accounts=fixture["accounts"]
+    if fixture.get("programdata_fresh_read_evidence") is not None:
+        from arb.next_ten_pair_fixture_export import audit_programdata_fresh_reads
+        audit_programdata_fresh_reads(fixture)
     program_data={}
     # Validate every executable + ELF before making any local writes.
     for program in programs:

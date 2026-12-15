@@ -660,6 +660,8 @@ def audit_signed_core(receipt,fixture,row,amount):
     from arb.next_ten_signed_atomic_offline import top_level_events
     fixture_identity(fixture,row)
     n=row["hops"];mints=fixture["route_mints"];venues=fixture["route_venues"]
+    from arb.next_ten_pair_fixture_export import audit_programdata_fresh_reads
+    programdata_audit=audit_programdata_fresh_reads(fixture)
     metadata=accepted_receipt_metadata(receipt,hops=n,amount=amount)
     if (receipt.get("status")!="SIGNED_N_LEG_ATOMIC_AND_ROLLBACK_VERIFIED"
             or any(receipt.get(k) is not False for k in SAFE)
@@ -776,6 +778,7 @@ def audit_signed_core(receipt,fixture,row,amount):
     return {"status":"N_LEG_PACKET_AND_RECORDED_RESPONSE_RECHECKED",
             "receipt_metadata":metadata,"cpi":cpi,"balances":balances,
             "signed_message_fee_estimate_audit":fee_audit,
+            **({"programdata_fresh_read_audit":programdata_audit} if programdata_audit is not None else {}),
             "exact_input_payload_audits":payload_audits,
             "dlmm_bitmap_account_audits":bitmap_account_audits,
             **({"canonical_whirlpool_account_audits":canonical_whirlpool_account_audits}

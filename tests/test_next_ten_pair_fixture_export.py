@@ -183,3 +183,35 @@ class FreshProgramDataBatchTests(unittest.TestCase):
             [["a"],["b"],["c"],["d","e"]])
         self.assertEqual(programdata_read_groups(["a","b","c"],{"a":20,"c":20}),
                          [["a"],["b"],["c"]])
+
+
+class FreshProgramDataAuditTests(unittest.TestCase):
+    # Run audit on real program IDs with controlled loader account encodings.
+    def test_reopen_fresh_read_plan_and_detect_tampering(self):
+        from arb.next_ten_pair_fixture_export import (
+            PROGRAMS,program_data_accounts,audit_programdata_fresh_reads)
+        from copy import deepcopy
+        synthetic,pointers,values=FreshProgramDataBatchTests().setup_accounts()
+        venues=["raydium_cpmm","meteora_dlmm","raydium_amm_v4"]
+        actual=sorted(PROGRAMS[v] for v in venues)
+        for old,new in zip(synthetic,actual):
+            values[new]=values.pop(old)
+        sizes={a:values[a]["space"] for a in pointers.values()}
+        evidence={}
+        with patch("arb.next_ten_pair_fixture_export._fetch",side_effect=lambda rpc,keys:
+                    {a:values[a] for a in keys}):
+            accounts=program_data_accounts("http://localhost:8899",actual,size_hints=sizes,
+                                           read_evidence=evidence)
+        fixture={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL","route_venues":venues,
+                 "accounts":accounts,"programdata_fresh_read_evidence":evidence,
+                 "actionable":False,"broadcast":False,"live_execution_approved":False}
+        audit=audit_programdata_fresh_reads(fixture)
+        self.assertEqual(audit["recorded_read_attempt_difference"],2)
+        self.assertEqual(len(audit["programs"]),3)
+        self.assertFalse(audit["runtime_elf_identity_independently_attested"])
+        for mutate in (lambda f:f["programdata_fresh_read_evidence"]["fresh_raw_lengths"].clear(),
+                       lambda f:f["programdata_fresh_read_evidence"]["reads"].clear(),
+                       lambda f:f["programdata_fresh_read_evidence"].update(reused_program_bytes=True),
+                       lambda f:f["accounts"][actual[0]].update(executable=False)):
+            bad=deepcopy(fixture);mutate(bad)
+            with self.assertRaises(ValueError):audit_programdata_fresh_reads(bad)

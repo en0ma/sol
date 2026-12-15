@@ -1392,6 +1392,11 @@ def _fixture(root, row, *, historical=False):
     fixture_identity(f,row)
     if f["state_accounts_observed_slot"] != row["source_slot"] or f["state_account_manifest_sha256"] != row["manifest_sha256"]:
         raise ValueError("economic source contextual identity mismatch")
+    if row.get("programdata_fresh_read_evidence")!=f.get("programdata_fresh_read_evidence"):
+        raise ValueError("economic source fixture ProgramData read plan differs")
+    if f.get("programdata_fresh_read_evidence") is not None:
+        from arb.next_ten_pair_fixture_export import audit_programdata_fresh_reads
+        audit_programdata_fresh_reads(f)
     if historical:
         audit_historical_fee_partition(f)
     else:
@@ -1457,6 +1462,9 @@ def validate_source_inventory(source):
         "ROUTE_WORKLOAD_REACHED" if workload is not None and attempted==workload else "TIME_BUDGET_REACHED")
     if source.get("stop_reason")!=expected_stop:
         raise ValueError("incomplete economic source inventory")
+    program_policy=source.get("programdata_read_policy")
+    if program_policy not in (None,"FRESH_ELF_SIZE_HINT_BATCH_V1"):
+        raise ValueError("unknown economic ProgramData source read policy")
     captured = []
     for i,r in enumerate(source["routes"]):
         if (r.get("id") != "EC-%05d" % i or r.get("fixture") != "economic-source-%05d.json" % i
@@ -1468,7 +1476,14 @@ def validate_source_inventory(source):
                     or any(not isinstance(r.get(k),str) or len(r[k]) != 64
                            for k in ("fixture_sha256","manifest_sha256"))):
                 raise ValueError("invalid captured economic source identity")
+            proof=r.get("programdata_fresh_read_evidence")
+            if program_policy is not None and (not isinstance(proof,dict) or proof.get("policy")!=program_policy):
+                raise ValueError("missing fresh economic ProgramData read evidence")
+            if program_policy is None and proof is not None:
+                raise ValueError("fresh ProgramData read evidence lacks campaign policy")
             captured.append(r)
+        elif "programdata_fresh_read_evidence" in r:
+            raise ValueError("blocked economic route contains fresh ProgramData acceptance evidence")
     if source.get("source_captured") != len(captured):
         raise ValueError("economic source captured count mismatch")
     return captured

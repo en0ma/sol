@@ -130,6 +130,87 @@ def program_data_accounts(rpc, programs, *, size_hints=None, read_evidence=None)
         size_hints.update(observed)
     return found
 
+def audit_programdata_fresh_reads(fixture):
+    """Reconstruct the reported fresh ELF read plan and bind the exact bytes.
+
+    The fixture hash is checked by the caller; its state manifest deliberately
+    excludes upgradeable programs. This checks retained executable inventory,
+    response plan and byte digests, not upstream RPC or program-slot attestation.
+    Legacy fixture formats have no read-plan claim and remain unchanged.
+    """
+    import hashlib
+    proof=fixture.get("programdata_fresh_read_evidence")
+    if proof is None:
+        return None
+    safe={"actionable":False,"broadcast":False,"live_execution_approved":False}
+    if (not isinstance(proof,dict) or proof.get("policy")!=PROGRAMDATA_BATCH_POLICY
+            or any(proof.get(k) is not False for k in
+                (*safe,"reused_program_bytes","source_program_slot_attested"))
+            or any(fixture.get(k) is not False for k in safe)
+            or fixture.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL"):
+        raise ValueError("invalid fresh ProgramData read evidence")
+    venues=fixture.get("route_venues")
+    if not isinstance(venues,list) or not 2<=len(venues)<=6 or any(v not in PROGRAMS for v in venues):
+        raise ValueError("invalid fresh ProgramData route program inventory")
+    programs={PROGRAMS[v] for v in venues}
+    if "pumpswap" in venues:
+        from arb.pumpswap_fee_account import PROGRAM as FEE_PROGRAM
+        programs.add(FEE_PROGRAM)
+    accounts=fixture["accounts"]
+    pointers={};sizes={};digests=[]
+    for program in sorted(programs):
+        raw=_programdata_bytes(accounts[program],executable=True)
+        address=str(Pubkey.from_bytes(raw[4:36]))
+        if address in sizes or address in programs:
+            raise ValueError("duplicate fresh ProgramData source pointer")
+        binary=_programdata_bytes(accounts[address],executable=False)
+        pointers[program]=address;sizes[address]=len(binary)
+        digests.append({"program":program,"programdata":address,
+            "program_header_sha256":hashlib.sha256(raw).hexdigest(),
+            "programdata_sha256":hashlib.sha256(binary).hexdigest(),
+            "elf_sha256":hashlib.sha256(binary[45:]).hexdigest(),
+            "raw_length":len(binary)})
+    hints=proof.get("prior_raw_length_hints")
+    if not isinstance(hints,dict) or set(hints)-set(sizes):
+        raise ValueError("fresh ProgramData size hints differ from route")
+    groups=programdata_read_groups(list(pointers.values()),hints)
+    if (proof.get("programdata_addresses")!=pointers
+            or proof.get("fresh_raw_lengths")!=sizes or proof.get("planned_groups")!=groups
+            or type(proof.get("single_read_baseline_count")) is not int
+            or proof["single_read_baseline_count"]!=len(sizes)
+            or type(proof.get("full_account_read_count")) is not int):
+        raise ValueError("fresh ProgramData retained byte inventory differs")
+    reads=proof.get("reads")
+    if not isinstance(reads,list) or proof["full_account_read_count"]!=len(reads):
+        raise ValueError("fresh ProgramData read attempts differ")
+    index=0
+    def consume(keys,status):
+        nonlocal index
+        expected={"addresses":keys,"status":status}
+        if status=="FRESH_FULL_ACCOUNTS":
+            expected["raw_lengths"]={k:sizes[k] for k in keys}
+        if index>=len(reads) or reads[index]!=expected:
+            raise ValueError("fresh ProgramData response sequence differs")
+        index+=1
+    for group in groups:
+        if (index<len(reads) and reads[index].get("status")=="RESPONSE_SIZE_REJECTED"):
+            if len(group)==1:
+                raise ValueError("single ProgramData failure cannot be a successful fallback")
+            consume(group,"RESPONSE_SIZE_REJECTED")
+            for address in group:
+                consume([address],"FRESH_FULL_ACCOUNTS")
+        else:
+            consume(group,"FRESH_FULL_ACCOUNTS")
+    if index!=len(reads):
+        raise ValueError("unexpected fresh ProgramData read attempts")
+    return {"status":"FRESH_PROGRAMDATA_BYTES_AND_READ_PLAN_RECHECKED",
+        "policy":PROGRAMDATA_BATCH_POLICY,"programs":digests,
+        "recorded_read_attempt_count":len(reads),"single_read_baseline_count":len(sizes),
+        "recorded_read_attempt_difference":len(sizes)-len(reads),
+        "rpc_request_count_independently_attested":False,
+        "source_program_slot_attested":False,"runtime_elf_identity_independently_attested":False,**safe}
+
+
 def optional_source_accounts(rpc,addresses):
     """One ordered contextual read for optional accounts; preserve explicit nulls.
 
