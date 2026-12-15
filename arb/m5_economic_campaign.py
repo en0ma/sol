@@ -2238,7 +2238,7 @@ def archived_capacity_inputs(source_directory,results_directory,audit_directory,
 
 
 def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN,
-                                extended_range=False,exact_boundary=False):
+                                extended_range=False,exact_boundary=False,observed_boundary=False):
     """Replay only archived DLMM-blocked rows, retaining original grid coverage.
 
     This uses the same fresh grid refinement, source-byte decoder and rank
@@ -2248,6 +2248,9 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     from arb.m5_source_indicative_route_chain import (
         DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS,
         RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,native_range_blocked)
+    if type(observed_boundary) is not bool or (observed_boundary and
+            (exact_boundary or extended_range or baseline_run!=49496468555)):
+        raise ValueError("observed DLMM boundary experiment requires pinned Dec15 source")
     if type(exact_boundary) is not bool or (exact_boundary and (extended_range or baseline_run!=49496468555)):
         raise ValueError("exact native boundary experiment requires pinned Dec15 source")
     if type(extended_range) is not bool or (extended_range and baseline_run not in (46540030543,PRIMARY_332_RUN)):
@@ -2265,6 +2268,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         def eligible(sample):
             prefix=sample.get("blocked_native_prefix") or {}
             venue=prefix.get("blocked_venue")
+            if observed_boundary:
+                return venue=="meteora_dlmm"
             if exact_boundary:
                 return ((venue=="raydium_amm_v4" and prefix.get("native_reason") in DUST_REASONS[venue])
                         or (venue=="meteora_damm_v2" and native_range_blocked(venue,prefix.get("native_reason"))))
@@ -2276,12 +2281,12 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         if not blocked:
             continue
         blocked_samples+=len(blocked)
-        if extended_range or exact_boundary:
+        if extended_range or exact_boundary or observed_boundary:
             for sample in blocked:
                 blocked_by_venue[sample["blocked_native_prefix"]["blocked_venue"]]+=1
         original=originals[old["id"]]
         f=_fixture(Path(source_directory),original)
-        if extended_range:
+        if extended_range or observed_boundary:
             from arb.fixture_quote_execution_pipeline import fixture_decode_scope
             from arb.fixture_all_venue_signed_quotes import quote_leg
             from arb.next_ten_fork_pool_probe import contextual_pricing_clock
@@ -2315,7 +2320,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                         "reason":reason,**SAFE})
         grid=source_size_grid(f)
         plan,meta=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
-            capacity_refinement=(EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
+            capacity_refinement=(OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
+                EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
                 RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
                 DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True))
         old_by_size={s["amount"]:s for s in old_plan["samples"]}
@@ -2328,9 +2334,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         capacity=(meta or {}).get("native_dust_refinement" if dust_mode else "dlmm_capacity_refinement") or {}
         amounts=set(capacity.get("additional_amounts",[]))
         range_amount_sources={}
-        if extended_range or exact_boundary:
+        if extended_range or exact_boundary or observed_boundary:
             amounts=set()
-            for key in (("native_dust_refinement","native_range_refinement") if exact_boundary else
+            for key in (("dlmm_capacity_refinement",) if observed_boundary else
+                        ("native_dust_refinement","native_range_refinement") if exact_boundary else
                         ("dlmm_capacity_refinement","native_range_refinement")):
                 for amount in ((meta or {}).get(key) or {}).get("additional_amounts",[]):
                     if amount in range_amount_sources:
@@ -2349,7 +2356,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
                 "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
                 "estimated_net":sample["estimated_net"],
-                **({"refinement_source":range_amount_sources[sample["amount"]]} if extended_range or exact_boundary else {}),
+                **({"refinement_source":range_amount_sources[sample["amount"]]} if extended_range or exact_boundary or observed_boundary else {}),
                 **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
                    if sample.get("campaign_native_pricing_policy") is not None else {}),
                 "original_route_complete":any(
@@ -2372,15 +2379,17 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
-        "policy":(EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
+        "policy":(OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
+            EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
             RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
             DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY),
         **({"original_blocked_samples_by_venue":dict(sorted(blocked_by_venue.items())),
             "dlmm_blocker_counts":dict(sorted(dlmm_blockers.items())),
             "dlmm_blocker_observations":dlmm_observations,
             "recovered_by_refinement":{key:sum(r["refinement_source"]==key for r in recovered)
-                for key in (("native_dust_refinement","native_range_refinement") if exact_boundary else
-                            ("dlmm_capacity_refinement","native_range_refinement"))}} if extended_range or exact_boundary else {}),
+                for key in (("dlmm_capacity_refinement",) if observed_boundary else
+                            ("native_dust_refinement","native_range_refinement") if exact_boundary else
+                            ("dlmm_capacity_refinement","native_range_refinement"))}} if extended_range or exact_boundary or observed_boundary else {}),
         "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
         "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
         "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
@@ -2647,7 +2656,8 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
             baseline_run=plan.get("baseline_run"),extended_range=plan.get("policy")==RANGE_CAPACITY_REFINEMENT_POLICY,
-            exact_boundary=plan.get("policy")==EXACT_BOUNDARY_REFINEMENT_POLICY)
+            exact_boundary=plan.get("policy")==EXACT_BOUNDARY_REFINEMENT_POLICY,
+            observed_boundary=plan.get("policy")==OBSERVED_BOUNDARY_REFINEMENT_POLICY)
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)

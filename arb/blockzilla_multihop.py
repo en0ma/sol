@@ -703,6 +703,7 @@ def audit_signed_core(receipt,fixture,row,amount):
     payload_audits=[]
     bitmap_account_audits=[]
     canonical_whirlpool_account_audits=[]
+    oracle_observation_audits=[]
     for i,(a,b) in enumerate(zip(positive.message.instructions,negative.message.instructions)):
         metas=[str(keys[k]) for k in a.accounts]
         if (str(keys[a.program_id_index])!=programs[i] or a.program_id_index!=b.program_id_index
@@ -717,6 +718,13 @@ def audit_signed_core(receipt,fixture,row,amount):
             from arb.whirlpool_ticks import audit_canonical_whirlpool_instruction
             canonical_whirlpool_account_audits.append(audit_canonical_whirlpool_instruction(
                 fixture,i,metas,authority=owner,user_input=accounts[i],user_output=accounts[i+1]))
+        if venues[i]=="orca":
+            from arb.whirlpool_preflight import audit_source_oracle_observation
+            observation=audit_source_oracle_observation(fixture,i,source_rows[i]["decoded_pool_state"])
+            if observation is not None:
+                if observation["oracle"] not in metas:
+                    raise ValueError("signed Whirlpool oracle account absent from compiled instruction")
+                oracle_observation_audits.append(observation)
         if venues[i]=="meteora_dlmm":
             from arb.meteora_dlmm_bin_preflight import (
                 BITMAP_PATH_MODE,audit_initialized_bitmap_instruction)
@@ -783,6 +791,8 @@ def audit_signed_core(receipt,fixture,row,amount):
             "dlmm_bitmap_account_audits":bitmap_account_audits,
             **({"canonical_whirlpool_account_audits":canonical_whirlpool_account_audits}
                if canonical_whirlpool_account_audits else {}),
+            **({"whirlpool_oracle_observation_audits":oracle_observation_audits}
+               if oracle_observation_audits else {}),
             "resolved_account_key_count":len(keys),"positive_post_balances":post,
             "planned_inputs":amounts,"positive_signature":str(positive.signatures[0]),
             "negative_signature":str(negative.signatures[0]),**SAFE}
