@@ -84,3 +84,54 @@ class FeeConversionPathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExactFeeTopologySamplingTests(unittest.TestCase):
+    def test_bounded_product_matches_exhaustive_reference(self):
+        import random
+        from itertools import product
+        rng=random.Random(492)
+        for _ in range(20):
+            pools=[pool(f"d{i}",WSOL,"A",rng.choice(("orca","raydium_cpmm")))
+                   for i in range(rng.randrange(8))]
+            for hub in ("H","J","K"):
+                pools.extend(pool(f"{hub}-left-{i}",WSOL,hub,
+                    rng.choice(("orca","raydium_cpmm"))) for i in range(rng.randrange(1,10)))
+                pools.extend(pool(f"{hub}-right-{i}",hub,"A",
+                    rng.choice(("orca","meteora_dlmm"))) for i in range(rng.randrange(1,10)))
+            index=FeeConversionIndex(pools)
+            legs=[leg(p["address"],*p["mints"],p["venue"]) for p in rng.sample(pools,min(len(pools),6))]
+            reused={tuple(l[k] for k in ("venue","pool","input","output")) for l in legs}
+            route_pools={d[1] for d in reused}
+            direct=[(edge,) for edge in index._pairs.get((WSOL,"A"),())]
+            two=[(a,b) for h in ("H","J","K") for a,b in product(
+                index._pairs.get((WSOL,h),()),index._pairs.get((h,"A"),()))]
+            all_paths=direct+two
+            rank=lambda p:(len(p),sum(e not in reused for e in p),p)
+            ordered=sorted(all_paths,key=rank)
+            external=next((p for p in ordered if any(e[1] not in route_pools for e in p)),None)
+            two_leg=next((p for p in ordered if len(p)==2),None)
+            for limit in (1,2,3,5,16):
+                for diverse in (False,True):
+                    expected=ordered[:limit]
+                    if diverse and expected:
+                        selected=[expected[0]]
+                        for p in (external,two_leg,*expected):
+                            if len(selected)==limit:break
+                            if p is not None and p not in selected:selected.append(p)
+                        expected=sorted(selected,key=rank)
+                    actual=index.candidates("A",legs,limit=limit,diverse=diverse)
+                    self.assertEqual(actual["direct_candidate_count"],len(direct))
+                    self.assertEqual(actual["two_leg_candidate_count"],len(two))
+                    got=[tuple(tuple(l[k] for k in ("venue","pool","input","output"))
+                         for l in p["legs"]) for p in actual["paths"]]
+                    self.assertEqual(got,expected)
+
+    def test_large_cartesian_product_count_without_sampling_cap(self):
+        pools=[pool(f"left{i}",WSOL,"H") for i in range(400)]
+        pools.extend(pool(f"right{i}","H","A","meteora_dlmm") for i in range(500))
+        result=FeeConversionIndex(pools).candidates("A",[],diverse=True)
+        self.assertEqual(result["two_leg_candidate_count"],200000)
+        self.assertEqual(result["candidate_count"],200000)
+        self.assertEqual(len(result["paths"]),3)
+        self.assertTrue(result["candidate_sample_truncated"])

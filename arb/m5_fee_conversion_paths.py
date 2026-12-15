@@ -55,41 +55,64 @@ class FeeConversionIndex:
             reused.add(key)
         counts = {"direct": 0, "two_leg": 0}
 
-        def paths():
-            if start_mint == WSOL:
-                return
-            for edge in self._pairs.get((WSOL, start_mint), ()):
-                counts["direct"] += 1
-                yield (edge,)
-            for hub in self._wsol_hubs:
-                if hub == start_mint:
-                    continue
-                for a in self._pairs[(WSOL, hub)]:
-                    for b in self._pairs.get((hub, start_mint), ()):
-                        if a[1] == b[1]:
-                            continue
-                        counts["two_leg"] += 1
-                        yield (a, b)
-
         def rank(path):
             return (len(path),sum(edge not in reused for edge in path),path)
-        # On the unrestricted research path, reserve a representative of
-        # different path shapes before filling the remaining sample. Three
-        # lexicographically early parallel direct pools can otherwise hide
-        # every two-hop alternative and even every external venue.
+
+        def edge_rank(edge):
+            return (edge not in reused,edge)
+
         route_pools={edge[1] for edge in reused}
         external=None
         two_leg=None
+
         def scan():
             nonlocal external,two_leg
-            for path in paths():
+            if start_mint == WSOL:
+                return
+            direct=self._pairs.get((WSOL,start_mint),())
+            counts["direct"]=len(direct)
+            # For direct edges and each distinct intermediate hub, only
+            # the first k per-side edges can participate in a global top-k
+            # path. A worse edge has k strictly better substitutions with
+            # the other edge fixed. Pool identities make those substitutions
+            # valid: WSOL, hub and start are three distinct tokens.
+            for edge in nsmallest(limit,direct,key=edge_rank):
+                yield (edge,)
+            if diverse:
+                ext=min((edge for edge in direct if edge[1] not in route_pools),
+                        key=edge_rank,default=None)
+                if ext is not None:
+                    external=(ext,)
+            for hub in self._wsol_hubs:
+                if hub==start_mint:
+                    continue
+                left=self._pairs[(WSOL,hub)]
+                right=self._pairs.get((hub,start_mint),())
+                if not right:
+                    continue
+                counts["two_leg"]+=len(left)*len(right)
+                first=nsmallest(limit,left,key=edge_rank)
+                last=nsmallest(limit,right,key=edge_rank)
+                for a in first:
+                    for b in last:
+                        if a[1]==b[1]:
+                            raise ValueError("fee conversion pool reused across distinct token pairs")
+                        yield (a,b)
                 if diverse:
-                    if any(edge[1] not in route_pools for edge in path):
-                        if external is None or rank(path)<rank(external):
+                    best_pair=(first[0],last[0])
+                    if two_leg is None or rank(best_pair)<rank(two_leg):
+                        two_leg=best_pair
+                    # The best path containing an external pool must have
+                    # an external left or an external right edge. Search
+                    # both exact minima, even outside the ordinary top k.
+                    ext_left=min((a for a in left if a[1] not in route_pools),
+                                 key=edge_rank,default=None)
+                    ext_right=min((b for b in right if b[1] not in route_pools),
+                                  key=edge_rank,default=None)
+                    for path in ((ext_left,last[0]) if ext_left is not None else None,
+                                 (first[0],ext_right) if ext_right is not None else None):
+                        if path is not None and (external is None or rank(path)<rank(external)):
                             external=path
-                    if len(path)==2 and (two_leg is None or rank(path)<rank(two_leg)):
-                        two_leg=path
-                yield path
         best=nsmallest(limit,scan(),key=rank)
         if diverse and best:
             selected=[best[0]]

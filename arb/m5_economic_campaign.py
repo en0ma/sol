@@ -648,59 +648,75 @@ def diverse_capture_order(routes,primary_rows,*,prefer_source_directions=False,
     The independent auditor can reconstruct this order without RPC.
     """
     from collections import Counter
+    from heapq import heapify,heappop,heappush
     known={r["mints"][0] for r in primary_rows}
     if prefer_capacity_directions:
         fragile=primary_fragile_capacity_directions(primary_rows)
     else:
         fragile=primary_zero_range_directions(primary_rows) if prefer_source_directions else frozenset()
     groups={h:defaultdict(list) for h in range(2,7)}
-    directions={}
-    cycles={}
+    metadata={}
     for route in routes:
         key=identity(route["legs"])
-        if key in directions:
+        if key in metadata:
             raise ValueError("duplicate economic diversity schedule route")
-        directions[key]=frozenset(key)
-        cycles[key]=min(key[i:]+key[:i] for i in range(len(key)))
-        groups[route["hops"]][route["start_mint"]].append(route)
+        mint=route["start_mint"]
+        metadata[key]=(route,mint,mint in known,
+            sum((leg[0],leg[1],leg[2]) in fragile for leg in key),
+            key[0][0],frozenset(key),min(key[i:]+key[:i] for i in range(len(key))))
+        groups[route["hops"]][mint].append(key)
     first_venues=Counter()
     used_directions=Counter()
     used_cycles=Counter()
     selected=[]
-    def score(route):
-        key=identity(route["legs"])
-        return (route["start_mint"] in known,
-                sum((leg[0],leg[1],leg[2]) in fragile for leg in key),
-                first_venues[key[0][0]],
-                used_cycles[cycles[key]],
-                sum(used_directions[d]>0 for d in directions[key]),
-                sum(used_directions[d] for d in directions[key]),
-                key)
-    def take(route):
-        key=identity(route["legs"])
-        first_venues[key[0][0]]+=1
-        used_cycles[cycles[key]]+=1
-        used_directions.update(directions[key])
+    def score(key):
+        _,_,known_start,fragile_count,venue,directions,cycle=metadata[key]
+        return (known_start,fragile_count,first_venues[venue],used_cycles[cycle],
+                sum(used_directions[d]>0 for d in directions),
+                sum(used_directions[d] for d in directions),key)
+    def take(key):
+        route,_,_,_,venue,directions,cycle=metadata[key]
+        first_venues[venue]+=1
+        used_cycles[cycle]+=1
+        used_directions.update(directions)
         selected.append(route)
     for direct in (True,False):
-        phase={h:{mint:list(rows) for mint,rows in by_start.items()
+        phase={h:{mint:list(keys) for mint,keys in by_start.items()
                     if (mint==WSOL)==direct}
                for h,by_start in groups.items()}
         while any(phase.values()):
             pending={h:set(by_start) for h,by_start in phase.items()}
+            heaps={h:[(score(k),k) for keys in by_start.values() for k in keys]
+                   for h,by_start in phase.items()}
+            for heap in heaps.values():
+                heapify(heap)
             while any(pending.values()):
                 for h in range(2,7):
                     if not pending[h]:
                         continue
-                    # Each anchor competes using its best remaining route.
-                    # Only the chosen anchor is removed for this round.
-                    best=min((r for mint in pending[h] for r in phase[h][mint]),key=score)
-                    mint=best["start_mint"]
+                    # Counts only increase, so a stale score is a lower bound
+                    # on its current score. Refresh stale minima until the
+                    # head is exact. No approximation or candidate deletion.
+                    heap=heaps[h]
+                    while heap:
+                        cached,key=heappop(heap)
+                        mint=metadata[key][1]
+                        if mint not in pending[h]:
+                            continue
+                        current=score(key)
+                        if current!=cached:
+                            if current<cached:
+                                raise ValueError("economic diversity score decreased")
+                            heappush(heap,(current,key))
+                            continue
+                        break
+                    else:
+                        raise ValueError("economic diversity heap lost pending anchor")
                     pending[h].remove(mint)
-                    phase[h][mint].remove(best)
+                    phase[h][mint].remove(key)
                     if not phase[h][mint]:
                         del phase[h][mint]
-                    take(best)
+                    take(key)
     if len(selected)!=len(routes):
         raise ValueError("economic diversity schedule lost candidate routes")
     return selected

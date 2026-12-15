@@ -1120,3 +1120,48 @@ class ManifestGridPerformanceTests(unittest.TestCase):
                 self.assertEqual(hashed.call_count,3)
             m.verify(f)
             self.assertEqual(hashed.call_count,4)
+
+
+class EconomicHeapOrderingTests(unittest.TestCase):
+    def test_heap_matches_original_round_order_with_cross_length_updates(self):
+        from collections import Counter,defaultdict
+        from arb.m5_economic_campaign import diverse_capture_order,identity,WSOL
+        import random
+        rng=random.Random(813)
+        routes=[]
+        for h in range(2,7):
+            for mint in (WSOL,"A","B","C","D"):
+                for i in range(5):
+                    r=route(mint,h,f"{mint}-{h}-{i}")
+                    r["legs"][0]["venue"]=rng.choice(("orca","meteora_dlmm","raydium_cpmm"))
+                    r["legs"][0]["pool"]=f"shared-{mint}-{i%3}"
+                    routes.append(r)
+        primary=[{"mints":["A","B","A"]}]
+        known={"A"}
+        groups={h:defaultdict(list) for h in range(2,7)}
+        for r in routes:groups[r["hops"]][r["start_mint"]].append(r)
+        venues=Counter();directions=Counter();cycles=Counter();expected=[]
+        def data(r):
+            key=identity(r["legs"])
+            return key,frozenset(key),min(key[i:]+key[:i] for i in range(len(key)))
+        def score(r):
+            key,ds,cycle=data(r)
+            return (r["start_mint"] in known,0,venues[key[0][0]],cycles[cycle],
+                    sum(directions[d]>0 for d in ds),sum(directions[d] for d in ds),key)
+        for direct in (True,False):
+            phase={h:{m:list(rs) for m,rs in by.items() if (m==WSOL)==direct}
+                   for h,by in groups.items()}
+            while any(phase.values()):
+                pending={h:set(by) for h,by in phase.items()}
+                while any(pending.values()):
+                    for h in range(2,7):
+                        if not pending[h]:continue
+                        best=min((r for m in pending[h] for r in phase[h][m]),key=score)
+                        m=best["start_mint"];pending[h].remove(m);phase[h][m].remove(best)
+                        if not phase[h][m]:del phase[h][m]
+                        key,ds,cycle=data(best)
+                        venues[key[0][0]]+=1;cycles[cycle]+=1;directions.update(ds)
+                        expected.append(best)
+        self.assertEqual(diverse_capture_order(routes,primary),expected)
+        rng.shuffle(routes)
+        self.assertEqual(diverse_capture_order(routes,primary),expected)
