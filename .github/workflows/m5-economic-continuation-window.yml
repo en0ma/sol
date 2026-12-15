@@ -1,0 +1,310 @@
+name: M5 Economic Candidate Continuation Window
+on:
+  workflow_call:
+    inputs:
+      window:
+        required: true
+        type: number
+      previous_window:
+        required: true
+        type: number
+      capture_seconds:
+        required: true
+        type: number
+      max_routes:
+        required: true
+        type: number
+      baseline_run:
+        type: string
+        default: ""
+      previous_run:
+        type: string
+        default: ""
+    secrets:
+      source_rpc:
+        required: true
+    outputs:
+      remaining:
+        description: "Remaining candidates in the original immutable queue"
+        value: ${{ jobs.independent-audit.outputs.remaining || jobs.fresh-source.outputs.remaining }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    outputs:
+      has_work: ${{ steps.plan.outputs.has_work }}
+      remaining: ${{ steps.plan.outputs.remaining }}
+    env:
+      WINDOW: ${{ inputs.window }}
+      PREVIOUS_WINDOW: ${{ inputs.previous_window }}
+      CAPTURE_SECONDS: ${{ inputs.capture_seconds }}
+      MAX_ROUTES: ${{ inputs.max_routes }}
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-continuation-pacing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: inputs.baseline_run == ''
+        with:
+          name: m5-economic-candidate-queue
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        if: inputs.baseline_run != ''
+        with:
+          run-id: ${{ inputs.baseline_run }}
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/legacy-source
+      - uses: actions/download-artifact@v4
+        if: inputs.baseline_run != ''
+        with:
+          run-id: ${{ inputs.baseline_run }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/legacy-topology
+      - name: Reopen retained historical queue without reusing account bytes
+        if: inputs.baseline_run != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/queue"
+          cp "$RUNNER_TEMP/legacy-source/economic-source-inventory.json" "$RUNNER_TEMP/queue/"
+          python3 - <<'PY'
+          import os,shutil
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          for name in ("full-authenticated-pool-inventory.json","three-hop-inventory.json"):
+              paths=list((root/"legacy-topology").rglob(name))
+              if len(paths)!=1:raise ValueError("historical topology artifact identity differs")
+              shutil.copyfile(paths[0],root/"queue"/name)
+          PY
+          rm -rf "$RUNNER_TEMP/legacy-source" "$RUNNER_TEMP/legacy-topology"
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/base-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/base-audit
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_window > 0
+        with:
+          run-id: ${{ inputs.previous_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-progress-${{ inputs.previous_window }}
+          path: ${{ runner.temp }}/previous
+      - name: Plan next contiguous window against independently accepted prefix
+        id: plan
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from arb.m5_economic_continuation import initial_progress,plan_window,read_json,raw_digest,validate_progress
+          from arb.m5_economic_campaign import _write
+          root=Path(os.environ["RUNNER_TEMP"]);queue=root/"queue"
+          base=queue/"economic-source-inventory.json"
+          primary=read_json(queue/"three-hop-inventory.json")["routes"]
+          initial=initial_progress(base,root/"base-results/economic-offline-report.json",
+              root/"base-audit/economic-independent-audit.json",primary)
+          previous=initial
+          if int(os.environ["PREVIOUS_WINDOW"]):
+              previous=validate_progress(read_json(base),read_json(root/"previous/progress.json"),base_sha256=raw_digest(base))
+              if previous["attempts"][:len(initial["attempts"])]!=initial["attempts"] or not set(initial["packet_signatures"])<=set(previous["packet_signatures"]):
+                  raise ValueError("continuation prior progress changed base audited evidence")
+          if int(os.environ["WINDOW"])!=previous["completed_windows"]+1:
+              raise ValueError("continuation window number differs from audited progress")
+          window=plan_window(read_json(base),previous,base_sha256=raw_digest(base),max_routes=int(os.environ["MAX_ROUTES"]))
+          _write(queue/"previous-progress.json",previous)
+          if window is not None:_write(queue/"window.json",window)
+          with open(os.environ["GITHUB_OUTPUT"],"a") as stream:
+              stream.write(f"has_work={'true' if window else 'false'}\nremaining={previous['unattempted_candidates']}\n")
+          print({k:previous[k] for k in ("candidate_count","attempted_candidates","unattempted_candidates","unattempted_pricing_candidates","unattempted_positive_candidates")})
+          PY
+      - name: Capture next routes with fresh contextual reads and shared pacing
+        if: steps.plan.outputs.has_work == 'true'
+        env:
+          SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.source_rpc }}
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/continuation-source.log" 2>&1 < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import os,time
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import prepare
+          from arb.m5_economic_continuation import read_json
+          root=Path(os.environ["RUNNER_TEMP"]);queue=root/"queue";rpc="http://127.0.0.1:8899"
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("continuation source fork unavailable")
+          readiness=read_json(queue/"full-authenticated-pool-inventory.json")
+          primary=read_json(queue/"three-hop-inventory.json")["routes"]
+          report=prepare(rpc,root/"window-source",readiness,primary,seconds=int(os.environ["CAPTURE_SECONDS"]),
+              workers=2,continuation_window=read_json(queue/"window.json"))
+          print({k:report[k] for k in ("candidate_count","source_captured","unattempted_candidates","capture_elapsed_seconds","stop_reason")})
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.has_work == 'true'
+        with:
+          name: m5-economic-continuation-inputs-${{ inputs.window }}
+          path: ${{ runner.temp }}/queue/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.has_work == 'true'
+        with:
+          name: m5-economic-continuation-source-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-source/
+          if-no-files-found: error
+  offline:
+    needs: fresh-source
+    if: needs.fresh-source.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 145
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-continuation-inputs-${{ inputs.window }}
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-continuation-source-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install offline simulator and pinned native reference
+        run: |
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - name: Native price and sign isolated positive models
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/continuation-offline.log" 2>&1 < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import os,time
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import offline
+          from arb.m5_economic_continuation import read_json
+          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+          root=Path(os.environ["RUNNER_TEMP"]);rpc="http://127.0.0.1:8899"
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("continuation offline fork unavailable")
+          report=offline(rpc,root/"window-source",pricing_seconds=3600,signing_seconds=3600,
+              primary_rows=read_json(root/"queue/three-hop-inventory.json")["routes"],
+              native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
+          print({k:report[k] for k in ("source_captured","pricing_attempted_candidates","unattempted_pricing_candidates","positive_modeled_candidates","unattempted_positive_candidates","independently_accepted")})
+          if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
+              raise RuntimeError("continuation offline workload incomplete; source artifact retained")
+          PY
+      - name: Keep compact results separate from source
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/window-results"
+          cp "$RUNNER_TEMP/window-source/economic-offline-report.json" "$RUNNER_TEMP/window-results/" || true
+          find "$RUNNER_TEMP/window-source" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/window-results/" ';'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-economic-continuation-results-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-results/
+          if-no-files-found: error
+  independent-audit:
+    needs: [fresh-source, offline]
+    if: needs.fresh-source.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      MAX_ROUTES: ${{ inputs.max_routes }}
+    outputs:
+      remaining: ${{ steps.advance.outputs.remaining }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-continuation-inputs-${{ inputs.window }}
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-continuation-source-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: m5-economic-continuation-results-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install independent native reference (no source credentials)
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - name: Recompute native grids and signed evidence before advancing queue
+        id: advance
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign,_write
+          from arb.m5_economic_continuation import advance_progress,read_json
+          root=Path(os.environ["RUNNER_TEMP"]);q=root/"queue";source=root/"window-source";results=root/"window-results"
+          primary=read_json(q/"three-hop-inventory.json")["routes"]
+          audit_economic_campaign(source,primary_rows=primary,results_directory=results,audit_seconds=3600)
+          progress=advance_progress(q/"economic-source-inventory.json",read_json(q/"previous-progress.json"),
+              source/"economic-source-inventory.json",results/"economic-offline-report.json",
+              results/"economic-independent-audit.json",primary,max_routes=int(os.environ["MAX_ROUTES"]))
+          _write(results/"progress.json",progress)
+          summary={k:v for k,v in progress.items() if k not in ("attempts","packet_signatures")}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as stream:
+              stream.write(f"remaining={progress['unattempted_candidates']}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as stream:
+              stream.write("## Cumulative independent economic queue coverage\n\n"+json.dumps(summary,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-economic-continuation-progress-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-results/progress.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m5-economic-continuation-independent-audit-${{ inputs.window }}
+          path: ${{ runner.temp }}/window-results/economic-independent-audit.json
+          if-no-files-found: error
