@@ -224,6 +224,9 @@ def initial_progress(base_path,report_path,audit_path,primary_rows):
     canonical=validate_candidate_manifest(base,primary_rows)
     rows,packets=audited_attempt_rows(base,read_json(report_path),read_json(audit_path),
         global_rows=canonical,source_sha256=source_sha,report_sha256=raw_digest(report_path))
+    if any(r["status"]=="SOURCE_CAPTURED" and not r["pricing_attempted"] for r in rows) or any(
+            r["positive_model"] and not r["signed_attempted"] for r in rows):
+        raise RuntimeError("initial economic offline workload incomplete; finish original pricing/signing before continuation")
     progress={"policy":PROGRESS_POLICY,"parent_source_inventory_sha256":source_sha,
         "parent_candidate_inventory_sha256":base["candidate_inventory_sha256"],
         "candidate_count":len(canonical),"completed_windows":0,"windows":[],"attempts":rows,

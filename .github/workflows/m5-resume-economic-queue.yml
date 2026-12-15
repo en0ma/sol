@@ -1,5 +1,7 @@
 name: M5 Resume Economic Candidate Queue
 on:
+  push:
+    branches: ["resume/m5-economic-queue-49576845841"]
   workflow_dispatch:
     inputs:
       baseline_run:
@@ -31,17 +33,56 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: m5-economic-queue-resume
+  group: m5-three-hop-inventory-feat/surfpool-ci-validation
   cancel-in-progress: false
 jobs:
   resume:
     uses: ./.github/workflows/m5-economic-continuation-window.yml
     with:
-      window: ${{ inputs.window }}
-      previous_window: ${{ inputs.previous_window }}
-      baseline_run: ${{ inputs.baseline_run }}
-      previous_run: ${{ inputs.previous_run }}
-      capture_seconds: ${{ inputs.capture_seconds }}
-      max_routes: ${{ inputs.max_routes }}
+      window: ${{ inputs.window || 1 }}
+      previous_window: ${{ inputs.previous_window || 0 }}
+      baseline_run: ${{ inputs.baseline_run || '49576845841' }}
+      previous_run: ${{ inputs.previous_run || '' }}
+      capture_seconds: ${{ inputs.capture_seconds || 7200 }}
+      max_routes: ${{ inputs.max_routes || 900 }}
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-2:
+    needs: resume
+    if: ${{ github.event_name == 'push' && needs.resume.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 2
+      previous_window: 1
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-3:
+    needs: resume-2
+    if: ${{ github.event_name == 'push' && needs.resume-2.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 3
+      previous_window: 2
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-4:
+    needs: resume-3
+    if: ${{ github.event_name == 'push' && needs.resume-3.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 4
+      previous_window: 3
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}

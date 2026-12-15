@@ -234,6 +234,7 @@ jobs:
           name: m5-economic-continuation-results-${{ inputs.window }}
           path: ${{ runner.temp }}/window-results/
           if-no-files-found: error
+          overwrite: true
   independent-audit:
     needs: [fresh-source, offline]
     if: needs.fresh-source.outputs.has_work == 'true'

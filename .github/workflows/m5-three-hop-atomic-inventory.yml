@@ -621,7 +621,7 @@ jobs:
   economic-offline-research:
     needs: [source-preparation, primary-native-sdk]
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 75
     env:
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
@@ -670,11 +670,13 @@ jobs:
           original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
                                "three-hop-inventory.json").read_text())
           from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
-          report=offline("http://127.0.0.1:8899",root,pricing_seconds=900,signing_seconds=900,
+          report=offline("http://127.0.0.1:8899",root,pricing_seconds=1800,signing_seconds=1800,
                          primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
                          capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6")
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
+          if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
+              raise RuntimeError("initial economic offline workload incomplete; retain source and retry offline")
           PY
       - name: Retain compact signed results separately from original source
         if: always()
@@ -689,6 +691,7 @@ jobs:
           name: m5-separate-economic-campaign
           path: ${{ runner.temp }}/economic-results/
           if-no-files-found: error
+          overwrite: true
 
   economic-independent-audit:
     needs: [economic-offline-research, primary-native-sdk]
