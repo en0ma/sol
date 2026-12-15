@@ -53,14 +53,21 @@ jobs:
           name: m5-economic-candidate-queue
           path: ${{ runner.temp }}/queue
       - uses: actions/download-artifact@v4
-        if: inputs.baseline_run != ''
+        if: inputs.baseline_run != '' && inputs.previous_window > 0
+        with:
+          run-id: ${{ inputs.previous_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-inputs-${{ inputs.previous_window }}
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        if: inputs.baseline_run != '' && inputs.previous_window == 0
         with:
           run-id: ${{ inputs.baseline_run }}
           github-token: ${{ github.token }}
           name: m5-economic-source-fixtures
           path: ${{ runner.temp }}/legacy-source
       - uses: actions/download-artifact@v4
-        if: inputs.baseline_run != ''
+        if: inputs.baseline_run != '' && inputs.previous_window == 0
         with:
           run-id: ${{ inputs.baseline_run }}
           github-token: ${{ github.token }}
@@ -74,7 +81,7 @@ jobs:
           name: m5-three-hop-original-inventory
           path: ${{ runner.temp }}/legacy-primary
       - name: Reopen retained historical queue without reusing account bytes
-        if: inputs.baseline_run != ''
+        if: inputs.baseline_run != '' && inputs.previous_window == 0
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 - <<'PY'
@@ -117,7 +124,11 @@ jobs:
           from arb.m5_economic_campaign import _write
           root=Path(os.environ["RUNNER_TEMP"]);queue=root/"queue"
           base=queue/"economic-source-inventory.json"
+          if (root/"legacy-primary/three-hop-inventory.json").is_file() and (queue/"three-hop-inventory.json").read_bytes()!=(root/"legacy-primary/three-hop-inventory.json").read_bytes():
+              raise ValueError("continuation compact primary inventory differs from original")
           primary=read_json(queue/"three-hop-inventory.json")["routes"]
+          (queue/"previous-progress.json").unlink(missing_ok=True)
+          (queue/"window.json").unlink(missing_ok=True)
           previous=resolve_previous_progress(base,root/"base-results/economic-offline-report.json",
               root/"base-audit/economic-independent-audit.json",primary,
               previous_path=root/"previous/progress.json" if int(os.environ["PREVIOUS_WINDOW"]) else None,
@@ -155,7 +166,7 @@ jobs:
           readiness=read_json(queue/"full-authenticated-pool-inventory.json")
           primary=read_json(queue/"three-hop-inventory.json")["routes"]
           report=prepare(rpc,root/"window-source",readiness,primary,seconds=int(os.environ["CAPTURE_SECONDS"]),
-              workers=2,continuation_window=read_json(queue/"window.json"))
+              workers=2,continuation_window=read_json(queue/"window.json"),shared_direction_preflight=True)
           print({k:report[k] for k in ("candidate_count","source_captured","unattempted_candidates","capture_elapsed_seconds","stop_reason")})
           PY
       - uses: actions/upload-artifact@v4

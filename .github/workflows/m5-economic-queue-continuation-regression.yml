@@ -1,9 +1,10 @@
 name: M5 Retained Economic Queue Continuation Regression
 on:
   push:
-    branches: ["staging/m5-*"]
+    branches: ["staging/m5-*", "perf/m5-*"]
     paths:
       - "arb/m5_economic_continuation.py"
+      - "arb/m5_shared_direction_preflight.py"
       - "arb/m5_economic_campaign.py"
       - ".github/workflows/m5-economic-queue-continuation-regression.yml"
   workflow_dispatch:
@@ -78,7 +79,31 @@ jobs:
           pools=[{"venue":v,"address":p["pool"],"mints":p["mints"]}
               for v,records in readiness["authenticated_pools"].items() for p in records]
           assert validate_window_pool_topology(window,pools,primary)==window["candidate_routes"]
-          result={"topology":topology,"status":"RETAINED_CONTINUATION_QUEUE_PLAN_RECHECKED_NOT_CAPTURED",
+          # Offline scheduling-only replay of the real route identities.
+          # Placeholder preflight payloads here are not source evidence.
+          from arb.m5_shared_direction_preflight import SharedDirectionalPreflight,campaign_direction_key,audit_shared_preflight_rows
+          from concurrent.futures import ThreadPoolExecutor
+          cache=SharedDirectionalPreflight()
+          def schedule(row):
+              session=cache.session()
+              for leg in row["legs"]:
+                  key=campaign_direction_key(leg)
+                  session.acquire(key,lambda:({"authenticated":True,"slot":0,
+                      "mints":[key[2],key[3]]},(key[1],key[2],key[3]),{}))
+              return {**row,"shared_direction_preflight_evidence":session.evidence()}
+          with ThreadPoolExecutor(max_workers=2) as executor:
+              scheduled=list(executor.map(schedule,window["candidate_routes"]))
+          profile=audit_shared_preflight_rows(scheduled)
+          assert profile["lookups"]==3499 and profile["distinct_directions"]==1120
+          assert profile["fresh_loads"]==1120 and profile["shared_reuses"]==2379
+          independent=[{campaign_direction_key(leg) for row in window["candidate_routes"][i::2]
+              for leg in row["legs"]} for i in (0,1)]
+          assert len(independent[0]&independent[1])==466
+          profile={"status":"OFFLINE_DIRECTION_SCHEDULING_PROFILE_NOT_RPC_MEASUREMENT",
+              "alternating_worker_distinct_loads":sum(map(len,independent)),
+              "alternating_worker_duplicate_directions":len(independent[0]&independent[1]),
+              "actual_source_capture_performed":False,"shared_schedule":profile}
+          result={"topology":topology,"preflight_profile":profile,"status":"RETAINED_CONTINUATION_QUEUE_PLAN_RECHECKED_NOT_CAPTURED",
               "candidate_count":progress["candidate_count"],"attempted":progress["attempted_candidates"],
               "unattempted":progress["unattempted_candidates"],"next_window":window,
               "fresh_capture_performed":False,"actionable":False,"broadcast":False,

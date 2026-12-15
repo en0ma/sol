@@ -7,7 +7,7 @@ on:
       - "tests/**"
       - "ci/**"
   push:
-    branches: [main, "staging/m5-*"]
+    branches: [main, "staging/m5-*", "perf/m5-*"]
     paths:
       - ".github/workflows/core-arbitrage-regression.yml"
       - "arb/**"
