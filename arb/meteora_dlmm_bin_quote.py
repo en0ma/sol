@@ -94,6 +94,14 @@ def exact_input_liquidity_layer(amount,capacity,price,swap_x_for_y):
     return amount,output
 
 
+def output_fee_amount(gross_output, rate):
+    """Round output-denominated trading fees up once per funded bin."""
+    if (type(gross_output) is not int or not 0<=gross_output<=MAX_U64
+            or type(rate) is not int or not 0<=rate<DEN):
+        raise ValueError("invalid DLMM output fee amount or rate")
+    return (gross_output*rate+DEN-1)//DEN
+
+
 def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,protocol_share):
     """SDK exact-input order: MM, processed remainder, then open orders.
 
@@ -136,7 +144,7 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         used=net_in+fee
     else:
         used=amount_in
-    output_fee=(gross_out*rate+DEN-1)//DEN if not fee_on_input else 0
+    output_fee=output_fee_amount(gross_out,rate) if not fee_on_input else 0
     got=gross_out-output_fee
     if not 0<used<=amount_in or not 0<=got<=MAX_U64 or fee+output_fee>MAX_U64:
         raise ValueError("DLMM order-layer amount or fee invalid")
@@ -288,7 +296,7 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
             fee=0
             gross_out=(capacity if used==net_capacity else
                 min(capacity,used*price//Q if swap_x_for_y else used*Q//price))
-            output_fee=(gross_out*rate+DEN-1)//DEN
+            output_fee=output_fee_amount(gross_out,rate)
         got=gross_out-output_fee
         if (not 0<used<=remaining or not 0<=fee<=used
                 or not 0<=output_fee<=gross_out<=capacity):

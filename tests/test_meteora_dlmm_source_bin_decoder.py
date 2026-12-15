@@ -189,3 +189,41 @@ class OrderAwareCapacityTests(unittest.TestCase):
             x_to_y=True,fee_on_input=True,bin_step=1,bin_range=(-10,10))
         self.assertEqual(r["gross_input_capacity"],"0")
         self.assertEqual(r["matching_order_bins"],0)
+
+
+class RetainedOutputCeilingTests(unittest.TestCase):
+    def test_per_bin_output_fee_rounding_not_aggregate(self):
+        from arb.meteora_dlmm_source_bin_decoder import retained_mm_output_ceiling
+        bins=[{"bin_id":i,"price_q64":1<<64,"amount_x":10,"amount_y":1} for i in (2,1)]
+        rates=[{"bin_id":i,"effective_fee_rate":1} for i in (2,1)]
+        result=retained_mm_output_ceiling(bins,rates,x_to_y=True,fee_on_input=False,
+                                         limit_order_support=False)
+        self.assertEqual(result["gross_output_capacity"],"2")
+        self.assertEqual(result["net_output_ceiling"],"0")
+        self.assertEqual(result["output_fee_at_gross_capacity"],"2")
+        self.assertFalse(result["exact_input_fill_verified"])
+        self.assertFalse(result["protocol_exact_verified"])
+        result=retained_mm_output_ceiling(bins,rates,x_to_y=True,fee_on_input=True,
+                                         limit_order_support=False)
+        self.assertEqual(result["net_output_ceiling"],"2")
+
+    def test_unknown_fee_trajectory_and_matching_orders_fail_closed(self):
+        from arb.meteora_dlmm_source_bin_decoder import retained_mm_output_ceiling
+        bins=[{"bin_id":0,"price_q64":1<<64,"amount_x":1,"amount_y":1,
+               "open_order_amount":1,"processed_order_remaining_amount":0,"limit_order_ask_side":0}]
+        rates=[{"bin_id":0,"effective_fee_rate":1}]
+        self.assertIsNone(retained_mm_output_ceiling(bins,rates,x_to_y=True,
+            fee_on_input=False,limit_order_support=True))
+        with self.assertRaises(ValueError):
+            retained_mm_output_ceiling(bins,[{"bin_id":1,"effective_fee_rate":1}],
+                x_to_y=True,fee_on_input=False,limit_order_support=False)
+        with self.assertRaises(ValueError):
+            retained_mm_output_ceiling(bins,[{"bin_id":0,"effective_fee_rate":True}],
+                x_to_y=True,fee_on_input=False,limit_order_support=False)
+
+    def test_zero_fee_singleton_remains_possible(self):
+        from arb.meteora_dlmm_source_bin_decoder import retained_mm_output_ceiling
+        b=[{"bin_id":0,"price_q64":1<<64,"amount_x":0,"amount_y":1}]
+        result=retained_mm_output_ceiling(b,[{"bin_id":0,"effective_fee_rate":0}],
+            x_to_y=True,fee_on_input=False,limit_order_support=False)
+        self.assertEqual(result["net_output_ceiling"],"1")

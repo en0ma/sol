@@ -904,3 +904,75 @@ def source_directional_bin_size_plan(fixture, *, amount_in):
         "candidate_fee_endpoint_models":candidates,"single_output_boundary_model":singleton,
         "contextual_prefix_model":prefix,
         **({"contextual_order_capacity_model":order_plan} if order_plan is not None else {})}
+
+
+def retained_mm_output_ceiling(bins,rates,*,x_to_y,fee_on_input,limit_order_support):
+    """Upper bound after the modeled per-bin output fee, not a full fill."""
+    from arb.meteora_dlmm_bin_quote import output_fee_amount,DEN
+    if type(fee_on_input) is not bool:
+        raise ValueError("explicit DLMM output-fee denomination required")
+    cap=directional_mm_capacity(bins,x_to_y=x_to_y,limit_order_support=limit_order_support)
+    if cap["matching_orders_blocked"]:
+        return None
+    if (not isinstance(rates,list) or len(rates)!=len(bins)
+            or any(not isinstance(r,dict) or r.get("bin_id")!=b["bin_id"]
+                or type(r.get("effective_fee_rate")) is not int
+                or not 0<=r["effective_fee_rate"]<DEN for b,r in zip(bins,rates))):
+        raise ValueError("DLMM output ceiling fee trajectory differs from bin walk")
+    key="amount_y" if x_to_y else "amount_x"
+    funded=[]
+    for b,r in zip(bins,rates):
+        gross=b[key]
+        if not gross:
+            continue
+        rate=r["effective_fee_rate"]
+        fee=0 if fee_on_input else output_fee_amount(gross,rate)
+        funded.append({"bin_id":b["bin_id"],"gross_output":gross,
+            "effective_fee_rate":rate,"output_fee":fee,"net_output_ceiling":gross-fee})
+    gross=sum(r["gross_output"] for r in funded)
+    net=sum(r["net_output_ceiling"] for r in funded)
+    if gross!=cap["gross_output_capacity"]:
+        raise ValueError("DLMM output ceiling gross capacity differs")
+    return {"gross_output_capacity":str(gross),"net_output_ceiling":str(net),
+        "output_fee_at_gross_capacity":str(gross-net),"funded_bin_ceilings":funded,
+        "fee_on_input":fee_on_input,"exact_input_fill_verified":False,
+        "protocol_exact_verified":False,**SAFE}
+
+
+def source_contextual_mm_output_ceiling(fixture,leg_index):
+    """Reopen original bitmap, bin bytes and Clock for an output-fee ceiling.
+
+    Only a completed captured bitmap path with no matching order inventory
+    qualifies. Unknown array coverage and Clock are not zero capacity.
+    """
+    from arb.next_ten_fork_pool_probe import contextual_pricing_clock
+    from arb.meteora_dlmm import decode
+    from arb.meteora_dlmm_source_fee_decoder import dynamic_fee_rate_by_bin
+    evidence,bins=source_directional_mm_coverage(fixture,leg_index)
+    if (not bins or evidence["matching_orders_blocked"]
+            or evidence["bitmap_path_stop_reason"]!="BITMAP_COVERAGE_END"
+            or evidence["coverage_status"]!="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"):
+        return None
+    clock=contextual_pricing_clock(fixture)
+    if clock is None:
+        return None
+    pool=evidence["pool"]
+    raw=base64.b64decode(fixture["accounts"][pool]["data"][0],validate=True)
+    state=decode(raw)
+    schedule=dynamic_fee_rate_by_bin(raw,bin_step=state["bin_step"],
+        observed_unix=clock["clock"]["unix_timestamp"],active_bin_id=state["active_id"],
+        visited_bin_ids=[b["bin_id"] for b in bins],swap_x_for_y=evidence["input_is_x"],
+        allow_output_fee=True,verified_empty_arrays=evidence["verified_empty_arrays"],
+        **bitmap_gap_fee_options(fixture,pool,bins,state["active_id"],
+                                 evidence["verified_empty_arrays"]))
+    if schedule["fee_on_input"] is not evidence["fee_on_input"]:
+        raise ValueError("DLMM output ceiling source fee denomination differs")
+    ceiling=retained_mm_output_ceiling(bins,schedule["rates"],
+        x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
+        limit_order_support=evidence["limit_order_support"])
+    if ceiling is None:
+        return None
+    if ceiling["gross_output_capacity"]!=evidence["gross_output_capacity"]:
+        raise ValueError("DLMM contextual ceiling source capacity differs")
+    return {**evidence,**ceiling,"status":"SOURCE_DLMM_CONTEXTUAL_MM_OUTPUT_CEILING_ONLY",
+        "pricing_clock":clock,"total_protocol_liquidity_absent_proven":False,**SAFE}
