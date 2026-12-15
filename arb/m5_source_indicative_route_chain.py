@@ -730,6 +730,7 @@ DUST_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_AND_NATIVE_DUST_BOUNDARIES_V2
 RANGE_CAPACITY_REFINEMENT_POLICY="SOURCE_CLOCK_DLMM_DUST_AND_NATIVE_RANGE_BOUNDARIES_V3"
 EXACT_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_NATIVE_INTEGER_BOUNDARY_TARGETS_V4"
 OBSERVED_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_OBSERVED_NATIVE_BOUNDARY_TARGETS_V5"
+DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6"
 RANGE_REASONS={
     "orca":("Orca adaptive fee source model could not fully fill",
             "Orca source arrays exhausted before exact input"),
@@ -776,8 +777,42 @@ def native_dust_probe_amounts(observed,upper):
                    if min(upper,observed*f)>observed})
 
 
+def observed_downstream_output_targets(samples,*,leg_index,venues,pools,mints):
+    """Use only same-mint measured next-leg inputs as inverse-quote targets.
+
+    A downstream failure is evidence that the previous output reached a
+    particular integer amount, not that the next leg can execute it.
+    """
+    if (type(leg_index) is not int or not 0<=leg_index<len(venues)
+            or len(pools)!=len(venues) or len(mints)!=len(venues)+1):
+        raise ValueError("invalid downstream target topology")
+    values=set()
+    for sample in samples:
+        prefix=sample.get("blocked_native_prefix")
+        if not isinstance(prefix,dict) or prefix.get("completed_legs")!=leg_index+1:
+            continue
+        j=leg_index+1
+        if j>=len(venues):
+            raise ValueError("invalid downstream blocked leg")
+        n=prefix.get("blocked_leg_input")
+        if (sample.get("status")!="PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
+                or prefix.get("blocked_pool")!=pools[j] or prefix.get("blocked_venue")!=venues[j]
+                or prefix.get("blocked_leg_input_mint")!=mints[j]
+                or type(n) is not int or not 0<n<2**64
+                or any(prefix.get(k) is not False for k in (*SAFE,"full_route_quoted"))):
+            raise ValueError("downstream measured input identity differs")
+        values.add(n)
+    ordered=sorted(values)
+    if not ordered:
+        return []
+    anchors=sorted({ordered[0],ordered[len(ordered)//2],ordered[-1]})
+    # Nearby smaller integer targets probe around the observed next-leg
+    # limit; do not interpret a blocked amount as capacity or minimum.
+    return list(dict.fromkeys(n for x in anchors for n in (x//2,x-1,x) if n>0))[:5]
+
+
 def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=None,
-                                  range_only=False,exact_boundaries=False):
+                                  range_only=False,exact_boundaries=False,downstream_targets=False):
     """Reprice native dust failures on the retained Clock, then the full route.
 
     CPMM's existing integer inverse model provides direct per-leg targets.
@@ -791,6 +826,7 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
     if (type(upper) is not int or not 0<=upper<2**64
             or not isinstance(samples,list) or not 1<=len(samples)<=40
             or type(range_only) is not bool or type(exact_boundaries) is not bool
+            or type(downstream_targets) is not bool or (downstream_targets and not exact_boundaries)
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or any(fixture.get(k) is not False for k in SAFE)):
         raise ValueError("invalid native dust refinement request")
@@ -819,7 +855,8 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
             raise ValueError("native dust blocked sample source identity differs")
         groups.setdefault(i,[]).append((sample["amount"],prefix["blocked_leg_input"]))
     clock=contextual_pricing_clock(fixture)
-    result={"policy":(EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundaries else
+    result={"policy":(DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY if downstream_targets else
+        EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundaries else
         RANGE_CAPACITY_REFINEMENT_POLICY if range_only else DUST_CAPACITY_REFINEMENT_POLICY),
         "source_slot":slot,"manifest_sha256":manifest,
         "pricing_clock":clock,"upper_start_input":upper,"eligible_blocked_legs":sorted(groups),
@@ -905,11 +942,18 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
             if high<leg_upper:
                 proposed.update(native_dust_probe_amounts(high,leg_upper))
             proposed_order=None
+        extra_targets=[]
+        if downstream_targets and not range_only and venue in ("raydium_cpmm","raydium_amm_v4"):
+            extra_targets=observed_downstream_output_targets(samples,leg_index=i,
+                venues=venues,pools=pools,mints=mints)
+            row["measured_downstream_output_targets"]=extra_targets
+        target_outputs=tuple(dict.fromkeys((1,16,128,*extra_targets)))
+        boundary_candidates=[]
         if venue=="raydium_cpmm":
             from arb.fixture_config_quote_projection import source_cpmm_output_boundaries
             try:
                 boundaries=source_cpmm_output_boundaries(fixture,leg_index=i,observed_unix=unix,
-                    targets=(1,16,128),maximum_input=leg_upper)
+                    targets=target_outputs,maximum_input=leg_upper)
             except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
                 boundaries=None
             if boundaries is not None:
@@ -920,12 +964,14 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
                     raise ValueError("native CPMM dust boundary identity differs")
                 row["cpmm_boundaries"]=boundaries
                 proposed.update(boundaries["candidate_amounts"])
-        boundary_candidates=[]
+                if extra_targets:
+                    boundary_candidates.extend(r["input_base_units"] for r in boundaries["samples"]
+                        if r.get("status")=="SOURCE_MODEL_ONLY" and r["target_output_base_units"] in extra_targets)
         if exact_boundaries and not range_only and venue=="raydium_amm_v4":
             from arb.raydium_amm_v4_fixture_quote import source_amm_v4_output_boundaries
             try:
                 boundaries=source_amm_v4_output_boundaries(fixture,leg_index=i,
-                    targets=(1,16,128),maximum_input=leg_upper)
+                    targets=target_outputs,maximum_input=leg_upper)
             except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
                 boundaries=None
             if boundaries is not None:
@@ -935,6 +981,9 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
                         or any(boundaries.get(k) is not False for k in (*SAFE,"protocol_exact_verified","net_profit_verified"))):
                     raise ValueError("native AMM v4 dust boundary identity differs")
                 row["amm_v4_boundaries"]=boundaries
+                if extra_targets:
+                    boundary_candidates.extend(r["minimum_input"] for r in boundaries["boundaries"]
+                        if r["target_output"] in extra_targets)
                 boundary_candidates.extend(boundaries["candidate_amounts"])
         if exact_boundaries and range_only and venue=="meteora_damm_v2":
             from arb.meteora_damm_v2 import source_directional_range_capacity

@@ -1306,3 +1306,24 @@ class NativeRefinementComparisonTests(unittest.TestCase):
         with self.assertRaises(ValueError):compare_native_refinement_grids(old,changed)
         changed=deepcopy(new);changed["source_slot"]+=1
         with self.assertRaises(ValueError):compare_native_refinement_grids(old,changed)
+
+
+class DownstreamBoundaryTests(unittest.TestCase):
+    def test_targets_require_same_mint_and_leg_identity(self):
+        from arb.m5_source_indicative_route_chain import observed_downstream_output_targets
+        def sample(n):
+            return {"status":"PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE",
+                "blocked_native_prefix":{"completed_legs":1,"blocked_pool":"p1",
+                    "blocked_venue":"meteora_dlmm","blocked_leg_input_mint":"B",
+                    "blocked_leg_input":n,"full_route_quoted":False,**SAFE}}
+        opts={"leg_index":0,"venues":["raydium_cpmm","meteora_dlmm"],
+              "pools":["p0","p1"],"mints":["A","B","A"]}
+        rows=[sample(100),sample(1000)]
+        self.assertEqual(observed_downstream_output_targets(rows,**opts),[50,99,100,500,999])
+        rows[0]["blocked_native_prefix"]["blocked_leg_input_mint"]="A"
+        with self.assertRaises(ValueError):observed_downstream_output_targets(rows,**opts)
+    def test_v6_phase_dispatch(self):
+        from arb.m5_economic_campaign import economic_refinement_phases
+        from arb.m5_source_indicative_route_chain import DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+        self.assertEqual(economic_refinement_phases(DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY),
+            {"dlmm":True,"dust":True,"range":True,"exact_boundaries":True,"observed_dlmm":True})

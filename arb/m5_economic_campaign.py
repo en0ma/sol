@@ -323,6 +323,11 @@ def merge_economic_sample_plans(base,refined):
         "selection_reason":"POSITIVE_MODELED_MESSAGE_FEE_NET" if best else "REQUESTED_CONTROL"}
 
 
+def downstream_boundary_policy():
+    from arb.m5_source_indicative_route_chain import DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+    return DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+
+
 def economic_refinement_phases(policy):
     """Resolve the immutable policy before entering any native pricing phase.
 
@@ -332,18 +337,18 @@ def economic_refinement_phases(policy):
     """
     from arb.m5_source_indicative_route_chain import (
         DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,
-        EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+        EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
     if type(policy) is bool:
         return {"dlmm":policy,"dust":False,"range":False,
                 "exact_boundaries":False,"observed_dlmm":False}
     if type(policy) is not str or policy not in (DUST_CAPACITY_REFINEMENT_POLICY,
             RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,
-            OBSERVED_BOUNDARY_REFINEMENT_POLICY):
+            OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY):
         raise ValueError("explicit economic refinement policies required")
     return {"dlmm":True,"dust":True,
             "range":policy!=DUST_CAPACITY_REFINEMENT_POLICY,
-            "exact_boundaries":policy in (EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY),
-            "observed_dlmm":policy==OBSERVED_BOUNDARY_REFINEMENT_POLICY}
+            "exact_boundaries":policy in (EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY),
+            "observed_dlmm":policy in (OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)}
 
 
 def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
@@ -390,7 +395,8 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         dust=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
-            **({"exact_boundaries":True} if phases["exact_boundaries"] else {}))
+            **({"exact_boundaries":True} if phases["exact_boundaries"] else {}),
+            **({"downstream_targets":True} if capacity_refinement==downstream_boundary_policy() else {}))
         if dust["eligible_blocked_legs"]:
             meta["native_dust_refinement"]=dust
         if dust["additional_amounts"]:
@@ -401,7 +407,8 @@ def _economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_po
         from arb.m5_source_indicative_route_chain import source_native_dust_refinement
         ranges=source_native_dust_refinement(fixture,plan["samples"],
             upper=grid["additional_size_bound_base_units"],native_pricing_policy=native_pricing_policy,
-            range_only=True,**({"exact_boundaries":True} if phases["exact_boundaries"] else {}))
+            range_only=True,**({"exact_boundaries":True} if phases["exact_boundaries"] else {}),
+            **({"downstream_targets":True} if capacity_refinement==downstream_boundary_policy() else {}))
         if ranges["eligible_blocked_legs"]:
             meta["native_range_refinement"]=ranges
         if ranges["additional_amounts"]:
@@ -531,9 +538,9 @@ def validate_refined_grid(row,base_grid):
         expected["dlmm_capacity_refinement"]=capacity
     dust=meta.get("native_dust_refinement")
     if dust is not None:
-        from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
+        from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
         amounts=dust.get("additional_amounts");legs=dust.get("legs")
-        if (dust.get("policy") not in (DUST_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY)
+        if (dust.get("policy") not in (DUST_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
                 or dust.get("source_slot")!=row["source_slot"]
                 or dust.get("manifest_sha256")!=row["manifest_sha256"]
                 or dust.get("pricing_clock")!=plan["pricing_clock"]
@@ -549,9 +556,9 @@ def validate_refined_grid(row,base_grid):
         expected["native_dust_refinement"]=dust
     ranges=meta.get("native_range_refinement")
     if ranges is not None:
-        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
+        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
         amounts=ranges.get("additional_amounts");legs=ranges.get("legs")
-        if (ranges.get("policy") not in (RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+        if (ranges.get("policy") not in (RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
                 or ranges.get("source_slot")!=row["source_slot"]
                 or ranges.get("manifest_sha256")!=row["manifest_sha256"]
                 or ranges.get("pricing_clock")!=plan["pricing_clock"]
@@ -2306,7 +2313,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     """
     from arb.m5_source_indicative_route_chain import (
         DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS,
-        RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,native_range_blocked)
+        RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,native_range_blocked)
     if type(observed_boundary) is not bool or (observed_boundary and
             (exact_boundary or extended_range or baseline_run!=49496468555)):
         raise ValueError("observed DLMM boundary experiment requires pinned Dec15 source")
@@ -2740,7 +2747,7 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
     elif plan.get("policy")==PRIMARY_332_TIMESTAMP_POSITIVE_POLICY:
         rebuilt=archived_332_timestamp_positive_plan(source_directory,results_directory,audit_directory)
     else:
-        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
+        from arb.m5_source_indicative_route_chain import RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
             baseline_run=plan.get("baseline_run"),extended_range=plan.get("policy")==RANGE_CAPACITY_REFINEMENT_POLICY,
             exact_boundary=plan.get("policy")==EXACT_BOUNDARY_REFINEMENT_POLICY,
@@ -3231,8 +3238,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False):
     import os
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
-    if ((type(capacity_refinement) is not bool and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY))
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+    if ((type(capacity_refinement) is not bool and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY))
             or native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY)
             or (historical_baseline and (native_pricing_policy is not None or capacity_refinement))):
         raise ValueError("invalid fresh economic pricing policy")
@@ -3420,11 +3427,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     native_pricing_policy=report.get("native_pricing_policy")
     from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
     capacity_policy=report.get("capacity_refinement_policy")
-    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY
-    if capacity_policy not in (None,DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY) or (historical is not None and capacity_policy is not None):
+    from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+    if capacity_policy not in (None,DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY) or (historical is not None and capacity_policy is not None):
         raise ValueError("invalid audited DLMM capacity refinement policy")
     capacity_refinement=(capacity_policy if capacity_policy in
-        (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY) else capacity_policy is not None)
+        (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY) else capacity_policy is not None)
     if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY) or (
             historical is not None and native_pricing_policy is not None):
         raise ValueError("invalid audited economic native pricing policy")
@@ -3474,7 +3481,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
                 raise ValueError("economic blocked pricing lacks explicit error")
             if "size_grid" in priced and source_size_grid(f)!=priced["size_grid"]:
                 raise ValueError("economic blocked pricing grid differs")
-            if capacity_refinement==OBSERVED_BOUNDARY_REFINEMENT_POLICY:
+            if capacity_refinement in (OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY):
                 rebuilt=price_captured_route(f,original,
                     optimize_positive=report.get("positive_peak_policy")==PEAK_REFINEMENT_POLICY,
                     native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement)
