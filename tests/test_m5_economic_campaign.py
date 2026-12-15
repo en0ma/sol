@@ -1062,3 +1062,61 @@ class DlmmEconomicCapacityOrderingTests(unittest.TestCase):
         row["source_cliff_hints"][0]["matching_orders_blocked"]=True
         with self.assertRaises(ValueError):
             primary_fragile_capacity_directions([row])
+
+
+class ManifestGridPerformanceTests(unittest.TestCase):
+    def fixture(self):
+        from arb.source_snapshot_manifest import digest
+        accounts={"pool":{"data":["AQID","base64"],"owner":"p","executable":False,
+                          "lamports":1,"rentEpoch":18446744073709551615}}
+        return {"accounts":accounts,"state_account_addresses":["pool"],
+                "state_account_count":1,"state_accounts_observed_slot":42,
+                "state_account_manifest_sha256":digest(accounts,["pool"],42)}
+
+    def test_scoped_manifest_hashes_once_and_checks_each_account(self):
+        from arb import source_snapshot_manifest as m
+        from unittest.mock import patch
+        f=self.fixture()
+        with patch.object(m,"digest",wraps=m.digest) as hashed:
+            with m.verified_manifest_scope(f):
+                for _ in range(20):
+                    self.assertTrue(m.verify(f))
+                self.assertEqual(hashed.call_count,1)
+                f["accounts"]["pool"]["lamports"]=True
+                with self.assertRaises(ValueError):m.verify(f)
+                f["accounts"]["pool"]["lamports"]=1
+                self.assertTrue(m.verify(f))
+                other=deepcopy(f)
+                m.verify(other)
+                self.assertEqual(hashed.call_count,2)
+                f["accounts"]["pool"]["data"][0]="AAAA"
+                f["state_account_manifest_sha256"]=m.digest(f["accounts"],["pool"],42)
+                with self.assertRaises(ValueError):m.verify(f)
+            self.assertTrue(m.verify(f))
+
+    def test_no_shortcut_for_float_or_noncanonical_json_types(self):
+        from arb import source_snapshot_manifest as m
+        from unittest.mock import patch
+        f=self.fixture()
+        f["accounts"]["pool"]["value"]=0.0
+        f["state_account_manifest_sha256"]=m.digest(f["accounts"],["pool"],42)
+        with patch.object(m,"digest",wraps=m.digest) as hashed:
+            with m.verified_manifest_scope(f):
+                m.verify(f);m.verify(f)
+                self.assertEqual(hashed.call_count,2)
+                f["accounts"]["pool"]["value"]=-0.0
+                with self.assertRaises(ValueError):m.verify(f)
+
+    def test_scope_reset_and_nested_fixture_are_independent(self):
+        from arb import source_snapshot_manifest as m
+        from unittest.mock import patch
+        f=self.fixture();g=deepcopy(f)
+        with patch.object(m,"digest",wraps=m.digest) as hashed:
+            with m.verified_manifest_scope(f):
+                m.verify(f)
+                with m.verified_manifest_scope(g):
+                    m.verify(g);m.verify(g);m.verify(f)
+                m.verify(f)
+                self.assertEqual(hashed.call_count,3)
+            m.verify(f)
+            self.assertEqual(hashed.call_count,4)

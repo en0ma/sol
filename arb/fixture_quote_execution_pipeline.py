@@ -7,7 +7,7 @@ fixture; no forged fee/price fields are filled in. A synthetic decoder is NOT
 source authentication. Incompatible receipts return UNVERIFIED.
 """
 import base64
-from arb.source_snapshot_manifest import verify
+from arb.source_snapshot_manifest import verify,verified_manifest_scope
 from arb.next_ten_fork_pool_probe import PROGRAMS,DECODERS,MINT_KEYS
 from arb.authenticated_quote_provider import from_snapshot
 from arb.fixture_quote_binding import bind
@@ -33,7 +33,8 @@ def fixture_decode_scope(fixture):
     """
     token=_decoded_scope.set({"fixture":fixture,"binding":None,"rows":None})
     try:
-        yield
+        with verified_manifest_scope(fixture):
+            yield
     finally:
         _decoded_scope.reset(token)
 
