@@ -1165,3 +1165,20 @@ class EconomicHeapOrderingTests(unittest.TestCase):
         self.assertEqual(diverse_capture_order(routes,primary),expected)
         rng.shuffle(routes)
         self.assertEqual(diverse_capture_order(routes,primary),expected)
+
+
+class RetainedPositiveArtifactPinTests(unittest.TestCase):
+    def test_digest_checked_before_json_parse(self):
+        import tempfile
+        import hashlib
+        from pathlib import Path
+        from arb.m5_retained_positive_replay import read_pinned_json
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"evidence.json"
+            raw=b'{"amount":3162}'
+            digest=hashlib.sha256(raw).hexdigest()
+            path.write_bytes(raw)
+            self.assertEqual(read_pinned_json(path,digest),{"amount":3162})
+            path.write_bytes(b'{"amount":3163}')
+            with self.assertRaisesRegex(ValueError,"digest differs"):
+                read_pinned_json(path,digest)

@@ -53,6 +53,48 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Profile the actual retained manifest and full candidate population
+        run: |
+          python3 - <<'PY'
+          import json,os,time
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify,verified_manifest_scope
+          from arb.m5_economic_campaign import diverse_capture_order
+          from arb.m5_retained_positive_replay import read_pinned_json,DEC15_DIGESTS
+          root=Path(os.environ["RUNNER_TEMP"])
+          source=root/"source"
+          inventory=read_pinned_json(source/"economic-source-inventory.json",
+                                     DEC15_DIGESTS["economic-source-inventory.json"])
+          fixture=read_pinned_json(source/"economic-source-00137.json",
+              "816bc04589fc9e1f23c417a94a2f039f7a9194922129d6171a344b65abfe9f58")
+          start=time.perf_counter()
+          for _ in range(100):assert verify(fixture)
+          full=time.perf_counter()-start
+          start=time.perf_counter()
+          with verified_manifest_scope(fixture):
+              for _ in range(100):assert verify(fixture)
+          scoped=time.perf_counter()-start
+          candidates=inventory["candidate_routes"]
+          start=time.perf_counter()
+          ordered=diverse_capture_order(candidates,[])
+          ordering=time.perf_counter()-start
+          assert len(ordered)==len(candidates)==3266
+          assert {r["id"] for r in ordered}=={r["id"] for r in candidates}
+          assert ordered==diverse_capture_order(candidates[::-1],[])
+          result={"status":"RETAINED_CPU_PROFILE_ONLY","manifest_verifications":100,
+                  "full_hash_seconds":full,"scoped_seconds":scoped,
+                  "candidate_count":len(candidates),"ordering_seconds":ordering,
+                  "profile_primary_start_preference":[],"fresh_source_capture":False,
+                  "net_profit_verified":False,"actionable":False,"broadcast":False,
+                  "live_execution_approved":False}
+          (root/"retained-cpu-profile.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-dec15-cpu-profile
+          path: ${{ runner.temp }}/retained-cpu-profile.json
+          if-no-files-found: error
       - name: Start isolated fork and replay original accepted control
         run: |
           test -z "$SURFPOOL_DATASOURCE_RPC_URL"
