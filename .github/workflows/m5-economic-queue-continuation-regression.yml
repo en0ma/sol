@@ -43,16 +43,24 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-three-hop-original-inventory
           path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/topology
       - name: Reopen actual original candidate queue and derive next 900 exact identities
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 - <<'PY'
           import json,os
           from pathlib import Path
-          from arb.m5_economic_continuation import initial_progress,plan_window,read_json,raw_digest
+          from arb.m5_economic_continuation import initial_progress,plan_window,read_json,raw_digest,reopen_historical_queue,validate_window_pool_topology
           root=Path(os.environ["RUNNER_TEMP"])
-          source=root/"source/economic-source-inventory.json"
-          primary=read_json(root/"primary/three-hop-inventory.json")["routes"]
+          topology=reopen_historical_queue(root/"source",root/"topology",root/"primary/three-hop-inventory.json",root/"queue")
+          assert topology["historical_layout"]=="triangles" and topology["source_pool_count"]==2211
+          source=root/"queue/economic-source-inventory.json"
+          primary=read_json(root/"queue/three-hop-inventory.json")["routes"]
           progress=initial_progress(source,root/"results/economic-offline-report.json",
               root/"audit/economic-independent-audit.json",primary)
           assert progress["candidate_count"]==3254
@@ -66,7 +74,11 @@ jobs:
           assert window["start_offset"]==231 and window["stop_offset"]==1131
           assert window["global_candidate_ids"][0]=="EC-00231"
           assert window["global_candidate_ids"][-1]=="EC-01130"
-          result={"status":"RETAINED_CONTINUATION_QUEUE_PLAN_RECHECKED_NOT_CAPTURED",
+          readiness=read_json(root/"queue/full-authenticated-pool-inventory.json")
+          pools=[{"venue":v,"address":p["pool"],"mints":p["mints"]}
+              for v,records in readiness["authenticated_pools"].items() for p in records]
+          assert validate_window_pool_topology(window,pools,primary)==window["candidate_routes"]
+          result={"topology":topology,"status":"RETAINED_CONTINUATION_QUEUE_PLAN_RECHECKED_NOT_CAPTURED",
               "candidate_count":progress["candidate_count"],"attempted":progress["attempted_candidates"],
               "unattempted":progress["unattempted_candidates"],"next_window":window,
               "fresh_capture_performed":False,"actionable":False,"broadcast":False,

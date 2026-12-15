@@ -31,6 +31,65 @@ def raw_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def reopen_historical_queue(source_root,topology_root,primary_path,output):
+    """Select the primary artifact namespace, never its nested recent controls.
+
+    Old source artifacts contain triangles/isolated-recent/three-hop-inventory.json
+    as well as the actual primary inventory. A recursive basename lookup
+    therefore cannot identify the primary route population.
+    """
+    from shutil import copyfile
+    source=Path(source_root)/"economic-source-inventory.json"
+    topology=Path(topology_root);primary=Path(primary_path);root=Path(output)
+    layouts=[p for p in (topology/"triangles",topology)
+             if (p/"full-authenticated-pool-inventory.json").is_file()
+             and (p/"three-hop-inventory.json").is_file()]
+    if len(layouts)!=1:
+        raise ValueError("historical primary topology artifact layout differs")
+    layout=layouts[0]
+    if (layout/"three-hop-inventory.json").read_bytes()!=primary.read_bytes():
+        raise ValueError("historical primary inventory differs from independent original artifact")
+    base=read_json(source);original=read_json(primary)["routes"]
+    validate_candidate_manifest(base,original)
+    validate_source_inventory(base)
+    readiness=read_json(layout/"full-authenticated-pool-inventory.json")
+    from arb.m5_seven_venue_route_scan import ORDER
+    if (readiness.get("source")!="READ_ONLY_MAINNET_BACKED_SURFPOOL"
+            or readiness.get("source_pool_count_limit") is not None
+            or any(readiness.get(k) is not False for k in SAFE)
+            or set(readiness.get("authenticated_pools",{}))!=set(ORDER)):
+        raise ValueError("historical primary topology not unrestricted and source authenticated")
+    pools=[]
+    for venue,records in readiness["authenticated_pools"].items():
+        for p in records:
+            if (p.get("venue")!=venue or p.get("authenticated") is not True
+                    or type(p.get("slot")) is not int or p["slot"]<0
+                    or any(p.get(k) is not False for k in SAFE)):
+                raise ValueError("historical topology contains unauthenticated pool hint")
+            pools.append({"venue":venue,"address":p["pool"],"mints":p["mints"]})
+    if len(pools)!=base["source_pool_count"]:
+        raise ValueError("historical topology pool count differs from original candidate inventory")
+    lookup={}
+    for p in pools:
+        key=(p["venue"],p["address"]);mints=frozenset(p["mints"])
+        if key in lookup or len(mints)!=2:
+            raise ValueError("historical topology contains duplicate or malformed pool")
+        lookup[key]=mints
+    for row in base["candidate_routes"]:
+        for leg in row["legs"]:
+            if lookup.get((leg["venue"],leg["pool"]))!=frozenset((leg["input"],leg["output"])):
+                raise ValueError("historical candidate leg outside original topology")
+    root.mkdir(parents=True,exist_ok=True)
+    for path,name in ((source,"economic-source-inventory.json"),(primary,"three-hop-inventory.json"),
+                      (layout/"full-authenticated-pool-inventory.json","full-authenticated-pool-inventory.json")):
+        copyfile(path,root/name)
+    return {"status":"HISTORICAL_PRIMARY_QUEUE_TOPOLOGY_RECHECKED",
+        "candidate_count":len(base["candidate_routes"]),"source_pool_count":len(pools),
+        "primary_inventory_sha256":raw_digest(primary),"source_inventory_sha256":raw_digest(source),
+        "historical_layout":"triangles" if layout==topology/"triangles" else "flat",
+        "fresh_source_capture":False,**SAFE}
+
+
 def window_search_metadata(window,primary_rows):
     return {"per_length":{str(h):{"anchors_searched":0,"truncated_anchors":0,
                 "routes":sum(r["hops"]==h for r in window["candidate_routes"])}

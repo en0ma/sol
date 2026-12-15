@@ -66,21 +66,27 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-three-hop-source-fixtures
           path: ${{ runner.temp }}/legacy-topology
+      - uses: actions/download-artifact@v4
+        if: inputs.baseline_run != ''
+        with:
+          run-id: ${{ inputs.baseline_run }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/legacy-primary
       - name: Reopen retained historical queue without reusing account bytes
         if: inputs.baseline_run != ''
         run: |
-          mkdir -p "$RUNNER_TEMP/queue"
-          cp "$RUNNER_TEMP/legacy-source/economic-source-inventory.json" "$RUNNER_TEMP/queue/"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 - <<'PY'
-          import os,shutil
+          import os,json
           from pathlib import Path
+          from arb.m5_economic_continuation import reopen_historical_queue
           root=Path(os.environ["RUNNER_TEMP"])
-          for name in ("full-authenticated-pool-inventory.json","three-hop-inventory.json"):
-              paths=list((root/"legacy-topology").rglob(name))
-              if len(paths)!=1:raise ValueError("historical topology artifact identity differs")
-              shutil.copyfile(paths[0],root/"queue"/name)
+          result=reopen_historical_queue(root/"legacy-source",root/"legacy-topology",
+              root/"legacy-primary/three-hop-inventory.json",root/"queue")
+          print(json.dumps(result))
           PY
-          rm -rf "$RUNNER_TEMP/legacy-source" "$RUNNER_TEMP/legacy-topology"
+          rm -rf "$RUNNER_TEMP/legacy-source" "$RUNNER_TEMP/legacy-topology" "$RUNNER_TEMP/legacy-primary"
       - uses: actions/download-artifact@v4
         with:
           run-id: ${{ inputs.baseline_run || github.run_id }}

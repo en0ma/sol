@@ -119,3 +119,33 @@ class EconomicContinuationTests(unittest.TestCase):
             root=Path(td);baseline=artifact_set(root/"base",source([route(i) for i in range(3)],1))
             baseline[1].write_text(baseline[1].read_text()+" ")
             with self.assertRaises(ValueError):initial_progress(*baseline,[])
+
+
+class HistoricalQueueArtifactTests(unittest.TestCase):
+    def test_nested_recent_control_is_not_primary_inventory(self):
+        from arb.m5_economic_continuation import reopen_historical_queue
+        from arb.m5_seven_venue_route_scan import ORDER
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);src=root/"source";src.mkdir()
+            top=root/"legacy"/"triangles";recent=top/"isolated-recent";recent.mkdir(parents=True)
+            primary=root/"original.json";primary.write_text(json.dumps({"routes":[]}))
+            (top/"three-hop-inventory.json").write_bytes(primary.read_bytes())
+            (recent/"three-hop-inventory.json").write_text(json.dumps({"routes":[{"unrelated":True}]}))
+            inventory=source([route(0),route(1)],1)
+            inventory["source_pool_count"]=4
+            (src/"economic-source-inventory.json").write_text(json.dumps(inventory))
+            pools={v:[] for v in ORDER}
+            for r in inventory["candidate_routes"]:
+                for leg in r["legs"]:
+                    pools[leg["venue"]].append({"venue":leg["venue"],"pool":leg["pool"],
+                        "mints":[leg["input"],leg["output"]],"slot":42,"authenticated":True,**SAFE})
+            readiness={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL","source_pool_count_limit":None,
+                "authenticated_pools":pools,**SAFE}
+            (top/"full-authenticated-pool-inventory.json").write_text(json.dumps(readiness))
+            got=reopen_historical_queue(src,root/"legacy",primary,root/"queue")
+            self.assertEqual(got["historical_layout"],"triangles")
+            self.assertEqual((root/"queue/three-hop-inventory.json").read_bytes(),primary.read_bytes())
+            self.assertEqual(got["source_pool_count"],4)
+            primary.write_text(json.dumps({"routes":[]},indent=2))
+            with self.assertRaisesRegex(ValueError,"independent original"):
+                reopen_historical_queue(src,root/"legacy",primary,root/"bad")
