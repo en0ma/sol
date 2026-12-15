@@ -219,11 +219,13 @@ def capture_priority_indices(routes, *, retries_per_start=3):
 
 
 def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, *,
-                          retries_per_start=3,fragile_by_start=None):
+                          retries_per_start=3,fragile_by_start=None,observed_fragile=None):
     """Return a next untried route; reserve fresh starts before duplicates."""
     fragile_by_start={} if fragile_by_start is None else fragile_by_start
+    observed_fragile=set() if observed_fragile is None else observed_fragile
     def avoids_fragile(mint,index):
-        return not any((leg.get("pool"),leg.get("input")) in fragile_by_start.get(mint,set())
+        directions=fragile_by_start.get(mint,set())|observed_fragile
+        return not any((leg.get("pool"),leg.get("input")) in directions
                        for leg in routes[index]["legs"])
     for depth in range(retries_per_start):
         for mint in starts:
@@ -233,8 +235,8 @@ def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, 
             earlier=[routes[i] for i in indices if i in attempted]
             if depth==0:
                 # First pass always covers every distinct starting token.
-                if indices and indices[0] not in attempted:
-                    return indices[0]
+                if indices and not earlier:
+                    return next((ix for ix in indices if avoids_fragile(mint,ix)),indices[0])
                 continue
             # Later retries should test independent source-account hypotheses
             # before rotating the same failing pool direction. Direction
@@ -379,6 +381,44 @@ def source_zero_range_retry_evidence(row,fixture,error):
         "net_profit_verified":False,**SAFE}
 
 
+DLMM_CAPACITY_HINT_POLICY="SOURCE_DLMM_CONTEXTUAL_DIRECTION_CAPACITY_V1"
+DLMM_EMPTY_HINT="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT"
+DLMM_SINGLE_HINT="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT"
+DLMM_FEE_ZERO_HINT="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_ZERO_NET_MM_OUTPUT"
+
+
+def source_dlmm_direction_hint(fixture,leg_index):
+    """Use the same original bitmap for gross and contextual fee bounds."""
+    from arb.meteora_dlmm_source_bin_decoder import (
+        source_directional_mm_coverage,source_contextual_mm_output_ceiling)
+    observation,_=source_directional_mm_coverage(fixture,leg_index)
+    if (observation.get("status")!="SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY"
+            or observation.get("matching_orders_blocked") is not False
+            or observation.get("walked_bins",0)<=0
+            or observation.get("bitmap_path_stop_reason")!="BITMAP_COVERAGE_END"
+            or observation.get("coverage_status")!="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
+            or any(observation.get(k) is not False for k in SAFE)):
+        return None
+    gross=observation.get("gross_output_capacity")
+    funded=observation.get("funded_bins")
+    if funded==0 and gross=="0":
+        status=DLMM_EMPTY_HINT
+    else:
+        # A small output-fee window can be exhausted by per-bin rounding.
+        # Do not model missing orders or use an execution-time Clock here.
+        if (fixture.get("contextual_source_clock") is not None
+                and observation.get("fee_on_input") is False
+                and isinstance(gross,str) and gross.isdecimal() and 0<int(gross)<=64):
+            ceiling=source_contextual_mm_output_ceiling(fixture,leg_index)
+            if ceiling is not None and ceiling["net_output_ceiling"]=="0":
+                return {**ceiling,"status":DLMM_FEE_ZERO_HINT,"leg_index":leg_index}
+        if funded!=1 or gross!="1" or leg_index>=len(fixture["route_venues"])-1:
+            return None
+        status=DLMM_SINGLE_HINT
+    return {**observation,"leg_index":leg_index,"status":status,
+            "total_protocol_liquidity_absent_proven":False}
+
+
 def source_cliff_hints(fixture):
     """Fresh direction-specific observations, never signed rejection verdicts.
 
@@ -403,26 +443,9 @@ def source_cliff_hints(fixture):
             continue
         if venue=="meteora_dlmm":
             try:
-                observation,_=source_directional_mm_coverage(fixture,i)
-                # Do not interpret a missing array, initial active-array
-                # shift, or unknown extension as absence of all liquidity.
-                # This only labels a captured MM prefix with no usable
-                # output, and never rejects the pool or its reverse side.
-                funded=observation.get("funded_bins")
-                gross=observation.get("gross_output_capacity")
-                exhausted=(funded==0 and gross=="0")
-                singleton=(funded==1 and gross=="1" and i<len(fixture["route_venues"])-1)
-                if (observation.get("status")=="SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY"
-                        and (exhausted or singleton)
-                        and observation.get("matching_orders_blocked") is False
-                        and observation.get("walked_bins",0)>0
-                        and observation.get("bitmap_path_stop_reason")=="BITMAP_COVERAGE_END"
-                        and observation.get("coverage_status")=="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
-                        and all(observation.get(k) is False for k in SAFE)):
-                    hints.append({**observation,"leg_index":i,
-                        "status":("SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" if exhausted
-                                  else "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT"),
-                        "total_protocol_liquidity_absent_proven":False})
+                hint=source_dlmm_direction_hint(fixture,i)
+                if hint is not None:
+                    hints.append(hint)
             except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
                 errors.append({"leg_index":i,"error_class":type(exc).__name__})
             continue
@@ -502,6 +525,7 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
     captured_starts=set()
     attempted=set()
     fragile_by_start={}
+    observed_fragile=set()
     # For unsharded CI, try unserved mint starts first. Legacy shard paths
     # retain their original route modulo assignment.
     while True:
@@ -509,7 +533,8 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             break
         if shard_count==1 and target is not None:
             index=capture_attempt_order(graph["routes"],by_start,starts,
-                                        captured_starts,attempted,fragile_by_start=fragile_by_start)
+                                        captured_starts,attempted,fragile_by_start=fragile_by_start,
+                                        observed_fragile=observed_fragile)
             if index is None:
                 break
             route=graph["routes"][index]
@@ -560,6 +585,8 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             if shard_count==1 and target is not None and not any(
                     "leg_index" not in error for error in errors):
                 entry["source_damm_range_policy"]=DAMM_RANGE_HINT_POLICY
+                if capture_context_clock:
+                    entry["source_dlmm_capacity_policy"]=DLMM_CAPACITY_HINT_POLICY
             # A fresh DLMM zero-output observation is stronger than a
             # historical failure hint. Allow another candidate for the
             # same start if one remains, retaining the captured original
@@ -569,8 +596,11 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             fragile_directions={(h.get("pool"),h.get("input_mint")) for h in hints
                 if h.get("status") in ("SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
                                        "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT",
-                                       "SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT")
+                                       "SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT",
+                                       DLMM_FEE_ZERO_HINT)
                 and isinstance(h.get("pool"),str) and isinstance(h.get("input_mint"),str)}
+            if capture_context_clock:
+                observed_fragile.update(fragile_directions)
             # Reorder only the remaining same-start queue: an alternative
             # must avoid every freshly observed fragile direction. A reverse
             # direction or a different pool is a new source hypothesis.
@@ -587,6 +617,8 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             elif independent_alternative and prior_deferred<1:
                 if any(h.get("status")=="SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT" for h in hints):
                     entry["source_selection"]="CAPTURED_DAMM_ZERO_RANGE_DIRECTION_ALTERNATIVE_DEFERRED"
+                elif any(h.get("status")==DLMM_FEE_ZERO_HINT for h in hints):
+                    entry["source_selection"]="CAPTURED_DLMM_ZERO_NET_DIRECTION_ALTERNATIVE_DEFERRED"
                 elif any(h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" for h in hints):
                     entry["source_selection"]="CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
                 else:

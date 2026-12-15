@@ -504,3 +504,28 @@ class DammZeroRangeSignedRetryTests(unittest.TestCase):
             row["source_cliff_hints"][0]["gross_output_capacity"]="1"
             with self.assertRaises(ValueError):
                 audit_source_damm_range_hints(row,fixture)
+
+
+class DlmmContextualDirectionSelectionTests(unittest.TestCase):
+    def test_global_direction_preference_preserves_start_and_reverse(self):
+        rows=[route("A","bad"),route("A","good"),route("B","b")]
+        by_start={"A":[0,1],"B":[2]}
+        self.assertEqual(capture_attempt_order(rows,by_start,["A","B"],set(),set(),
+            observed_fragile={("bad","A")}),1)
+        self.assertEqual(capture_attempt_order(rows,by_start,["A","B"],set(),{1},
+            observed_fragile={("bad","A")}),2)
+        self.assertEqual(capture_attempt_order(rows,by_start,["A","B"],set(),set(),
+            observed_fragile={("bad","X")}),0)
+
+    def test_contextual_fee_zero_hint_requires_native_ceiling(self):
+        from arb.m5_three_hop_atomic_inventory import source_dlmm_direction_hint,DLMM_FEE_ZERO_HINT,SAFE
+        obs={"status":"SOURCE_DLMM_DIRECTIONAL_MM_CAPACITY_ONLY","funded_bins":1,
+             "gross_output_capacity":"1","matching_orders_blocked":False,"walked_bins":10,
+             "fee_on_input":False,"bitmap_path_stop_reason":"BITMAP_COVERAGE_END",
+             "coverage_status":"CAPTURED_DIRECTIONAL_WINDOW_LIMIT",**SAFE}
+        fixture={"route_venues":["meteora_dlmm","orca"],"contextual_source_clock":{}}
+        with patch("arb.meteora_dlmm_source_bin_decoder.source_directional_mm_coverage",
+                   return_value=(obs,[])),patch(
+                   "arb.meteora_dlmm_source_bin_decoder.source_contextual_mm_output_ceiling",
+                   return_value={**obs,"net_output_ceiling":"0","total_protocol_liquidity_absent_proven":False}):
+            self.assertEqual(source_dlmm_direction_hint(fixture,0)["status"],DLMM_FEE_ZERO_HINT)

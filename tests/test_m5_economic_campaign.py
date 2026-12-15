@@ -1033,3 +1033,32 @@ class DammDirectionEconomicOrderingTests(unittest.TestCase):
         primary[0]["source_cliff_hints"][0]["input_mint"]="X"
         with self.assertRaises(ValueError):
             primary_zero_range_directions(primary)
+
+
+class DlmmEconomicCapacityOrderingTests(unittest.TestCase):
+    def test_empty_direction_is_preference_not_exclusion(self):
+        from arb.m5_economic_campaign import primary_fragile_capacity_directions,diverse_capture_order
+        from arb.m5_three_hop_atomic_inventory import DLMM_CAPACITY_HINT_POLICY,DLMM_EMPTY_HINT
+        row={"mints":["A","X","A"],"venues":["meteora_dlmm","orca"],
+             "pools":["thin","return"],"source_dlmm_capacity_policy":DLMM_CAPACITY_HINT_POLICY,
+             "source_cliff_hints":[{"status":DLMM_EMPTY_HINT,"leg_index":0,"pool":"thin",
+                 "input_mint":"A","gross_output_capacity":"0","matching_orders_blocked":False,
+                 "bitmap_path_stop_reason":"BITMAP_COVERAGE_END",
+                 "coverage_status":"CAPTURED_DIRECTIONAL_WINDOW_LIMIT",
+                 "total_protocol_liquidity_absent_proven":False,
+                 "source_slot":42,"manifest_sha256":"a"*64,**SAFE}]}
+        blocked=route("A",2,"thin")
+        blocked["legs"][0].update(venue="meteora_dlmm",pool="thin",output="X")
+        blocked["legs"][1]["input"]="X"
+        good=route("A",2,"good")
+        reverse=route("X",2,"reverse")
+        reverse["legs"][0].update(venue="meteora_dlmm",pool="thin",output="A")
+        reverse["legs"][1]["input"]="A"
+        ordered=diverse_capture_order([blocked,good,reverse],[row],prefer_capacity_directions=True)
+        self.assertEqual(len(ordered),3)
+        self.assertLess(ordered.index(good),ordered.index(blocked))
+        self.assertLess(ordered.index(reverse),ordered.index(blocked))
+        self.assertEqual(primary_fragile_capacity_directions([row]),frozenset({("meteora_dlmm","thin","A")}))
+        row["source_cliff_hints"][0]["matching_orders_blocked"]=True
+        with self.assertRaises(ValueError):
+            primary_fragile_capacity_directions([row])

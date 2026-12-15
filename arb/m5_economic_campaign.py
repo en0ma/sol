@@ -600,7 +600,45 @@ def primary_zero_range_directions(primary_rows):
     return frozenset(directions)
 
 
-def diverse_capture_order(routes,primary_rows,*,prefer_source_directions=False):
+DIVERSE_CAPTURE_CAPACITY_ORDER="WSOL_THEN_START_ROUNDS_RETAINED_CAPACITY_AVOIDANCE_V3"
+
+
+def primary_fragile_capacity_directions(primary_rows):
+    """Use authenticated DLMM capacity observations only as preferences."""
+    from arb.m5_three_hop_atomic_inventory import (
+        DLMM_CAPACITY_HINT_POLICY,DLMM_EMPTY_HINT,DLMM_FEE_ZERO_HINT)
+    directions=set(primary_zero_range_directions(primary_rows))
+    for row in primary_rows:
+        if row.get("source_dlmm_capacity_policy")!=DLMM_CAPACITY_HINT_POLICY:
+            continue
+        venues=row["venues"];pools=row["pools"];mints=row["mints"]
+        for hint in row.get("source_cliff_hints",[]):
+            status=hint.get("status")
+            if status not in (DLMM_EMPTY_HINT,DLMM_FEE_ZERO_HINT):
+                continue
+            index=hint.get("leg_index")
+            if (type(index) is not int or not 0<=index<len(venues)
+                    or len(venues)!=len(pools) or len(mints)!=len(pools)+1
+                    or venues[index]!="meteora_dlmm" or hint.get("pool")!=pools[index]
+                    or hint.get("input_mint")!=mints[index]
+                    or hint.get("matching_orders_blocked") is not False
+                    or hint.get("bitmap_path_stop_reason")!="BITMAP_COVERAGE_END"
+                    or hint.get("coverage_status")!="CAPTURED_DIRECTIONAL_WINDOW_LIMIT"
+                    or hint.get("total_protocol_liquidity_absent_proven") is not False
+                    or type(hint.get("source_slot")) is not int or hint["source_slot"]<0
+                    or not isinstance(hint.get("manifest_sha256"),str)
+                    or len(hint["manifest_sha256"])!=64
+                    or any(hint.get(k) is not False for k in SAFE)
+                    or (status==DLMM_EMPTY_HINT and hint.get("gross_output_capacity")!="0")
+                    or (status==DLMM_FEE_ZERO_HINT and (hint.get("net_output_ceiling")!="0"
+                        or hint.get("fee_on_input") is not False))):
+                raise ValueError("unbound primary DLMM capacity scheduling hint")
+            directions.add((venues[index],pools[index],mints[index]))
+    return frozenset(directions)
+
+
+def diverse_capture_order(routes,primary_rows,*,prefer_source_directions=False,
+                          prefer_capacity_directions=False):
     """Schedule the sampled topology, not price or profitability predictions.
 
     Keep all candidates. Preserve direct-WSOL priority and interleave hop
@@ -611,7 +649,10 @@ def diverse_capture_order(routes,primary_rows,*,prefer_source_directions=False):
     """
     from collections import Counter
     known={r["mints"][0] for r in primary_rows}
-    fragile=primary_zero_range_directions(primary_rows) if prefer_source_directions else frozenset()
+    if prefer_capacity_directions:
+        fragile=primary_fragile_capacity_directions(primary_rows)
+    else:
+        fragile=primary_zero_range_directions(primary_rows) if prefer_source_directions else frozenset()
     groups={h:defaultdict(list) for h in range(2,7)}
     directions={}
     cycles={}
@@ -747,12 +788,17 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
                 if q:
                     selected.append(q.popleft())
     source_direction_preference=bool(diversify_capture and primary_zero_range_directions(primary_rows))
+    capacity_preference=bool(diversify_capture and any(
+        r.get("source_dlmm_capacity_policy") is not None for r in primary_rows)
+        and primary_fragile_capacity_directions(primary_rows))
     if diversify_capture:
         selected=diverse_capture_order(selected,primary_rows,
-            prefer_source_directions=source_direction_preference)
+            prefer_source_directions=source_direction_preference,
+            prefer_capacity_directions=capacity_preference)
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
         "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
-        "capture_order":(DIVERSE_CAPTURE_DIRECTION_ORDER if source_direction_preference else DIVERSE_CAPTURE_ORDER)
+        "capture_order":(DIVERSE_CAPTURE_CAPACITY_ORDER if capacity_preference else
+            DIVERSE_CAPTURE_DIRECTION_ORDER if source_direction_preference else DIVERSE_CAPTURE_ORDER)
             if diversify_capture else "ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
         "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
@@ -1081,12 +1127,17 @@ def validate_candidate_manifest(source, primary_rows=None):
             raise ValueError("economic primary exclusion coverage mismatch")
         if any(identity(r["legs"]) in excluded for r in canonical):
             raise ValueError("economic candidate duplicates original primary control")
-        if search.get("capture_order") in (DIVERSE_CAPTURE_ORDER,DIVERSE_CAPTURE_DIRECTION_ORDER):
+        if search.get("capture_order") in (DIVERSE_CAPTURE_ORDER,DIVERSE_CAPTURE_DIRECTION_ORDER,
+                                            DIVERSE_CAPTURE_CAPACITY_ORDER):
+            prefer_capacity_directions=search["capture_order"]==DIVERSE_CAPTURE_CAPACITY_ORDER
             prefer_source_directions=search["capture_order"]==DIVERSE_CAPTURE_DIRECTION_ORDER
+            if prefer_capacity_directions and not primary_fragile_capacity_directions(primary_rows):
+                raise ValueError("economic capacity preference has no source hints")
             if prefer_source_directions and not primary_zero_range_directions(primary_rows):
                 raise ValueError("economic direction preference has no source hints")
             reordered=diverse_capture_order(canonical,primary_rows,
-                prefer_source_directions=prefer_source_directions)
+                prefer_source_directions=prefer_source_directions,
+                prefer_capacity_directions=prefer_capacity_directions)
             rotation=search.get("shadow_capture_rotation")
             if rotation is not None:
                 if primary_rows or source.get("capture_workload_limit") is None:
