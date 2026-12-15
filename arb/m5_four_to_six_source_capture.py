@@ -35,6 +35,8 @@ CACHE_CONTEXT_DRIFT=frozenset((
     "CLMM contextual directional traversal changed",
     "CLMM contextual extension traversal changed",
     "sparse Whirlpool canonical array sequence changed",
+    "Whirlpool oracle mode changed across source snapshot",
+    "Whirlpool oracle presence changed across source snapshot",
 ))
 
 
@@ -366,6 +368,17 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source pool changed mint identity")
         if venue=="orca" and allow_sparse_orca:
             aux=evidence[i]["auxiliary"]
+            oracle_proof=aux.get("single_read_oracle_preflight")
+            if oracle_proof is not None:
+                from arb.whirlpool_preflight import oracle_address,validate_oracle_account
+                oracle=oracle_address(leg["pool"])
+                adaptive=state["tick_spacing"]!=state["fee_tier_index_seed"]
+                if (oracle_proof["oracle"]!=oracle or aux["oracle"]!=oracle
+                        or oracle_proof["adaptive_fee"] is not adaptive):
+                    raise ValueError("Whirlpool oracle mode changed across source snapshot")
+                present=validate_oracle_account(accounts.get(oracle),adaptive_fee=adaptive)
+                if present is not oracle_proof["present"]:
+                    raise ValueError("Whirlpool oracle presence changed across source snapshot")
             if (aux.get("orca_tick_array_policy") is not None
                     or any(a not in accounts for a in aux["tick_arrays"])):
                 from arb.whirlpool_ticks import contextual_sparse_tick_proof

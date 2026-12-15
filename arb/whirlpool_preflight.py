@@ -18,17 +18,15 @@ def oracle_address(pool_address):
     program=Pubkey.from_string(PROGRAM)
     return str(Pubkey.find_program_address([b"oracle",bytes(key)],program)[0])
 
-def verify_oracle(rpc,pool_address, adaptive_fee=False):
-    pubkey=oracle_address(pool_address)
-    response=call(rpc,"getAccountInfo",[pubkey,{"encoding":"base64","commitment":"confirmed"}])
-    info=response.get("value")
-    if not info:
+def validate_oracle_account(info,*,adaptive_fee):
+    """Validate a retained or freshly returned oracle without another read."""
+    if type(adaptive_fee) is not bool:
+        raise ValueError("explicit Whirlpool oracle fee mode required")
+    if info is None:
         if adaptive_fee:
             raise ValueError("Adaptive-fee Whirlpool oracle missing")
-        # Anchor UncheckedAccount permits an uninitialized PDA.
-        # Orca's legacy swap does not read its Oracle on non-adaptive pools.
-        return pubkey
-    if info.get("owner")!=PROGRAM or info.get("executable"):
+        return False
+    if not isinstance(info,dict) or info.get("owner")!=PROGRAM or info.get("executable") is not False:
         raise ValueError("Orca oracle exists with unexpected owner")
     data=info.get("data")
     if not isinstance(data,list) or len(data)!=2 or data[1]!="base64":
@@ -37,7 +35,24 @@ def verify_oracle(rpc,pool_address, adaptive_fee=False):
     disc=hashlib.sha256(b"account:Oracle").digest()[:8]
     if len(raw)<8 or raw[:8]!=disc:
         raise ValueError("incorrect Oracle account discriminator")
-    return pubkey
+    return True
+
+
+def read_oracle_observation(rpc,pool_address,*,adaptive_fee):
+    """Return authenticated presence and identity from one confirmed RPC."""
+    pubkey=oracle_address(pool_address)
+    response=call(rpc,"getAccountInfo",[pubkey,{"encoding":"base64","commitment":"confirmed"}])
+    if not isinstance(response,dict) or "value" not in response:
+        raise ValueError("malformed Whirlpool oracle response")
+    present=validate_oracle_account(response["value"],adaptive_fee=adaptive_fee)
+    return {"oracle":pubkey,"present":present,"adaptive_fee":adaptive_fee,
+            "final_contextual_snapshot_required":True,
+            "actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
+def verify_oracle(rpc,pool_address, adaptive_fee=False):
+    return read_oracle_observation(rpc,pool_address,adaptive_fee=adaptive_fee)["oracle"]
+
 
 def preflight(rpc,pool_address,amount=1000,a_to_b=True):
     # Pool and oracle must be checked via forked on-chain accounts.

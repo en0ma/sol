@@ -383,7 +383,14 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     evidence={}
     if venue=="orca":
         state=header_state if header_state is not None else fetch_orca(rpc,pool)
-        oracle=verify_oracle(rpc,pool,adaptive_fee=state["tick_spacing"]!=state["fee_tier_index_seed"])
+        adaptive_fee=state["tick_spacing"]!=state["fee_tier_index_seed"]
+        oracle_observation=None
+        if canonical_orca_tick_arrays and reuse_authenticated_header:
+            from arb.whirlpool_preflight import read_oracle_observation
+            oracle_observation=read_oracle_observation(rpc,pool,adaptive_fee=adaptive_fee)
+            oracle=oracle_observation["oracle"]
+        else:
+            oracle=verify_oracle(rpc,pool,adaptive_fee=adaptive_fee)
         if type(directional_only)is not bool:
             raise ValueError("invalid directional source fixture policy")
         if directional_only:
@@ -408,10 +415,15 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
         extras += [state["token_vault_a"],state["token_vault_b"],*sorted(arrays)]
         # Non-adaptive Whirlpool oracles may not exist on chain.
         # getAccountInfo permits a null optional oracle; strict _fetch does not.
-        optional=call(rpc,"getAccountInfo",[oracle,{"encoding":"base64"}])["value"]
-        if optional is not None:
+        if oracle_observation is None:
+            present=call(rpc,"getAccountInfo",[oracle,{"encoding":"base64"}])["value"] is not None
+        else:
+            present=oracle_observation["present"]
+        if present:
             extras.append(oracle)
         evidence={"oracle":oracle,"tick_arrays":sorted(arrays)}
+        if oracle_observation is not None:
+            evidence["single_read_oracle_preflight"]=oracle_observation
         if canonical_orca_tick_arrays:
             from arb.whirlpool_ticks import CANONICAL_SWAP_ARRAY_POLICY
             evidence["orca_tick_array_policy"]=CANONICAL_SWAP_ARRAY_POLICY
