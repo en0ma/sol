@@ -529,3 +529,42 @@ class DlmmContextualDirectionSelectionTests(unittest.TestCase):
                    "arb.meteora_dlmm_source_bin_decoder.source_contextual_mm_output_ceiling",
                    return_value={**obs,"net_output_ceiling":"0","total_protocol_liquidity_absent_proven":False}):
             self.assertEqual(source_dlmm_direction_hint(fixture,0)["status"],DLMM_FEE_ZERO_HINT)
+
+
+class DlmmCapacitySignedRetryTests(unittest.TestCase):
+    def test_retry_audit_reopens_exact_failed_direction(self):
+        from arb.m5_three_hop_atomic_inventory import (SAFE,DLMM_CAPACITY_HINT_POLICY,DLMM_EMPTY_HINT,
+            DLMM_CAPACITY_RETRY_POLICY,record_retry_schedule,audit_retry_schedule,
+            source_zero_dlmm_retry_evidence)
+        fixture={"route_venues":["meteora_dlmm","orca"],"state_accounts_observed_slot":42,
+                 "state_account_manifest_sha256":"a"*64}
+        hint={"status":DLMM_EMPTY_HINT,"leg_index":0,"pool":"p","input_mint":"A",
+              "gross_output_capacity":"0",**SAFE}
+        row={"venues":["meteora_dlmm","orca"],"pools":["p","q"],
+             "source_dlmm_capacity_policy":DLMM_CAPACITY_HINT_POLICY,"source_cliff_hints":[hint]}
+        error=ValueError('signed prefix simulation failed InstructionError: [0, {"Custom": 6036}]')
+        with patch("arb.m5_three_hop_atomic_inventory.source_dlmm_direction_hint",return_value=dict(hint)):
+            self.assertIsNone(source_zero_dlmm_retry_evidence(row,fixture,
+                ValueError('signed prefix simulation failed InstructionError: [1, {"Custom": 6036}]')))
+            self.assertEqual(record_retry_schedule(row,fixture,error,100000,100000),[100000])
+            self.assertEqual(row["signed_retry_schedule"]["policy"],DLMM_CAPACITY_RETRY_POLICY)
+            row["signed_exact_input_attempts"]=[{"amount_base_units":100000,
+                "status":"PREFIX_OR_PREPARATION_REJECTED","diagnostic":str(error)}]
+            result=audit_retry_schedule(row,fixture,100000)
+            self.assertFalse(result["source_dlmm_capacity_evidence"]["signed_simulation_verified"])
+            row["source_cliff_hints"][0]["gross_output_capacity"]="1"
+            with self.assertRaises(ValueError):
+                audit_retry_schedule(row,fixture,100000)
+
+    def test_fee_zero_does_not_suppress_retry_at_unknown_clock(self):
+        from arb.m5_three_hop_atomic_inventory import (SAFE,DLMM_CAPACITY_HINT_POLICY,DLMM_FEE_ZERO_HINT,
+            source_zero_dlmm_retry_evidence)
+        fixture={"route_venues":["meteora_dlmm","orca"],"state_accounts_observed_slot":42,
+                 "state_account_manifest_sha256":"a"*64}
+        hint={"status":DLMM_FEE_ZERO_HINT,"leg_index":0,"pool":"p","input_mint":"A",
+              "net_output_ceiling":"0","pricing_clock":{"clock":{"slot":42}},**SAFE}
+        row={"venues":["meteora_dlmm","orca"],"pools":["p","q"],
+             "source_dlmm_capacity_policy":DLMM_CAPACITY_HINT_POLICY,"source_cliff_hints":[hint]}
+        error=ValueError('signed prefix simulation failed InstructionError: [0, {"Custom": 6039}]')
+        with patch("arb.m5_three_hop_atomic_inventory.source_dlmm_direction_hint",return_value=dict(hint)):
+            self.assertIsNone(source_zero_dlmm_retry_evidence(row,fixture,error))

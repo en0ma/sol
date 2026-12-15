@@ -419,6 +419,81 @@ def source_dlmm_direction_hint(fixture,leg_index):
             "total_protocol_liquidity_absent_proven":False}
 
 
+DLMM_CAPACITY_RETRY_POLICY="FIRST_SIGNED_FAILURE_SOURCE_DLMM_CAPACITY_V3"
+
+
+def audit_source_dlmm_capacity_hints(row,fixture):
+    """Recompute contextual DLMM bounds from the manifest in the offline job."""
+    recorded=[h for h in row.get("source_cliff_hints",[])
+        if h.get("status") in (DLMM_EMPTY_HINT,DLMM_SINGLE_HINT,DLMM_FEE_ZERO_HINT)]
+    policy=row.get("source_dlmm_capacity_policy")
+    if policy is None:
+        if any(h["status"]==DLMM_FEE_ZERO_HINT for h in recorded):
+            raise ValueError("DLMM contextual capacity hint lacks explicit source policy")
+        return None
+    if policy!=DLMM_CAPACITY_HINT_POLICY:
+        raise ValueError("unknown DLMM contextual capacity policy")
+    expected=[];errors=[]
+    for index,venue in enumerate(fixture["route_venues"]):
+        if venue!="meteora_dlmm":
+            continue
+        try:
+            hint=source_dlmm_direction_hint(fixture,index)
+            if hint is not None:
+                expected.append(hint)
+        except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
+            errors.append({"leg_index":index,"error_class":type(exc).__name__})
+    recorded_errors=[e for e in row.get("source_cliff_hint_errors",[])
+        if type(e.get("leg_index")) is int
+        and 0<=e["leg_index"]<len(fixture["route_venues"])
+        and fixture["route_venues"][e["leg_index"]]=="meteora_dlmm"]
+    if expected!=recorded or errors!=recorded_errors:
+        raise ValueError("DLMM contextual source capacity differs on recomputation")
+    return {"policy":DLMM_CAPACITY_HINT_POLICY,"source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "direction_hints":expected,"hint_errors":errors,"signed_simulation_verified":False,**SAFE}
+
+
+def source_zero_dlmm_retry_evidence(row,fixture,error):
+    """Bound a retry decision to a recorded failure, not a guessed swap.
+
+    A contextual fee-zero ceiling alone is insufficient when the execution
+    Clock selection differs. Keep ordinary retry behavior in that case.
+    Even a matching selection is not cryptographic attestation of runtime
+    fees or an accepted packet; retain the original signed rejection.
+    """
+    if row.get("source_dlmm_capacity_policy") is None:
+        return None
+    context=failed_instruction_context(row,str(error))
+    code=context.get("program_error_code")
+    if (not signed_swap_failure(error) or context.get("failed_venue")!="meteora_dlmm"
+            or code not in (6036,6037,6039)):
+        return None
+    audit=audit_source_dlmm_capacity_hints(row,fixture)
+    matches=[h for h in audit["direction_hints"]
+        if h["leg_index"]==context["failed_instruction_index"] and h["pool"]==context["failed_pool"]
+        and ((code in (6036,6037) and h["status"]==DLMM_EMPTY_HINT)
+             or (code==6039 and h["status"]==DLMM_FEE_ZERO_HINT))]
+    if len(matches)>1:
+        raise ValueError("duplicate DLMM capacity observations")
+    if not matches:
+        return None
+    hint=matches[0]
+    if hint["status"]==DLMM_FEE_ZERO_HINT:
+        attempts=row.get("signed_exact_input_attempts",[])
+        selection=attempts[0].get("clock_selection") if attempts else None
+        if (not isinstance(selection,dict) or selection.get("use_contextual_replay") is not True
+                or selection.get("source_pricing_clock")!=hint.get("pricing_clock")):
+            return None
+        if selection!=primary_clock_selection(fixture,selection.get("offline_before_selection")):
+            raise ValueError("DLMM fee-zero retry Clock selection differs")
+    return {"status":"SOURCE_ZERO_DLMM_CAPACITY_RETRY_SUPPRESSED",
+        "failed_instruction_index":context["failed_instruction_index"],"program_error_code":code,
+        "source_capacity":hint,"original_failure_retained":True,
+        "execution_clock_cryptographically_attested":False,
+        "signed_simulation_verified":False,"net_profit_verified":False,**SAFE}
+
+
 def source_cliff_hints(fixture):
     """Fresh direction-specific observations, never signed rejection verdicts.
 
@@ -1158,13 +1233,16 @@ def record_retry_schedule(row,fixture,error,initial,requested):
     if "signed_retry_schedule" in row:
         raise ValueError("retry schedule cannot change after first rejection")
     range_evidence=source_zero_range_retry_evidence(row,fixture,error)
-    amounts=([initial] if range_evidence is not None else
+    dlmm_evidence=source_zero_dlmm_retry_evidence(row,fixture,error)
+    amounts=([initial] if range_evidence is not None or dlmm_evidence is not None else
              primary_retry_amounts(row,fixture,error,initial,requested))
     row["signed_retry_schedule"]={"policy":(DAMM_ZERO_RANGE_RETRY_POLICY if range_evidence is not None
+                                            else DLMM_CAPACITY_RETRY_POLICY if dlmm_evidence is not None
                                             else "FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1"),
         "trigger":str(error),"initial_amount":initial,"requested_amount":requested,
         "planned_amounts":amounts,"prefix_exception_cryptographically_attested":False,
-        **({"source_range_evidence":range_evidence} if range_evidence is not None else {}),**SAFE}
+        **({"source_range_evidence":range_evidence} if range_evidence is not None else {}),
+        **({"source_dlmm_capacity_evidence":dlmm_evidence} if dlmm_evidence is not None else {}),**SAFE}
     return amounts
 
 
@@ -1190,7 +1268,7 @@ def audit_retry_schedule(row,fixture,requested):
         return None
     if (not tried or not isinstance(schedule,dict)
             or schedule.get("policy") not in ("FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1",
-                                              DAMM_ZERO_RANGE_RETRY_POLICY)
+                                              DAMM_ZERO_RANGE_RETRY_POLICY,DLMM_CAPACITY_RETRY_POLICY)
             or schedule.get("initial_amount")!=tried[0]
             or schedule.get("requested_amount")!=requested
             or any(schedule.get(k) is not False for k in (*SAFE,"prefix_exception_cryptographically_attested"))):
@@ -1207,12 +1285,21 @@ def audit_retry_schedule(row,fixture,requested):
         raise ValueError("signed retry schedule first failure differs")
     scratch={"venues":row["venues"]}
     range_evidence=source_zero_range_retry_evidence(row,fixture,ValueError(trigger))
-    if schedule["policy"]==DAMM_ZERO_RANGE_RETRY_POLICY:
-        if range_evidence is None or schedule.get("source_range_evidence")!=range_evidence:
+    dlmm_evidence=source_zero_dlmm_retry_evidence(row,fixture,ValueError(trigger))
+    if schedule["policy"]==DLMM_CAPACITY_RETRY_POLICY:
+        if dlmm_evidence is None or schedule.get("source_dlmm_capacity_evidence")!=dlmm_evidence:
+            raise ValueError("signed DLMM capacity retry evidence differs")
+        if "source_range_evidence" in schedule:
+            raise ValueError("unexpected DAMM retry evidence")
+        expected=[tried[0]]
+    elif schedule["policy"]==DAMM_ZERO_RANGE_RETRY_POLICY:
+        if (range_evidence is None or schedule.get("source_range_evidence")!=range_evidence
+                or "source_dlmm_capacity_evidence" in schedule):
             raise ValueError("signed zero-range retry evidence differs")
         expected=[tried[0]]
     else:
-        if range_evidence is not None or "source_range_evidence" in schedule:
+        if (range_evidence is not None or "source_range_evidence" in schedule
+                or dlmm_evidence is not None or "source_dlmm_capacity_evidence" in schedule):
             raise ValueError("signed zero-range retry policy missing or unexpected")
         expected=primary_retry_amounts(scratch,fixture,ValueError(trigger),tried[0],requested)
     if schedule.get("planned_amounts")!=expected or tried!=expected[:len(tried)]:
@@ -1225,6 +1312,7 @@ def audit_retry_schedule(row,fixture,requested):
     return {"status":"SOURCE_RETRY_SCHEDULE_RECOMPUTED","attempted_amounts":tried,
         "planned_amounts":expected,"first_failure_status":status,
         **({"source_range_evidence":range_evidence} if range_evidence is not None else {}),
+        **({"source_dlmm_capacity_evidence":dlmm_evidence} if dlmm_evidence is not None else {}),
         "prefix_exception_cryptographically_attested":False,**SAFE}
 
 
@@ -1555,6 +1643,7 @@ def audit_primary_size_plans(root,report):
                 or any(fixture.get(k) is not False for k in SAFE)):
             raise ValueError("primary size research route mismatch")
         range_hint_audit=audit_source_damm_range_hints(row,fixture)
+        dlmm_hint_audit=audit_source_dlmm_capacity_hints(row,fixture)
         recorded=row.get("pre_sign_economic_size_plan")
         if recorded is None:
             if (fixture.get("contextual_source_clock") is not None
@@ -1593,6 +1682,8 @@ def audit_primary_size_plans(root,report):
         evidence["retry_schedule_audit"]=retry_audit
         if range_hint_audit is not None:
             evidence["source_damm_range_hint_audit"]=range_hint_audit
+        if dlmm_hint_audit is not None:
+            evidence["source_dlmm_capacity_hint_audit"]=dlmm_hint_audit
         evidence["fee_source_audit"]=audit_fee_source(row,fixture,
             fixture_sha256=digest,fee_lamports=MESSAGE_FEE_SCENARIO,
             pricing_clock=contextual_pricing_clock(fixture),
