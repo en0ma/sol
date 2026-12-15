@@ -187,3 +187,85 @@ def audit_retained_positive_replay(source,results,audit,replay_directory,*,basel
         "fresh_source_capture":False,"new_economic_candidate":False,
         "excluded_from_primary_inventory":True,"excluded_from_positive_economic_inventory":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
+
+def audit_retained_positive_observation(source,results,audit,replay_directory,*,baseline_run):
+    """Independent original and new signed receipt audit plus measured fee transitions."""
+    from arb.m5_signed_start_mint_economics import source_priority_transition_research
+    accepted=audit_retained_positive_replay(source,results,audit,replay_directory,baseline_run=baseline_run)
+    fixture,original,selected,model,prior,baseline=bind_accepted_positive(source,results,audit,baseline_run=baseline_run)
+    boundary=source_priority_transition_research(fixture,baseline["original_priority_sensitivity"],
+        native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+    return {"status":"RETAINED_POSITIVE_OBSERVATION_INDEPENDENTLY_RECHECKED",
+        "baseline_run":baseline_run,"route_legs":original["legs"],"source_slot":selected["source_slot"],
+        "priority_boundary":boundary,"replay_audit":accepted,"fresh_source_capture":False,
+        "new_economic_candidate":False,"net_profit_verified":False,**SAFE}
+
+
+def compare_retained_positive_observations(observations):
+    """Compare two separate pinned source observations, not a time-series guarantee."""
+    if not isinstance(observations,list) or len(observations)!=2:
+        raise ValueError("two retained positive observations required")
+    ordered=sorted(observations,key=lambda r:r["source_slot"])
+    seen=set();rows=[];identity=None
+    for expected,observation in zip((DEC15_RUN,DEC15_LATER_RUN),ordered):
+        spec=retained_positive_baseline(expected)
+        audit=observation["replay_audit"];selected=audit["selected"]
+        proof=observation["priority_boundary"];core=audit["original_core"]
+        model=audit["source_model"];replay=audit["replay_evidence"]
+        if (observation.get("status")!="RETAINED_POSITIVE_OBSERVATION_INDEPENDENTLY_RECHECKED"
+                or observation.get("baseline_run")!=expected or audit.get("baseline_run")!=expected
+                or audit.get("status")!="RETAINED_POSITIVE_REPLAY_INDEPENDENTLY_RECHECKED"
+                or audit.get("baseline_artifact_digests")!=spec["digests"]
+                or selected.get("id")!=spec["id"]
+                or any(selected.get(k)!=spec[v] for k,v in (
+                    ("source_slot","source_slot"),("fixture_sha256","fixture_sha256"),
+                    ("manifest_sha256","manifest_sha256"),("amount","amount"),
+                    ("output","output"),("gross","gross"),("estimated_net","net")))
+                or proof.get("source_slot")!=spec["source_slot"]
+                or proof.get("manifest_sha256")!=spec["manifest_sha256"]
+                or proof.get("start_mint")!=selected["start_mint"]
+                or proof.get("signed_gross")!=spec["gross"]
+                or proof.get("global_break_even_verified") is not False
+                or proof.get("monotonicity_assumed") is not False
+                or replay.get("status")!="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"
+                or replay.get("source_terminal_matches") is not True
+                or replay["comparison"].get("all_execution_leg_outputs_match") is not True
+                or any(any(r.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+                       for r in (observation,audit,selected,model,proof,replay))):
+            raise ValueError("retained positive cross-slot observation identity differs")
+        legs=observation["route_legs"]
+        if (len(legs)!=4 or legs[0]["input"]!=selected["start_mint"]
+                or legs[-1]["output"]!=selected["start_mint"]
+                or any(a["output"]!=b["input"] for a,b in zip(legs,legs[1:]))
+                or [(r["venue"],r["pool"]) for r in legs]!=
+                   [(r["venue"],r["pool"]) for r in model["native_chain"]["quoted_legs"]]):
+            raise ValueError("retained positive route topology differs")
+        key=tuple((r["venue"],r["pool"],r["input"],r["output"]) for r in legs)
+        if identity is not None and key!=identity:
+            raise ValueError("retained positive observations describe different directed routes")
+        identity=key
+        signatures=set(audit["packet_signatures"])
+        expected_signatures={core["positive_signature"],core["negative_signature"],*replay["new_packets"]}
+        if len(signatures)!=4 or signatures!=expected_signatures or seen&signatures:
+            raise ValueError("retained positive cross-slot packet reuse")
+        seen.update(signatures)
+        rows.append({"baseline_run":expected,"id":spec["id"],"source_slot":spec["source_slot"],
+            "fixture_sha256":spec["fixture_sha256"],"manifest_sha256":spec["manifest_sha256"],
+            "input":spec["amount"],"output":spec["output"],"gross":spec["gross"],
+            "modeled_message_fee":spec["fee"],"modeled_net":spec["net"],
+            "highest_measured_positive_priority_rate":proof["highest_measured_positive_rate"],
+            "observed_sign_transitions":proof["observed_sign_transitions"],
+            "unknown_conversion_count":proof["unknown_conversion_count"],
+            "packet_signatures":sorted(signatures),"net_profit_verified":False,**SAFE})
+    earlier,later=rows
+    return {"status":"TWO_RETAINED_POSITIVE_SOURCE_OBSERVATIONS_INDEPENDENTLY_COMPARED",
+        "route_legs":ordered[0]["route_legs"],"start_mint":ordered[0]["replay_audit"]["selected"]["start_mint"],
+        "source_slot_distance":later["source_slot"]-earlier["source_slot"],
+        "gross_delta_change":later["gross"]-earlier["gross"],
+        "modeled_message_fee_change":later["modeled_message_fee"]-earlier["modeled_message_fee"],
+        "modeled_net_change":later["modeled_net"]-earlier["modeled_net"],
+        "observations":rows,"distinct_audited_packets":len(seen),
+        "packet_signatures":sorted(seen),"fresh_source_capture":False,
+        "continuous_profitability_verified":False,"global_break_even_verified":False,
+        "new_economic_candidate":False,"net_profit_verified":False,**SAFE}
