@@ -323,6 +323,16 @@ def source_cliff_hints(fixture):
     hints=[]
     errors=[]
     for i,venue in enumerate(fixture.get("route_venues",[])):
+        if venue=="meteora_damm_v2":
+            from arb.meteora_damm_v2 import source_directional_range_capacity
+            try:
+                observation=source_directional_range_capacity(fixture,i)
+                if observation is not None and observation["gross_output_capacity"]=="0":
+                    hints.append({**observation,
+                        "status":"SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT"})
+            except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
+                errors.append({"leg_index":i,"error_class":type(exc).__name__})
+            continue
         if venue=="meteora_dlmm":
             try:
                 observation,_=source_directional_mm_coverage(fixture,i)
@@ -486,7 +496,8 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
             mint=route["start_mint"]
             fragile_directions={(h.get("pool"),h.get("input_mint")) for h in hints
                 if h.get("status") in ("SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT",
-                                       "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT")
+                                       "SOURCE_CAPTURED_DLMM_DIRECTION_HAS_SINGLE_MM_OUTPUT",
+                                       "SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT")
                 and isinstance(h.get("pool"),str) and isinstance(h.get("input_mint"),str)}
             # Reorder only the remaining same-start queue: an alternative
             # must avoid every freshly observed fragile direction. A reverse
@@ -502,9 +513,12 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
                 entry["source_selection"]="CAPTURED_REDUNDANT_START_CLIFF_DEFERRED"
                 deferred.append(entry)
             elif independent_alternative and prior_deferred<1:
-                entry["source_selection"]=("CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
-                    if any(h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" for h in hints)
-                    else "CAPTURED_SINGLE_DLMM_OUTPUT_ALTERNATIVE_DEFERRED")
+                if any(h.get("status")=="SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT" for h in hints):
+                    entry["source_selection"]="CAPTURED_DAMM_ZERO_RANGE_DIRECTION_ALTERNATIVE_DEFERRED"
+                elif any(h.get("status")=="SOURCE_CAPTURED_DLMM_DIRECTION_HAS_NO_MM_OUTPUT" for h in hints):
+                    entry["source_selection"]="CAPTURED_EMPTY_DLMM_DIRECTION_ALTERNATIVE_DEFERRED"
+                else:
+                    entry["source_selection"]="CAPTURED_SINGLE_DLMM_OUTPUT_ALTERNATIVE_DEFERRED"
                 deferred.append(entry)
                 fragile_by_start.setdefault(mint,set()).update(fragile_directions)
                 # Move genuine alternatives ahead of other unattempted

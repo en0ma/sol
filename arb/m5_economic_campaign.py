@@ -566,7 +566,41 @@ def primary_identity(row):
 DIVERSE_CAPTURE_ORDER="WSOL_THEN_START_ROUNDS_BALANCED_FIRST_VENUE_AND_DIRECTION_V1"
 
 
-def diverse_capture_order(routes,primary_rows):
+DIVERSE_CAPTURE_DIRECTION_ORDER="WSOL_THEN_START_ROUNDS_SOURCE_DIRECTION_AVOIDANCE_V2"
+
+
+def primary_zero_range_directions(primary_rows):
+    """Use retained source hints as scheduling preferences, never exclusions.
+
+    Only the exact venue/pool/input direction of a bound primary observation
+    contributes; the opposite direction and all candidates remain eligible.
+    These earlier captures are not assumed to describe current live state.
+    """
+    directions=set()
+    for row in primary_rows:
+        for hint in row.get("source_cliff_hints",[]):
+            if hint.get("status")!="SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT":
+                continue
+            index=hint.get("leg_index")
+            venues=row.get("venues",[])
+            pools=row.get("pools",[])
+            mints=row.get("mints",[])
+            if (type(index) is not int or not 0<=index<len(venues)
+                    or len(venues)!=len(pools) or len(mints)!=len(pools)+1
+                    or venues[index]!="meteora_damm_v2"
+                    or hint.get("venue")!=venues[index] or hint.get("pool")!=pools[index]
+                    or hint.get("input_mint")!=mints[index] or hint.get("output_mint")!=mints[index+1]
+                    or hint.get("gross_output_capacity")!="0"
+                    or type(hint.get("source_slot")) is not int or hint["source_slot"]<0
+                    or not isinstance(hint.get("manifest_sha256"),str)
+                    or len(hint["manifest_sha256"])!=64
+                    or any(hint.get(k) is not False for k in SAFE)):
+                raise ValueError("unbound primary DAMM direction scheduling hint")
+            directions.add((venues[index],pools[index],mints[index]))
+    return frozenset(directions)
+
+
+def diverse_capture_order(routes,primary_rows,*,prefer_source_directions=False):
     """Schedule the sampled topology, not price or profitability predictions.
 
     Keep all candidates. Preserve direct-WSOL priority and interleave hop
@@ -577,6 +611,7 @@ def diverse_capture_order(routes,primary_rows):
     """
     from collections import Counter
     known={r["mints"][0] for r in primary_rows}
+    fragile=primary_zero_range_directions(primary_rows) if prefer_source_directions else frozenset()
     groups={h:defaultdict(list) for h in range(2,7)}
     directions={}
     cycles={}
@@ -594,6 +629,7 @@ def diverse_capture_order(routes,primary_rows):
     def score(route):
         key=identity(route["legs"])
         return (route["start_mint"] in known,
+                sum((leg[0],leg[1],leg[2]) in fragile for leg in key),
                 first_venues[key[0][0]],
                 used_cycles[cycles[key]],
                 sum(used_directions[d]>0 for d in directions[key]),
@@ -710,12 +746,14 @@ def candidate_routes(pools, primary_rows, *, search, anchors, deadline, now=time
             for q in phase.values():
                 if q:
                     selected.append(q.popleft())
+    source_direction_preference=bool(diversify_capture and primary_zero_range_directions(primary_rows))
     if diversify_capture:
-        selected=diverse_capture_order(selected,primary_rows)
+        selected=diverse_capture_order(selected,primary_rows,
+            prefer_source_directions=source_direction_preference)
     return selected, {"per_length": stats, "search_time_exhausted": bool(streams),
         "search_anchor_order":"WSOL_THEN_NONPRIMARY_THEN_CANONICAL_MINT",
-        "capture_order":DIVERSE_CAPTURE_ORDER if diversify_capture else
-            "ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
+        "capture_order":(DIVERSE_CAPTURE_DIRECTION_ORDER if source_direction_preference else DIVERSE_CAPTURE_ORDER)
+            if diversify_capture else "ALL_SAMPLED_WSOL_THEN_ROUND_ROBIN_OTHER_STARTS_INTERLEAVE_LENGTHS",
         "primary_routes_excluded": len(excluded), "candidate_pool_count_limit": None,
         "per_anchor_cycle_sample": 4, "per_anchor_edge_visit_budget": 10000, **SAFE}
 
@@ -1043,8 +1081,12 @@ def validate_candidate_manifest(source, primary_rows=None):
             raise ValueError("economic primary exclusion coverage mismatch")
         if any(identity(r["legs"]) in excluded for r in canonical):
             raise ValueError("economic candidate duplicates original primary control")
-        if search.get("capture_order")==DIVERSE_CAPTURE_ORDER:
-            reordered=diverse_capture_order(canonical,primary_rows)
+        if search.get("capture_order") in (DIVERSE_CAPTURE_ORDER,DIVERSE_CAPTURE_DIRECTION_ORDER):
+            prefer_source_directions=search["capture_order"]==DIVERSE_CAPTURE_DIRECTION_ORDER
+            if prefer_source_directions and not primary_zero_range_directions(primary_rows):
+                raise ValueError("economic direction preference has no source hints")
+            reordered=diverse_capture_order(canonical,primary_rows,
+                prefer_source_directions=prefer_source_directions)
             rotation=search.get("shadow_capture_rotation")
             if rotation is not None:
                 if primary_rows or source.get("capture_workload_limit") is None:

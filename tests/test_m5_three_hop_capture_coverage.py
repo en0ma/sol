@@ -444,3 +444,26 @@ class DammConcentratedCapacityTests(unittest.TestCase):
             source_directional_range_capacity({**fixture,"route_mints":[a,a,a]},0)
         with self.assertRaises(ValueError):
             source_directional_range_capacity({**fixture,"state_accounts_observed_slot":43},0)
+
+
+class DammDirectionSelectionTests(unittest.TestCase):
+    def test_zero_range_direction_defers_for_independent_alternative(self):
+        graph={"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY",
+               "routes":[route("A","a1"),route("A","a2"),route("B","b1")]}
+        seen=[]
+        def fake_capture(rpc,g,index,path,**kwargs):
+            seen.append(index)
+            Path(path).write_text(json.dumps({"index":index}))
+        def hints(fixture):
+            return ([{"status":"SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT",
+                      "pool":"damm-a1","input_mint":"Y"}],[]) if fixture["index"]==0 else ([],[])
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("arb.m5_four_to_six_source_capture.capture",side_effect=fake_capture),patch(
+                    "arb.m5_three_hop_atomic_inventory.source_cliff_hints",side_effect=hints):
+                accepted=source_capture("http://127.0.0.1:8899",graph,directory,target=2)
+            report=json.loads((Path(directory)/"three-hop-inventory.json").read_text())
+        self.assertEqual(seen,[0,2,1])
+        self.assertEqual([r["graph_route_index"] for r in accepted],[2,1])
+        self.assertEqual(report["captured_but_not_selected_count"],1)
+        self.assertEqual(report["captured_but_not_selected_routes"][0]["source_selection"],
+                         "CAPTURED_DAMM_ZERO_RANGE_DIRECTION_ALTERNATIVE_DEFERRED")

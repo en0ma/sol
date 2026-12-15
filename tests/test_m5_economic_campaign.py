@@ -1005,3 +1005,31 @@ class NativeRangeProbeTests(unittest.TestCase):
             self.assertEqual(plan["additional_amounts"],[50])
             self.assertEqual(plan["legs"][0]["selected_amounts"][0]["native_terminal"],24)
             self.assertFalse(plan["net_profit_verified"])
+
+
+class DammDirectionEconomicOrderingTests(unittest.TestCase):
+    def test_direction_preference_retains_candidates_and_reverse(self):
+        from arb.m5_economic_campaign import diverse_capture_order,primary_zero_range_directions
+        primary=[{"mints":["A","X","A"],"venues":["meteora_damm_v2","orca"],
+                  "pools":["bad","return"],"source_cliff_hints":[{
+                    "status":"SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT",
+                    "venue":"meteora_damm_v2","pool":"bad","leg_index":0,
+                    "input_mint":"A","output_mint":"X","gross_output_capacity":"0",
+                    "source_slot":42,"manifest_sha256":"a"*64,**SAFE}]}]
+        blocked=route("A",2,"bad")
+        blocked["legs"][0].update(venue="meteora_damm_v2",pool="bad",output="X")
+        blocked["legs"][1]["input"]="X"
+        other=route("A",2,"other")
+        reverse=route("X",2,"reverse")
+        reverse["legs"][0].update(venue="meteora_damm_v2",pool="bad",output="A")
+        reverse["legs"][1]["input"]="A"
+        routes=[blocked,other,reverse]
+        ordered=diverse_capture_order(routes,primary,prefer_source_directions=True)
+        self.assertLess(ordered.index(other),ordered.index(blocked))
+        self.assertLess(ordered.index(reverse),ordered.index(blocked))
+        self.assertEqual(len(ordered),3)
+        self.assertEqual(ordered,diverse_capture_order(list(reversed(routes)),primary,prefer_source_directions=True))
+        self.assertEqual(primary_zero_range_directions(primary),frozenset({("meteora_damm_v2","bad","A")}))
+        primary[0]["source_cliff_hints"][0]["input_mint"]="X"
+        with self.assertRaises(ValueError):
+            primary_zero_range_directions(primary)
