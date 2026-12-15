@@ -384,3 +384,63 @@ class HistoricalRecoveryOrientationTests(unittest.TestCase):
         self.assertEqual(by_start[mint],[1,0])
         q=[("fallback",f)]
         self.assertEqual(choose_pool_diverse_candidate(q,set(),set(),recovery_ordering=True)[0],"fallback")
+
+
+class DammConcentratedCapacityTests(unittest.TestCase):
+    def pool_bytes(self,mode=0):
+        from arb.meteora_damm_v2 import DISC,SIZE
+        raw=bytearray(SIZE)
+        raw[:8]=DISC
+        for i,offset in enumerate((168,200,232,264),1):
+            raw[offset:offset+32]=bytes([i])*32
+        for offset,value in ((360,126765775511834709735001984100743),
+                (424,4880549731789001291),(440,12236185739241331242),
+                (456,4880549731789027308)):
+            raw[offset:offset+16]=value.to_bytes(16,"little")
+        raw[484]=mode
+        return bytes(raw)
+
+    def test_retained_curve_values_zero_forward_not_reverse(self):
+        from arb.meteora_damm_v2 import concentrated_range_capacity,decode
+        raw=self.pool_bytes();state=decode(raw)
+        a=concentrated_range_capacity(raw,input_mint=state["token_a_mint"])
+        b=concentrated_range_capacity(raw,input_mint=state["token_b_mint"])
+        self.assertEqual(a["gross_output_capacity"],"0")
+        self.assertEqual(a["fee_excluded_boundary_input_rounded_up"],"1")
+        self.assertEqual(b["gross_output_capacity"],"15613758022196")
+        self.assertFalse(a["protocol_exact_verified"])
+        self.assertFalse(b["actionable"])
+        with self.assertRaises(ValueError):
+            concentrated_range_capacity(raw,input_mint="unrelated")
+
+    def test_compounding_not_range_and_invalid_bounds_fail_closed(self):
+        from arb.meteora_damm_v2 import concentrated_range_capacity,decode
+        raw=self.pool_bytes(2)
+        self.assertIsNone(concentrated_range_capacity(raw,input_mint=decode(raw)["token_a_mint"]))
+        raw=bytearray(self.pool_bytes())
+        raw[424:440]=(int.from_bytes(raw[456:472],"little")+1).to_bytes(16,"little")
+        with self.assertRaises(ValueError):
+            concentrated_range_capacity(bytes(raw),input_mint=decode(raw)["token_a_mint"])
+
+    def test_manifest_and_mint_direction_are_required(self):
+        import base64
+        from arb.meteora_damm_v2 import PROGRAM,decode,source_directional_range_capacity
+        from arb.source_snapshot_manifest import digest
+        raw=self.pool_bytes();state=decode(raw)
+        a,b=state["token_a_mint"],state["token_b_mint"]
+        accounts={"damm":{"owner":PROGRAM,"executable":False,
+            "data":[base64.b64encode(raw).decode(),"base64"]}}
+        fixture={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+            "route_venues":["meteora_damm_v2","orca"],"route_pool_addresses":["damm","other"],
+            "route_mints":[a,b,a],"state_accounts_observed_slot":42,
+            "state_account_addresses":["damm"],"state_account_count":1,"accounts":accounts,
+            "state_account_manifest_sha256":digest(accounts,["damm"],42),
+            "actionable":False,"broadcast":False,"live_execution_approved":False}
+        cap=source_directional_range_capacity(fixture,0)
+        self.assertEqual(cap["gross_output_capacity"],"0")
+        self.assertEqual(cap["source_slot"],42)
+        self.assertEqual(cap["manifest_sha256"],fixture["state_account_manifest_sha256"])
+        with self.assertRaises(ValueError):
+            source_directional_range_capacity({**fixture,"route_mints":[a,a,a]},0)
+        with self.assertRaises(ValueError):
+            source_directional_range_capacity({**fixture,"state_accounts_observed_slot":43},0)
