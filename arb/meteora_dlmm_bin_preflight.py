@@ -400,6 +400,10 @@ def audit_initialized_bitmap_instruction(fixture,*,leg_index,ordered_metas,
         "active_bin_array_index":source["active_bin_array_index"],
         "initialized_indexes":source["initialized_indexes"],
         "ordered_arrays":arrays,"bitmap_extension":extension,
+        **({"contextual_oracle_account":authenticate_pool_oracle_account(state["oracle"],accounts[state["oracle"]]),
+            "oracle_instruction_position":8,"oracle_preflight_batched_with_arrays":True,
+            "preflight_rpc_origin_independently_attested":False}
+            if "batched_oracle_observation" in source else {}),
         "ordered_meta_count":len(expected),"source_account_binding_verified":True,
         "protocol_exact_verified":False,"net_profit_verified":False,
         "actionable":False,"broadcast":False,"live_execution_approved":False}

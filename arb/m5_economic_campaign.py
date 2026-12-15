@@ -2304,7 +2304,7 @@ def compare_native_refinement_grids(legacy,observed):
 
 
 def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,*,baseline_run=PUMP_FLAT_329_PINNED_RUN,
-                                extended_range=False,exact_boundary=False,observed_boundary=False):
+                                extended_range=False,exact_boundary=False,observed_boundary=False,downstream_boundary=False):
     """Replay only archived DLMM-blocked rows, retaining original grid coverage.
 
     This uses the same fresh grid refinement, source-byte decoder and rank
@@ -2314,6 +2314,9 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
     from arb.m5_source_indicative_route_chain import (
         DLMM_CAPACITY_REFINEMENT_POLICY,DUST_CAPACITY_REFINEMENT_POLICY,DUST_REASONS,
         RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,native_range_blocked)
+    if type(downstream_boundary) is not bool or (downstream_boundary and
+            (observed_boundary or exact_boundary or extended_range or baseline_run!=49496468555)):
+        raise ValueError("downstream native boundary experiment requires pinned Dec15 source")
     if type(observed_boundary) is not bool or (observed_boundary and
             (exact_boundary or extended_range or baseline_run!=49496468555)):
         raise ValueError("observed DLMM boundary experiment requires pinned Dec15 source")
@@ -2335,6 +2338,8 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         def eligible(sample):
             prefix=sample.get("blocked_native_prefix") or {}
             venue=prefix.get("blocked_venue")
+            if downstream_boundary:
+                return venue in ("raydium_cpmm","raydium_amm_v4") and prefix.get("native_reason") in DUST_REASONS[venue]
             if observed_boundary:
                 return venue=="meteora_dlmm"
             if exact_boundary:
@@ -2348,7 +2353,7 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         if not blocked:
             continue
         blocked_samples+=len(blocked)
-        if extended_range or exact_boundary or observed_boundary:
+        if extended_range or exact_boundary or observed_boundary or downstream_boundary:
             for sample in blocked:
                 blocked_by_venue[sample["blocked_native_prefix"]["blocked_venue"]]+=1
         original=originals[old["id"]]
@@ -2387,13 +2392,14 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                         "reason":reason,**SAFE})
         grid=source_size_grid(f)
         plan,meta=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
-            capacity_refinement=(OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
+            capacity_refinement=(DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY if downstream_boundary else
+                OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
                 EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
                 RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
                 DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else True))
-        if observed_boundary:
+        if observed_boundary or downstream_boundary:
             legacy_plan,_=economic_size_plan(f,grid,optimize_positive=True,native_pricing_policy=native_policy,
-                capacity_refinement=EXACT_BOUNDARY_REFINEMENT_POLICY)
+                capacity_refinement=OBSERVED_BOUNDARY_REFINEMENT_POLICY if downstream_boundary else EXACT_BOUNDARY_REFINEMENT_POLICY)
             policy_comparisons.append({"id":original["id"],"fixture_sha256":original["fixture_sha256"],
                 "source_slot":original["source_slot"],**compare_native_refinement_grids(legacy_plan,plan)})
         old_by_size={s["amount"]:s for s in old_plan["samples"]}
@@ -2406,9 +2412,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
         capacity=(meta or {}).get("native_dust_refinement" if dust_mode else "dlmm_capacity_refinement") or {}
         amounts=set(capacity.get("additional_amounts",[]))
         range_amount_sources={}
-        if extended_range or exact_boundary or observed_boundary:
+        if extended_range or exact_boundary or observed_boundary or downstream_boundary:
             amounts=set()
-            for key in (("dlmm_capacity_refinement",) if observed_boundary else
+            for key in (("native_dust_refinement",) if downstream_boundary else
+                        ("dlmm_capacity_refinement",) if observed_boundary else
                         ("native_dust_refinement","native_range_refinement") if exact_boundary else
                         ("dlmm_capacity_refinement","native_range_refinement")):
                 for amount in ((meta or {}).get(key) or {}).get("additional_amounts",[]):
@@ -2428,16 +2435,17 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
                 "manifest_sha256":original["manifest_sha256"],"fixture_sha256":original["fixture_sha256"],
                 "amount":sample["amount"],"output":sample["output"],"gross":sample["gross"],
                 "estimated_net":sample["estimated_net"],
-                **({"refinement_source":range_amount_sources[sample["amount"]]} if extended_range or exact_boundary or observed_boundary else {}),
+                **({"refinement_source":range_amount_sources[sample["amount"]]} if extended_range or exact_boundary or observed_boundary or downstream_boundary else {}),
                 **({"campaign_native_pricing_policy":sample["campaign_native_pricing_policy"]}
                    if sample.get("campaign_native_pricing_policy") is not None else {}),
                 "original_route_complete":any(
                     s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in old_plan["samples"]),
                 "net_profit_verified":False,**SAFE})
-    if observed_boundary:
+    if observed_boundary or downstream_boundary:
         comparison_by_id={r["id"]:r for r in policy_comparisons}
         for item in recovered:
-            item["new_complete_size_vs_v4"]=item["amount"] in comparison_by_id[item["id"]]["new_complete_amounts"]
+            key="new_complete_size_vs_v5" if downstream_boundary else "new_complete_size_vs_v4"
+            item[key]=item["amount"] in comparison_by_id[item["id"]]["new_complete_amounts"]
     ranked=rank_positive(rows)
     eligible={(r["id"],r["amount"]):r for r in recovered}
     positive=[eligible[(c["id"],c["amount"])] for c in ranked if (c["id"],c["amount"]) in eligible]
@@ -2452,12 +2460,14 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             and type(r["estimated_net"]) is int and r["estimated_net"]<=0]
         if choices:
             item=min(choices,key=lambda r:(
+                not r["new_complete_size_vs_v5"] if downstream_boundary else
                 not r["new_complete_size_vs_v4"] if observed_boundary else False,
                 r["original_route_complete"],r["id"],abs(r["amount"]-BASE),r["amount"]))
             selected.append({**item,"control":"coverage-"+str(h),"nonpositive":True})
             used.add(item["id"])
     return {"status":"ARCHIVED_DLMM_CAPACITY_REFINEMENT_RESEARCH_ONLY",
-        "policy":(OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
+        "policy":(DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY if downstream_boundary else
+            OBSERVED_BOUNDARY_REFINEMENT_POLICY if observed_boundary else
             EXACT_BOUNDARY_REFINEMENT_POLICY if exact_boundary else
             RANGE_CAPACITY_REFINEMENT_POLICY if extended_range else
             DUST_CAPACITY_REFINEMENT_POLICY if dust_mode else DLMM_CAPACITY_REFINEMENT_POLICY),
@@ -2465,9 +2475,10 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             "dlmm_blocker_counts":dict(sorted(dlmm_blockers.items())),
             "dlmm_blocker_observations":dlmm_observations,
             "recovered_by_refinement":{key:sum(r["refinement_source"]==key for r in recovered)
-                for key in (("dlmm_capacity_refinement",) if observed_boundary else
+                for key in (("native_dust_refinement",) if downstream_boundary else
+                        ("dlmm_capacity_refinement",) if observed_boundary else
                             ("native_dust_refinement","native_range_refinement") if exact_boundary else
-                            ("dlmm_capacity_refinement","native_range_refinement"))}} if extended_range or exact_boundary or observed_boundary else {}),
+                            ("dlmm_capacity_refinement","native_range_refinement"))}} if extended_range or exact_boundary or observed_boundary or downstream_boundary else {}),
         **({"observed_policy_comparison":{"legacy_policy":EXACT_BOUNDARY_REFINEMENT_POLICY,
             "compared_routes":len(policy_comparisons),
             "new_complete_samples_vs_v4":sum(len(r["new_complete_amounts"]) for r in policy_comparisons),
@@ -2477,6 +2488,13 @@ def archived_dlmm_capacity_plan(source_directory,results_directory,audit_directo
             "lost_complete_routes_vs_v4":sum(r["legacy_route_complete"] and not r["observed_route_complete"]
                 for r in policy_comparisons),
             "rows":policy_comparisons,"net_profit_verified":False,**SAFE}} if observed_boundary else {}),
+        **({"downstream_policy_comparison":{"legacy_policy":OBSERVED_BOUNDARY_REFINEMENT_POLICY,
+            "compared_routes":len(policy_comparisons),
+            "new_complete_samples_vs_v5":sum(len(r["new_complete_amounts"]) for r in policy_comparisons),
+            "legacy_only_complete_samples":sum(len(r["legacy_only_complete_amounts"]) for r in policy_comparisons),
+            "newly_priced_routes_vs_v5":sum(r["observed_route_complete"] and not r["legacy_route_complete"] for r in policy_comparisons),
+            "lost_complete_routes_vs_v5":sum(r["legacy_route_complete"] and not r["observed_route_complete"] for r in policy_comparisons),
+            "rows":policy_comparisons,"net_profit_verified":False,**SAFE}} if downstream_boundary else {}),
         "baseline_run":baseline_run,"baseline_artifact_digests":digests,"original_packets":sorted(prior),
         "original_blocked_samples":blocked_samples,"original_blocked_routes":len(rows),
         "new_complete_samples":len(recovered),"new_complete_routes":len({r["id"] for r in recovered}),
@@ -2635,6 +2653,12 @@ def archived_dlmm_control_binding(source_directory,results_directory,audit_direc
     from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
     model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
         native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+    if "downstream_policy_comparison" in plan:
+        comparisons=[r for r in plan["downstream_policy_comparison"]["rows"] if r["id"]==selected["id"]]
+        if (len(comparisons)!=1 or comparisons[0]["fixture_sha256"]!=original["fixture_sha256"]
+                or comparisons[0]["source_slot"]!=original["source_slot"]
+                or selected.get("new_complete_size_vs_v5") is not (selected["amount"] in comparisons[0]["new_complete_amounts"])):
+            raise ValueError("downstream signed control comparison differs")
     if "observed_policy_comparison" in plan:
         comparisons=[r for r in plan["observed_policy_comparison"]["rows"] if r["id"]==selected["id"]]
         if (len(comparisons)!=1 or comparisons[0]["fixture_sha256"]!=original["fixture_sha256"]
@@ -2751,7 +2775,8 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
         rebuilt=archived_dlmm_capacity_plan(source_directory,results_directory,audit_directory,
             baseline_run=plan.get("baseline_run"),extended_range=plan.get("policy")==RANGE_CAPACITY_REFINEMENT_POLICY,
             exact_boundary=plan.get("policy")==EXACT_BOUNDARY_REFINEMENT_POLICY,
-            observed_boundary=plan.get("policy")==OBSERVED_BOUNDARY_REFINEMENT_POLICY)
+            observed_boundary=plan.get("policy")==OBSERVED_BOUNDARY_REFINEMENT_POLICY,
+            downstream_boundary=plan.get("policy")==DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
     if rebuilt!=plan:
         raise ValueError("DLMM archive capacity search differs on independent recomputation")
     root=Path(controls_directory)
@@ -2801,6 +2826,10 @@ def audit_archived_dlmm_controls(source_directory,results_directory,audit_direct
             "accepted_new_v5_size_controls":sum(r["selected"]["new_complete_size_vs_v4"] for r in accepted),
             "exact_native_parity_new_v5_size_controls":sum(r["selected"]["new_complete_size_vs_v4"] for r in matched)}
             if "observed_policy_comparison" in rebuilt else {}),
+        **({"downstream_policy_comparison":rebuilt["downstream_policy_comparison"],
+            "accepted_new_v6_size_controls":sum(r["selected"]["new_complete_size_vs_v5"] for r in accepted),
+            "exact_native_parity_new_v6_size_controls":sum(r["selected"]["new_complete_size_vs_v5"] for r in matched)}
+            if "downstream_policy_comparison" in rebuilt else {}),
         "new_complete_samples":plan["new_complete_samples"],"new_complete_routes":plan["new_complete_routes"],
         "previously_unpriced_routes_recovered":plan["previously_unpriced_routes_recovered"],
         "selected_controls":len(expected),"independently_accepted":len(accepted),"exact_native_parity":len(matched),
