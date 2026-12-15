@@ -467,3 +467,40 @@ class DammDirectionSelectionTests(unittest.TestCase):
         self.assertEqual(report["captured_but_not_selected_count"],1)
         self.assertEqual(report["captured_but_not_selected_routes"][0]["source_selection"],
                          "CAPTURED_DAMM_ZERO_RANGE_DIRECTION_ALTERNATIVE_DEFERRED")
+
+
+class DammZeroRangeSignedRetryTests(unittest.TestCase):
+    def test_actual_error_must_match_bound_zero_range_leg(self):
+        from arb.m5_three_hop_atomic_inventory import (SAFE,DAMM_RANGE_HINT_POLICY,DAMM_ZERO_RANGE_HINT,
+            DAMM_ZERO_RANGE_RETRY_POLICY,audit_source_damm_range_hints,record_retry_schedule,
+            source_zero_range_retry_evidence,audit_retry_schedule)
+        import base64
+        from arb.meteora_damm_v2 import PROGRAM,decode,source_directional_range_capacity
+        from arb.source_snapshot_manifest import digest
+        raw=DammConcentratedCapacityTests().pool_bytes();state=decode(raw)
+        a,b=state["token_a_mint"],state["token_b_mint"]
+        accounts={"damm":{"owner":PROGRAM,"executable":False,
+            "data":[base64.b64encode(raw).decode(),"base64"]}}
+        fixture={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+            "route_venues":["meteora_damm_v2","orca"],"route_pool_addresses":["damm","other"],
+            "route_mints":[a,b,a],"state_accounts_observed_slot":42,
+            "state_account_addresses":["damm"],"state_account_count":1,"accounts":accounts,
+            "state_account_manifest_sha256":digest(accounts,["damm"],42),**SAFE}
+        cap=source_directional_range_capacity(fixture,0)
+        row={"venues":fixture["route_venues"],"pools":fixture["route_pool_addresses"],
+             "mints":fixture["route_mints"],"source_damm_range_policy":DAMM_RANGE_HINT_POLICY,
+             "source_cliff_hints":[{**cap,"status":DAMM_ZERO_RANGE_HINT}],"source_cliff_hint_errors":[]}
+        with patch("arb.m5_three_hop_atomic_inventory.signed_swap_failure",return_value=True):
+            error=ValueError('InstructionError: [0, {"Custom": 6015}]')
+            self.assertIsNotNone(source_zero_range_retry_evidence(row,fixture,error))
+            self.assertIsNone(source_zero_range_retry_evidence(row,fixture,
+                ValueError('InstructionError: [1, {"Custom": 6015}]')))
+            self.assertEqual(record_retry_schedule(row,fixture,error,100000,100000),[100000])
+            self.assertEqual(row["signed_retry_schedule"]["policy"],DAMM_ZERO_RANGE_RETRY_POLICY)
+            row["signed_exact_input_attempts"]=[{"amount_base_units":100000,
+                "status":"PREFIX_OR_PREPARATION_REJECTED","diagnostic":str(error)}]
+            result=audit_retry_schedule(row,fixture,100000)
+            self.assertFalse(result["source_range_evidence"]["signed_simulation_verified"])
+            row["source_cliff_hints"][0]["gross_output_capacity"]="1"
+            with self.assertRaises(ValueError):
+                audit_source_damm_range_hints(row,fixture)

@@ -311,6 +311,74 @@ def capture_attempt_order(routes, by_start, starts, captured_starts, attempted, 
             return index
     return None
 
+DAMM_RANGE_HINT_POLICY="SOURCE_DAMM_DIRECTIONAL_GROSS_RANGE_CAPACITY_V1"
+DAMM_ZERO_RANGE_HINT="SOURCE_CAPTURED_DAMM_DIRECTION_HAS_ZERO_RANGE_OUTPUT"
+DAMM_ZERO_RANGE_RETRY_POLICY="FIRST_SIGNED_FAILURE_SOURCE_ZERO_RANGE_V2"
+
+
+def audit_source_damm_range_hints(row,fixture):
+    """Reopen source bytes before a range hint can affect retry evidence."""
+    recorded=[h for h in row.get("source_cliff_hints",[])
+              if h.get("status")==DAMM_ZERO_RANGE_HINT]
+    policy=row.get("source_damm_range_policy")
+    if policy is None:
+        if recorded:
+            raise ValueError("DAMM range hint lacks explicit source policy")
+        return None
+    if policy!=DAMM_RANGE_HINT_POLICY:
+        raise ValueError("unknown source DAMM range hint policy")
+    from arb.meteora_damm_v2 import source_directional_range_capacity
+    expected=[]
+    errors=[]
+    for index,venue in enumerate(fixture["route_venues"]):
+        if venue!="meteora_damm_v2":
+            continue
+        try:
+            cap=source_directional_range_capacity(fixture,index)
+            if cap is not None and cap["gross_output_capacity"]=="0":
+                expected.append({**cap,"status":DAMM_ZERO_RANGE_HINT})
+        except (ValueError,KeyError,TypeError,RuntimeError,OSError,ArithmeticError) as exc:
+            errors.append({"leg_index":index,"error_class":type(exc).__name__})
+    recorded_errors=[e for e in row.get("source_cliff_hint_errors",[])
+        if type(e.get("leg_index")) is int
+        and 0<=e["leg_index"]<len(fixture["route_venues"])
+        and fixture["route_venues"][e["leg_index"]]=="meteora_damm_v2"]
+    if expected!=recorded or errors!=recorded_errors:
+        raise ValueError("primary DAMM source range evidence differs on recomputation")
+    return {"policy":DAMM_RANGE_HINT_POLICY,"source_slot":fixture["state_accounts_observed_slot"],
+        "manifest_sha256":fixture["state_account_manifest_sha256"],
+        "zero_output_directions":expected,"range_hint_errors":errors,
+        "signed_simulation_verified":False,**SAFE}
+
+
+def source_zero_range_retry_evidence(row,fixture,error):
+    """After an actual DAMM 6015, bound retry suppression to the same leg.
+
+    The original signed failure stays rejected. Source capacity is not a
+    new receipt, nor evidence that a different route or direction will fail.
+    """
+    if row.get("source_damm_range_policy") is None:
+        return None
+    context=failed_instruction_context(row,str(error))
+    if (not signed_swap_failure(error)
+            or context.get("failed_venue")!="meteora_damm_v2"
+            or context.get("program_error_code")!=6015):
+        return None
+    audit=audit_source_damm_range_hints(row,fixture)
+    matches=[h for h in audit["zero_output_directions"]
+        if h["leg_index"]==context["failed_instruction_index"]
+        and h["pool"]==context["failed_pool"]]
+    if len(matches)>1:
+        raise ValueError("duplicate DAMM source capacity observation")
+    if not matches:
+        return None
+    return {"status":"SOURCE_ZERO_OUTPUT_RANGE_RETRY_SUPPRESSED",
+        "failed_instruction_index":context["failed_instruction_index"],
+        "program_error_code":6015,"source_capacity":matches[0],
+        "original_failure_retained":True,"signed_simulation_verified":False,
+        "net_profit_verified":False,**SAFE}
+
+
 def source_cliff_hints(fixture):
     """Fresh direction-specific observations, never signed rejection verdicts.
 
@@ -488,6 +556,10 @@ def source_capture(rpc, graph, directory, *, shard_index=0, shard_count=1, targe
                     errors=[{"error_class":type(exc).__name__}]
             entry["source_cliff_hints"]=hints
             entry["source_cliff_hint_errors"]=errors
+            # Only the active unsharded source selector computes these hints.
+            if shard_count==1 and target is not None and not any(
+                    "leg_index" not in error for error in errors):
+                entry["source_damm_range_policy"]=DAMM_RANGE_HINT_POLICY
             # A fresh DLMM zero-output observation is stronger than a
             # historical failure hint. Allow another candidate for the
             # same start if one remains, retaining the captured original
@@ -1053,10 +1125,14 @@ def record_retry_schedule(row,fixture,error,initial,requested):
         raise ValueError("retry schedule requires recorded signed failure")
     if "signed_retry_schedule" in row:
         raise ValueError("retry schedule cannot change after first rejection")
-    amounts=primary_retry_amounts(row,fixture,error,initial,requested)
-    row["signed_retry_schedule"]={"policy":"FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1",
+    range_evidence=source_zero_range_retry_evidence(row,fixture,error)
+    amounts=([initial] if range_evidence is not None else
+             primary_retry_amounts(row,fixture,error,initial,requested))
+    row["signed_retry_schedule"]={"policy":(DAMM_ZERO_RANGE_RETRY_POLICY if range_evidence is not None
+                                            else "FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1"),
         "trigger":str(error),"initial_amount":initial,"requested_amount":requested,
-        "planned_amounts":amounts,"prefix_exception_cryptographically_attested":False,**SAFE}
+        "planned_amounts":amounts,"prefix_exception_cryptographically_attested":False,
+        **({"source_range_evidence":range_evidence} if range_evidence is not None else {}),**SAFE}
     return amounts
 
 
@@ -1081,7 +1157,8 @@ def audit_retry_schedule(row,fixture,requested):
             raise ValueError("multiple signed inputs without original retry schedule")
         return None
     if (not tried or not isinstance(schedule,dict)
-            or schedule.get("policy")!="FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1"
+            or schedule.get("policy") not in ("FIRST_SIGNED_FAILURE_BOUNDED_RETRY_V1",
+                                              DAMM_ZERO_RANGE_RETRY_POLICY)
             or schedule.get("initial_amount")!=tried[0]
             or schedule.get("requested_amount")!=requested
             or any(schedule.get(k) is not False for k in (*SAFE,"prefix_exception_cryptographically_attested"))):
@@ -1097,7 +1174,15 @@ def audit_retry_schedule(row,fixture,requested):
                 or row.get("simulation_status")!="SIGNED_SIMULATION_NOT_VERIFIED"))):
         raise ValueError("signed retry schedule first failure differs")
     scratch={"venues":row["venues"]}
-    expected=primary_retry_amounts(scratch,fixture,ValueError(trigger),tried[0],requested)
+    range_evidence=source_zero_range_retry_evidence(row,fixture,ValueError(trigger))
+    if schedule["policy"]==DAMM_ZERO_RANGE_RETRY_POLICY:
+        if range_evidence is None or schedule.get("source_range_evidence")!=range_evidence:
+            raise ValueError("signed zero-range retry evidence differs")
+        expected=[tried[0]]
+    else:
+        if range_evidence is not None or "source_range_evidence" in schedule:
+            raise ValueError("signed zero-range retry policy missing or unexpected")
+        expected=primary_retry_amounts(scratch,fixture,ValueError(trigger),tried[0],requested)
     if schedule.get("planned_amounts")!=expected or tried!=expected[:len(tried)]:
         raise ValueError("signed retry schedule amounts differ")
     for key in ("source_size_plan","source_size_plan_trigger","source_dust_route_plan","source_dust_route_plan_trigger"):
@@ -1107,6 +1192,7 @@ def audit_retry_schedule(row,fixture,requested):
         raise ValueError("additional signed retry after returned receipt")
     return {"status":"SOURCE_RETRY_SCHEDULE_RECOMPUTED","attempted_amounts":tried,
         "planned_amounts":expected,"first_failure_status":status,
+        **({"source_range_evidence":range_evidence} if range_evidence is not None else {}),
         "prefix_exception_cryptographically_attested":False,**SAFE}
 
 
@@ -1436,6 +1522,7 @@ def audit_primary_size_plans(root,report):
                 or fixture["route_pool_addresses"]!=row["pools"]
                 or any(fixture.get(k) is not False for k in SAFE)):
             raise ValueError("primary size research route mismatch")
+        range_hint_audit=audit_source_damm_range_hints(row,fixture)
         recorded=row.get("pre_sign_economic_size_plan")
         if recorded is None:
             if (fixture.get("contextual_source_clock") is not None
@@ -1472,6 +1559,8 @@ def audit_primary_size_plans(root,report):
         evidence=compact_primary_size_evidence(row,fixture,plan,
                     fixture_sha256=digest,requested=requested)
         evidence["retry_schedule_audit"]=retry_audit
+        if range_hint_audit is not None:
+            evidence["source_damm_range_hint_audit"]=range_hint_audit
         evidence["fee_source_audit"]=audit_fee_source(row,fixture,
             fixture_sha256=digest,fee_lamports=MESSAGE_FEE_SCENARIO,
             pricing_clock=contextual_pricing_clock(fixture),
