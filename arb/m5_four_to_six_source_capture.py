@@ -11,6 +11,7 @@ from arb.next_ten_fork_pool_probe import PROGRAMS,DECODERS,MINT_KEYS,snapshot
 from arb.pumpswap_local_simulation import local_rpc_only
 from arb.rpc import call
 from arb.source_snapshot_manifest import digest,verify
+from arb.m5_shared_direction_preflight import DirectionalPreflightSession
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 
 def source_direction_cache_key(graph,leg):
@@ -54,7 +55,8 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
         raise ValueError("invalid source capture cache refresh inventory")
     keys=[source_direction_cache_key(graph,leg)
           for leg in graph["routes"][route_index]["legs"]]
-    cached_before=[key for key in keys if key in venue_cache]
+    shared=isinstance(venue_cache,DirectionalPreflightSession)
+    cached_before=[key for key in keys if (venue_cache.available(key) if shared else key in venue_cache)]
     refresh_evidence.update({"status":"NO_CONTEXT_REFRESH",
         "cached_route_directions_before_capture":len(cached_before),
         "fresh_capture_attempted":False,"fresh_capture_succeeded":False,
@@ -63,16 +65,20 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
         return capture_fn(rpc,graph,route_index,output,
                           venue_cache=venue_cache,**options)
     except ValueError as exc:
-        if not cached_before or str(exc) not in CACHE_CONTEXT_DRIFT:
+        if (not cached_before and not (shared and venue_cache.had_reuse())) or str(exc) not in CACHE_CONTEXT_DRIFT:
+            if shared:venue_cache.discard_used()
             raise
         # Refresh every cached direction in this route, including entries
         # populated by the failed attempt. Other routes and reverse
         # directions retain their independent cache entries.
-        removed=0
-        for key in keys:
-            if key in venue_cache:
-                del venue_cache[key]
-                removed+=1
+        if shared:
+            removed=venue_cache.retry_fresh()
+        else:
+            removed=0
+            for key in keys:
+                if key in venue_cache:
+                    del venue_cache[key]
+                    removed+=1
         refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_ATTEMPTED",
             initial_diagnostic=str(exc),fresh_capture_attempted=True,
             invalidated_route_directions=removed)
@@ -82,8 +88,10 @@ def capture_with_context_refresh(capture_fn,rpc,graph,route_index,output,
     except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
         # Do not leave evidence from the second rejected read available
         # to subsequent routes.
-        for key in keys:
-            venue_cache.pop(key,None)
+        if shared:venue_cache.discard_used()
+        else:
+            for key in keys:
+                venue_cache.pop(key,None)
         refresh_evidence.update(status="FRESH_CONTEXT_CAPTURE_BLOCKED",
             fresh_diagnostic=str(exc)[:400])
         raise
@@ -129,6 +137,19 @@ def source_leg_preflight(rpc,graph,leg):
             or not {pool,*mints}<=set(extras)):
         raise ValueError("source pool reauthentication failed")
     return proof,tuple(extras),aux
+
+
+def load_direction_preflight(rpc,graph,leg,venue_cache):
+    key=source_direction_cache_key(graph,leg)
+    if isinstance(venue_cache,DirectionalPreflightSession):
+        return venue_cache.acquire(key,lambda:source_leg_preflight(rpc,graph,leg))
+    cached=venue_cache.get(key) if venue_cache is not None else None
+    if cached is not None:
+        return cached
+    value=source_leg_preflight(rpc,graph,leg)
+    if venue_cache is not None:
+        venue_cache[key]=value
+    return value
 
 
 def read_pricing_context(route_addresses,prepared,*,required_addresses,read_accounts,max_recaptures=1):
@@ -229,14 +250,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             raise ValueError("source graph mint/venue continuity absent")
         # Account evidence can be direction-specific (notably Orca tick arrays).
         # Never reuse a pool's forward evidence for its reverse swap.
-        cache_key=source_direction_cache_key(graph,leg)
-        cached=venue_cache.get(cache_key) if venue_cache is not None else None
-        if cached is None:
-            proof,extra,aux=source_leg_preflight(rpc,graph,leg)
-            if venue_cache is not None:
-                venue_cache[cache_key]=(proof,extra,aux)
-        else:
-            proof,extra,aux=cached
+        proof,extra,aux=load_direction_preflight(rpc,graph,leg,venue_cache)
         if (proof.get("authenticated") is not True or
                 set(proof.get("mints",[]))!={current,leg["output"]}):
             raise ValueError("source pool reauthentication failed")
@@ -279,14 +293,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
     # Preserve the signed route and Clock request even if no fee path fits.
     if clock_requested and mints[0]!=WSOL and "fee_conversion_path_candidates" in route:
         def load_fee_leg(leg):
-            key=source_direction_cache_key(graph,leg)
-            cached=venue_cache.get(key) if venue_cache is not None else None
-            if cached is None:
-                proof,extra,aux=source_leg_preflight(rpc,graph,leg)
-                if venue_cache is not None:
-                    venue_cache[key]=(proof,extra,aux)
-            else:
-                proof,extra,aux=cached
+            proof,extra,aux=load_direction_preflight(rpc,graph,leg,venue_cache)
             if (proof.get("authenticated") is not True or
                     set(proof.get("mints",[]))!={leg["input"],leg["output"]}):
                 raise ValueError("fee-only source pool reauthentication failed")

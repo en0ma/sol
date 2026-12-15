@@ -172,3 +172,62 @@ class ContextRefreshTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedDirectionPreflightTests(unittest.TestCase):
+    def setUp(self):
+        from arb.m5_shared_direction_preflight import SharedDirectionalPreflight
+        self.shared=SharedDirectionalPreflight()
+        self.key=("orca","p","A","B","canonical_orca_tick_arrays")
+
+    def value(self,slot=42):
+        return ({"authenticated":True,"slot":slot,"mints":["A","B"]},
+            ("p","A","B","tick"),{"tick_arrays":["tick"]})
+
+    def test_concurrent_same_direction_single_flight_and_isolated_copies(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        entered=Event();release=Event();calls=[]
+        def load():
+            calls.append(1);entered.set()
+            if not release.wait(5):raise RuntimeError("test synchronization failed")
+            return self.value()
+        a,b=self.shared.session(),self.shared.session()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first=executor.submit(a.acquire,self.key,load)
+            self.assertTrue(entered.wait(5))
+            second=executor.submit(b.acquire,self.key,load)
+            release.set()
+            x=first.result();y=second.result()
+        self.assertEqual(calls,[1])
+        x[2]["tick_arrays"].append("tampered")
+        self.assertEqual(y[2]["tick_arrays"],["tick"])
+        self.assertEqual(a.acquire(self.key,load)[2]["tick_arrays"],["tick"])
+        self.assertEqual(a.evidence()["fresh_loads"],1)
+        self.assertEqual(b.evidence()["shared_reuses"],1)
+        self.assertEqual(a.evidence()["within_attempt_reuses"],1)
+        self.assertFalse(b.evidence()["final_context_bytes_reused"])
+
+    def test_stale_session_cannot_evict_newer_observation(self):
+        a,b,c=self.shared.session(),self.shared.session(),self.shared.session()
+        a.acquire(self.key,self.value)
+        b.acquire(self.key,self.value)
+        b.retry_fresh()
+        self.assertEqual(b.acquire(self.key,lambda:self.value(43))[0]["slot"],43)
+        self.assertEqual(a.discard_used(),0)
+        self.assertEqual(c.acquire(self.key,lambda:self.fail("fresh read not needed"))[0]["slot"],43)
+        reverse=("orca","p","B","A","canonical_orca_tick_arrays")
+        self.assertFalse(c.available(reverse))
+
+    def test_failed_load_is_not_cached_and_refresh_cannot_reuse_shared_entry(self):
+        a,b=self.shared.session(),self.shared.session()
+        def fail():raise RuntimeError("source unavailable")
+        with self.assertRaises(RuntimeError):a.acquire(self.key,fail)
+        self.assertFalse(b.available(self.key))
+        b.acquire(self.key,self.value)
+        a.acquire(self.key,self.value)
+        a.retry_fresh()
+        b2=self.shared.session();b2.acquire(self.key,lambda:self.value(43))
+        self.assertEqual(a.acquire(self.key,lambda:self.value(44))[0]["slot"],44)
+        self.assertEqual(a.evidence()["blocked_loads"],1)
+        self.assertEqual(a.evidence()["refresh_count"],1)
