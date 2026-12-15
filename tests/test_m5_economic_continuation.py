@@ -1,0 +1,121 @@
+"""Contiguous economic queue continuation without real RPC or signatures."""
+import hashlib
+import json
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+
+from arb.m5_economic_campaign import SAFE,candidate_manifest,pricing_coverage
+from arb.m5_economic_continuation import (
+    initial_progress,advance_progress,plan_window,validate_progress,validate_window_pool_topology,
+    window_search_metadata,raw_digest,resolve_previous_progress)
+
+
+def route(index):
+    return {"hops":2,"start_mint":"A","legs":[
+        {"venue":"raydium_cpmm","pool":"p%d"%index,"input":"A","output":"B"},
+        {"venue":"orca","pool":"q%d"%index,"input":"B","output":"A"}],**SAFE}
+
+
+def source(routes,attempted,*,window=None):
+    rows,digest=candidate_manifest(routes)
+    attempts=[]
+    for i,row in enumerate(rows[:attempted]):
+        attempts.append({**row,"status":"SOURCE_CAPTURED" if i%2==0 else "SOURCE_CAPTURE_BLOCKED",
+            **({"source_slot":42+i,"fixture_sha256":"a"*64,"manifest_sha256":"b"*64} if i%2==0 else {})})
+    return {"status":"ECONOMIC_SOURCE_RESEARCH_ONLY","excluded_from_primary_inventory":True,
+        "candidate_count":len(rows),"candidate_routes":rows,"candidate_inventory_sha256":digest,
+        "search":window_search_metadata(window,[]) if window else {
+            "per_length":{str(h):{"routes":sum(r["hops"]==h for r in rows)} for h in range(2,7)},
+            "primary_routes_excluded":0},
+        "routes":attempts,"unattempted_candidates":len(rows)-len(attempts),
+        "source_captured":sum(r["status"]=="SOURCE_CAPTURED" for r in attempts),
+        "stop_reason":"CANDIDATES_EXHAUSTED" if len(rows)==len(attempts) else "TIME_BUDGET_REACHED",
+        **({"continuation_window":window} if window else {}),**SAFE}
+
+
+def artifact_set(root,inventory,*,price_all=True):
+    root.mkdir()
+    src=root/"economic-source-inventory.json";src.write_text(json.dumps(inventory))
+    captured=[r for r in inventory["routes"] if r["status"]=="SOURCE_CAPTURED"]
+    priced=[{**r,"size_plan":None,"pricing_error_class":"RuntimeError","net_profit_verified":False}
+        for r in captured] if price_all else []
+    report={"status":"ECONOMIC_CAMPAIGN_OFFLINE_RESEARCH_ONLY","source_inventory_sha256":raw_digest(src),
+        "candidate_inventory_sha256":inventory["candidate_inventory_sha256"],"primary_exclusion_rechecked":True,
+        "pricing_rows":priced,"ranked_positive":[],"attempts":[],"positive_modeled_candidates":0,
+        "unattempted_positive_candidates":0,"independently_accepted":0,
+        "packet_signatures":[],"rejected_packet_signatures":[],"rejected_prefix_packet_signatures":[],
+        "net_profit_verified":False,**pricing_coverage(captured,priced),**SAFE}
+    rp=root/"economic-offline-report.json";rp.write_text(json.dumps(report))
+    audit={"status":"ECONOMIC_CAMPAIGN_ARTIFACTS_INDEPENDENTLY_RECHECKED",
+        "source_inventory_sha256":raw_digest(src),"offline_report_sha256":raw_digest(rp),
+        "candidate_inventory_sha256":inventory["candidate_inventory_sha256"],
+        "captured_fixtures_rechecked":len(captured),"positive_modeled_candidates":0,
+        "signed_attempts":0,"independently_accepted":0,"accepted":[],
+        "packet_signatures":[],"rejected_packet_signatures":[],"rejected_prefix_packet_signatures":[],
+        "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+    ap=root/"economic-independent-audit.json";ap.write_text(json.dumps(audit))
+    return src,rp,ap
+
+
+class EconomicContinuationTests(unittest.TestCase):
+    def test_partial_window_advances_actual_offset_not_planned_endpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);original=source([route(i) for i in range(9)],3)
+            baseline=artifact_set(root/"base",original)
+            initial=initial_progress(*baseline,[])
+            self.assertEqual(initial["next_candidate_offset"],3)
+            window=plan_window(original,initial,base_sha256=raw_digest(baseline[0]),max_routes=4)
+            self.assertEqual(window["global_candidate_ids"],["EC-00003","EC-00004","EC-00005","EC-00006"])
+            self.assertEqual(window["candidate_routes"][0]["id"],"EC-00000")
+            local=artifact_set(root/"part",source(window["candidate_routes"],2,window=window))
+            next_progress=advance_progress(baseline[0],initial,*local,[],max_routes=4)
+            self.assertEqual(next_progress["next_candidate_offset"],5)
+            self.assertEqual(next_progress["unattempted_candidates"],4)
+            self.assertEqual(next_progress["last_window"]["planned_stop"],7)
+            self.assertEqual(next_progress["last_window"]["actual_stop"],5)
+            self.assertEqual(next_progress["attempts"][3]["id"],"EC-00003")
+            next_window=plan_window(original,next_progress,base_sha256=raw_digest(baseline[0]),max_routes=4)
+            self.assertEqual(next_window["global_candidate_ids"],["EC-00005","EC-00006","EC-00007","EC-00008"])
+            tail=artifact_set(root/"tail",source(next_window["candidate_routes"],4,window=next_window))
+            finished=advance_progress(baseline[0],next_progress,*tail,[],max_routes=4)
+            self.assertTrue(finished["all_sampled_candidates_attempted"])
+            self.assertEqual(finished["unattempted_candidates"],0)
+            self.assertIsNone(plan_window(original,finished,base_sha256=raw_digest(baseline[0])))
+            changed=deepcopy(finished);changed["windows"][0]["actual_stop"]+=1
+            with self.assertRaises(ValueError):validate_progress(original,changed,base_sha256=raw_digest(baseline[0]))
+            changed=deepcopy(finished);changed["attempts"][3]["id"]="EC-00004"
+            with self.assertRaises(ValueError):validate_progress(original,changed,base_sha256=raw_digest(baseline[0]))
+
+    def test_incomplete_pricing_does_not_consume_source_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);original=source([route(i) for i in range(5)],1)
+            baseline=artifact_set(root/"base",original);initial=initial_progress(*baseline,[])
+            window=plan_window(original,initial,base_sha256=raw_digest(baseline[0]),max_routes=4)
+            incomplete=artifact_set(root/"partial",source(window["candidate_routes"],4,window=window),price_all=False)
+            with self.assertRaisesRegex(RuntimeError,"offline workload incomplete"):
+                advance_progress(baseline[0],initial,*incomplete,[],max_routes=4)
+            self.assertEqual(initial["next_candidate_offset"],1)
+
+    def test_plan_does_not_reuse_changed_pool_topology_or_primary_route(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);original=source([route(i) for i in range(4)],1)
+            baseline=artifact_set(root/"base",original);initial=initial_progress(*baseline,[])
+            window=plan_window(original,initial,base_sha256=raw_digest(baseline[0]),max_routes=2)
+            pools=[{"venue":l["venue"],"address":l["pool"],"mints":[l["input"],l["output"]]}
+                for r in window["candidate_routes"] for l in r["legs"]]
+            rows=validate_window_pool_topology(window,pools,[])
+            self.assertEqual(rows,window["candidate_routes"])
+            rows[0]["legs"][0]["pool"]="tampered"
+            self.assertNotEqual(rows,window["candidate_routes"])
+            pools[0]["mints"]=["A","C"]
+            with self.assertRaises(ValueError):validate_window_pool_topology(window,pools,[])
+            with self.assertRaises(ValueError):
+                resolve_previous_progress(*baseline,[],window_number=2)
+
+    def test_original_audit_digest_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);baseline=artifact_set(root/"base",source([route(i) for i in range(3)],1))
+            baseline[1].write_text(baseline[1].read_text()+" ")
+            with self.assertRaises(ValueError):initial_progress(*baseline,[])

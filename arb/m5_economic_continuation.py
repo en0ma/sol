@@ -92,8 +92,27 @@ def validate_progress(base,progress,*,base_sha256):
             or progress.get("parent_candidate_inventory_sha256")!=checksum
             or progress.get("candidate_count")!=len(canonical)):
         raise ValueError("economic continuation parent identity differs")
+    history=progress.get("windows")
+    if (not isinstance(history,list) or type(progress.get("completed_windows")) is not int
+            or progress["completed_windows"]!=len(history)):
+        raise ValueError("economic continuation window history differs")
+    cursor=len(base["routes"])
+    for entry in history:
+        if (entry.get("planned_start")!=cursor
+                or type(entry.get("planned_stop")) is not int
+                or type(entry.get("actual_stop")) is not int
+                or not cursor<entry["actual_stop"]<=entry["planned_stop"]<=len(canonical)
+                or entry["planned_stop"]-cursor>MAX_WINDOW_ROUTES
+                or any(not isinstance(entry.get(k),str) or len(entry[k])!=64 for k in (
+                    "source_inventory_sha256","offline_report_sha256","independent_audit_sha256",
+                    "previous_progress_sha256"))):
+            raise ValueError("economic continuation history skipped or repeated candidate offsets")
+        cursor=entry["actual_stop"]
+    if (progress.get("last_window")!=(history[-1] if history else None)
+            or (history and progress.get("previous_progress_sha256")!=history[-1]["previous_progress_sha256"])):
+        raise ValueError("economic continuation last window identity differs")
     rows=progress.get("attempts")
-    if not isinstance(rows,list) or not len(base["routes"])<=len(rows)<=len(canonical):
+    if not isinstance(rows,list) or not len(base["routes"])<=len(rows)<=len(canonical) or len(rows)!=cursor:
         raise ValueError("economic continuation attempt population differs")
     for i,row in enumerate(rows):
         expected=canonical[i]
@@ -207,10 +226,27 @@ def initial_progress(base_path,report_path,audit_path,primary_rows):
         global_rows=canonical,source_sha256=source_sha,report_sha256=raw_digest(report_path))
     progress={"policy":PROGRESS_POLICY,"parent_source_inventory_sha256":source_sha,
         "parent_candidate_inventory_sha256":base["candidate_inventory_sha256"],
-        "candidate_count":len(canonical),"completed_windows":0,"attempts":rows,
+        "candidate_count":len(canonical),"completed_windows":0,"windows":[],"attempts":rows,
         "packet_signatures":sorted(packets),"net_profit_verified":False,
         **progress_counts(rows,len(canonical)),**SAFE}
     return validate_progress(base,progress,base_sha256=source_sha)
+
+
+def resolve_previous_progress(base_path,report_path,audit_path,primary_rows,*,previous_path=None,window_number):
+    """Bind the previous checkpoint independently to the original accepted prefix."""
+    initial=initial_progress(base_path,report_path,audit_path,primary_rows)
+    if type(window_number) is not int or window_number<1:
+        raise ValueError("invalid continuation window number")
+    if previous_path is None:
+        if window_number!=1:
+            raise ValueError("continuation prior progress artifact missing")
+        return initial
+    prior=validate_progress(read_json(base_path),read_json(previous_path),base_sha256=raw_digest(base_path))
+    if (window_number!=prior["completed_windows"]+1
+            or prior["attempts"][:len(initial["attempts"])]!=initial["attempts"]
+            or not set(initial["packet_signatures"])<=set(prior["packet_signatures"])):
+        raise ValueError("continuation prior progress changed original audited evidence")
+    return prior
 
 
 def plan_window(base,progress,*,base_sha256,max_routes=MAX_WINDOW_ROUTES):
@@ -253,11 +289,13 @@ def advance_progress(base_path,previous,source_path,report_path,audit_path,prima
     if prior&packets:
         raise ValueError("economic continuation reuses previously audited packet")
     rows=[*previous["attempts"],*new]
+    history_entry={"planned_start":expected["start_offset"],"planned_stop":expected["stop_offset"],
+        "actual_stop":len(rows),"source_inventory_sha256":raw_digest(source_path),
+        "offline_report_sha256":raw_digest(report_path),"independent_audit_sha256":raw_digest(audit_path),
+        "previous_progress_sha256":canonical_digest(previous)}
     progress={**previous,"completed_windows":previous["completed_windows"]+1,
-        "previous_progress_sha256":canonical_digest(previous),
-        "last_window":{"planned_start":expected["start_offset"],"planned_stop":expected["stop_offset"],
-            "actual_stop":len(rows),"source_inventory_sha256":raw_digest(source_path),
-            "offline_report_sha256":raw_digest(report_path),"independent_audit_sha256":raw_digest(audit_path)},
+        "previous_progress_sha256":history_entry["previous_progress_sha256"],
+        "last_window":history_entry,"windows":[*previous["windows"],history_entry],
         "attempts":rows,"packet_signatures":sorted(prior|packets),
         **progress_counts(rows,base["candidate_count"])}
     return validate_progress(base,progress,base_sha256=base_sha)

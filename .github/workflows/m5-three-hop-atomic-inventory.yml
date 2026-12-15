@@ -61,6 +61,7 @@ on:
         type: string
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: m5-three-hop-inventory-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: false

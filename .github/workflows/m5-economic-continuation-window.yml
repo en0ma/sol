@@ -107,20 +107,15 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          from arb.m5_economic_continuation import initial_progress,plan_window,read_json,raw_digest,validate_progress
+          from arb.m5_economic_continuation import resolve_previous_progress,plan_window,read_json,raw_digest
           from arb.m5_economic_campaign import _write
           root=Path(os.environ["RUNNER_TEMP"]);queue=root/"queue"
           base=queue/"economic-source-inventory.json"
           primary=read_json(queue/"three-hop-inventory.json")["routes"]
-          initial=initial_progress(base,root/"base-results/economic-offline-report.json",
-              root/"base-audit/economic-independent-audit.json",primary)
-          previous=initial
-          if int(os.environ["PREVIOUS_WINDOW"]):
-              previous=validate_progress(read_json(base),read_json(root/"previous/progress.json"),base_sha256=raw_digest(base))
-              if previous["attempts"][:len(initial["attempts"])]!=initial["attempts"] or not set(initial["packet_signatures"])<=set(previous["packet_signatures"]):
-                  raise ValueError("continuation prior progress changed base audited evidence")
-          if int(os.environ["WINDOW"])!=previous["completed_windows"]+1:
-              raise ValueError("continuation window number differs from audited progress")
+          previous=resolve_previous_progress(base,root/"base-results/economic-offline-report.json",
+              root/"base-audit/economic-independent-audit.json",primary,
+              previous_path=root/"previous/progress.json" if int(os.environ["PREVIOUS_WINDOW"]) else None,
+              window_number=int(os.environ["WINDOW"]))
           window=plan_window(read_json(base),previous,base_sha256=raw_digest(base),max_routes=int(os.environ["MAX_ROUTES"]))
           _write(queue/"previous-progress.json",previous)
           if window is not None:_write(queue/"window.json",window)
@@ -248,6 +243,8 @@ jobs:
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
       MAX_ROUTES: ${{ inputs.max_routes }}
+      WINDOW: ${{ inputs.window }}
+      PREVIOUS_WINDOW: ${{ inputs.previous_window }}
     outputs:
       remaining: ${{ steps.advance.outputs.remaining }}
     steps:
@@ -270,6 +267,31 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-primary-native-sdk
           path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/base-primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/base-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/base-audit
+      - uses: actions/download-artifact@v4
+        if: inputs.previous_window > 0
+        with:
+          run-id: ${{ inputs.previous_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-progress-${{ inputs.previous_window }}
+          path: ${{ runner.temp }}/previous
       - name: Install independent native reference (no source credentials)
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
@@ -283,11 +305,19 @@ jobs:
           import os,json
           from pathlib import Path
           from arb.m5_economic_campaign import audit_economic_campaign,_write
-          from arb.m5_economic_continuation import advance_progress,read_json
+          from arb.m5_economic_continuation import advance_progress,read_json,resolve_previous_progress
           root=Path(os.environ["RUNNER_TEMP"]);q=root/"queue";source=root/"window-source";results=root/"window-results"
-          primary=read_json(q/"three-hop-inventory.json")["routes"]
+          primary=read_json(root/"base-primary/three-hop-inventory.json")["routes"]
+          if primary!=read_json(q/"three-hop-inventory.json")["routes"]:
+              raise ValueError("continuation original primary exclusion differs")
+          previous=resolve_previous_progress(q/"economic-source-inventory.json",
+              root/"base-results/economic-offline-report.json",root/"base-audit/economic-independent-audit.json",primary,
+              previous_path=root/"previous/progress.json" if int(os.environ["PREVIOUS_WINDOW"]) else None,
+              window_number=int(os.environ["WINDOW"]))
+          if previous!=read_json(q/"previous-progress.json"):
+              raise ValueError("continuation source job prior progress differs")
           audit_economic_campaign(source,primary_rows=primary,results_directory=results,audit_seconds=3600)
-          progress=advance_progress(q/"economic-source-inventory.json",read_json(q/"previous-progress.json"),
+          progress=advance_progress(q/"economic-source-inventory.json",previous,
               source/"economic-source-inventory.json",results/"economic-offline-report.json",
               results/"economic-independent-audit.json",primary,max_routes=int(os.environ["MAX_ROUTES"]))
           _write(results/"progress.json",progress)

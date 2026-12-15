@@ -1,0 +1,81 @@
+name: M5 Retained Economic Queue Continuation Regression
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - "arb/m5_economic_continuation.py"
+      - "arb/m5_economic_campaign.py"
+      - ".github/workflows/m5-economic-queue-continuation-regression.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original-queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - name: Reopen actual original candidate queue and derive next 900 exact identities
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_continuation import initial_progress,plan_window,read_json,raw_digest
+          root=Path(os.environ["RUNNER_TEMP"])
+          source=root/"source/economic-source-inventory.json"
+          primary=read_json(root/"primary/three-hop-inventory.json")["routes"]
+          progress=initial_progress(source,root/"results/economic-offline-report.json",
+              root/"audit/economic-independent-audit.json",primary)
+          assert progress["candidate_count"]==3254
+          assert progress["attempted_candidates"]==231
+          assert progress["unattempted_candidates"]==3023
+          assert progress["source_captured"]==222
+          assert progress["complete_model"]==164
+          assert progress["costed_model"]==154
+          assert progress["positive_estimated_net_accepted"]==1
+          window=plan_window(read_json(source),progress,base_sha256=raw_digest(source),max_routes=900)
+          assert window["start_offset"]==231 and window["stop_offset"]==1131
+          assert window["global_candidate_ids"][0]=="EC-00231"
+          assert window["global_candidate_ids"][-1]=="EC-01130"
+          result={"status":"RETAINED_CONTINUATION_QUEUE_PLAN_RECHECKED_NOT_CAPTURED",
+              "candidate_count":progress["candidate_count"],"attempted":progress["attempted_candidates"],
+              "unattempted":progress["unattempted_candidates"],"next_window":window,
+              "fresh_capture_performed":False,"actionable":False,"broadcast":False,
+              "live_execution_approved":False,"net_profit_verified":False}
+          (root/"continuation-plan-regression.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in result.items() if k!="next_window"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-continuation-plan-regression
+          path: ${{ runner.temp }}/continuation-plan-regression.json
+          if-no-files-found: error
