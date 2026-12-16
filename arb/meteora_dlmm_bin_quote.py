@@ -10,6 +10,23 @@ Q=1<<64
 DEN=1000000000
 SDK_ZERO_OUTPUT_STEP_POLICY="DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
 _zero_output_steps=ContextVar("dlmm_sdk_zero_output_steps",default=False)
+SDK_ZERO_NET_ORDER_FEE_POLICY="DLMM_SDK_ZERO_NET_ORDER_FEE_SPLIT_V1"
+_zero_net_order_fee=ContextVar("dlmm_sdk_zero_net_order_fee",default=False)
+
+
+def active_dlmm_order_fee_policy():
+    return SDK_ZERO_NET_ORDER_FEE_POLICY if _zero_net_order_fee.get() else None
+
+
+@contextmanager
+def sdk_zero_net_order_fee_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit DLMM order fee policy required")
+    token=_zero_net_order_fee.set(enabled)
+    try:
+        yield
+    finally:
+        _zero_net_order_fee.reset(token)
 
 def active_dlmm_bin_policy():
     return SDK_ZERO_OUTPUT_STEP_POLICY if _zero_output_steps.get() else None
@@ -183,8 +200,11 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         protocol_fee=order_fee-placer_fee+mm_fee*protocol_share//BPS
     else:
         mm_fee=order_fee=placer_fee=protocol_fee=0
-        if trading_fee:
+        if trading_fee and not _zero_net_order_fee.get():
             raise ValueError("DLMM fee-only order layer has no allocation")
+    # SDK split_fee returns (0, 0) when total net input is zero,
+    # but the full trading fee is still included in gross input consumed.
+    user_fee=trading_fee-protocol_fee if net_in else 0
     if sum(f["net_input_base_units"] for f in fills)!=used-fee:
         raise ValueError("DLMM order-layer input continuity differs")
     return {"gross_input_base_units":used,"fee_input_base_units":fee,
@@ -194,7 +214,7 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         "fee_split":{"denomination":"INPUT" if fee_on_input else "OUTPUT",
             "market_maker_trading_fee":mm_fee,"limit_order_trading_fee":order_fee,
             "order_placer_fee":placer_fee,"protocol_fee":protocol_fee,
-            "user_fee":trading_fee-protocol_fee}}
+            "user_fee":user_fee}}
 
 
 def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,
