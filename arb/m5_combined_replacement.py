@@ -135,8 +135,9 @@ def load_prior(root):
 def audit_capture(root):
     binding=bind_plan(root)
     plan=binding[0]
+    from arb.m5_replacement_preflight import load_prior as authorized_prior
     r=audit_bound_capture(root,binding,plan_sha=canonical_digest(plan),
-        terminal_policy=TERMINAL_POLICY,prior_loader=load_prior)
+        terminal_policy=TERMINAL_POLICY,prior_loader=authorized_prior)
     stages={}
     for stage in plan["stage_counts"]:
         rows=[row for row in r["rows"] if row["replacement_stage"]==stage]

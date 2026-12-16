@@ -73,6 +73,66 @@ jobs:
           (p/"refreshed-topology.json").write_text(json.dumps(report,indent=2)+"\n")
           print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
           PY
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/bound/original
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/bound/previous
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49791645563
+          github-token: ${{ github.token }}
+          name: primary-recovered-independent
+          path: ${{ runner.temp }}/bound/signed
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/bound/retry
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49717045095
+          github-token: ${{ github.token }}
+          pattern: sdk-recovered-audit-*
+          path: ${{ runner.temp }}/bound/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49747688211
+          github-token: ${{ github.token }}
+          pattern: sparse-recovered-audit-*
+          path: ${{ runner.temp }}/bound/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/bound/initial/report
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/bound/initial/audit
+      - name: Reconstruct historical packet partition and active primary prefix
+        run: |
+          python3 -m unittest discover -s tests -p 'test_m5_replacement_preflight.py' -v
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_replacement_preflight import preflight
+          p=Path(os.environ["RUNNER_TEMP"])/"bound"
+          r=preflight(p)
+          (p/"capture-preflight.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r))
+          PY
       - name: Reconstruct combined plan in separate process
         run: |
           python3 - <<'PY'
@@ -82,6 +142,8 @@ jobs:
           from arb.m5_economic_continuation import canonical_digest
           p=Path(os.environ["RUNNER_TEMP"])/"bound"
           from arb.m5_replacement_refresh import require_refreshed
+          from arb.m5_replacement_preflight import require_preflight
+          require_preflight(p)
           rebuilt=require_refreshed(p)[0]
           if rebuilt!=json.loads((p/"combined-plan.json").read_bytes()):
               raise ValueError("combined independent reconstruction differs")
@@ -129,7 +191,10 @@ jobs:
           require_refreshed(p/"bound")
           terminal=json.loads((p/"active/economic-queue-terminal-coverage.json").read_bytes())
           terminal_packets(terminal)
-          print({"previous_primary_attempted":terminal["attempted_candidates"],"previous_primary_unattempted":terminal["unattempted_candidates"]})
+          from arb.m5_replacement_preflight import authorize
+          gate=authorize(p/"bound",p/"active/economic-queue-terminal-coverage.json")
+          (p/"bound/capture-authorization.json").write_text(json.dumps(gate,indent=2)+"\n")
+          print(json.dumps(gate))
           repo=os.environ["GITHUB_REPOSITORY"]
           headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}
           request=urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{ACTIVE_PRIMARY_RUN}",headers=headers)
@@ -151,6 +216,11 @@ jobs:
                       or "Replacement Fresh Context" in run["name"]):
                       raise RuntimeError("another source workload is active: "+str(run["id"]))
           PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: combined-replacement-capture-authorization
+          path: ${{ runner.temp }}/bound/capture-authorization.json
+          if-no-files-found: error
       - name: Fresh contextual source capture only
         env:
           SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
@@ -269,30 +339,6 @@ jobs:
           path: ${{ runner.temp }}/results
       - uses: actions/download-artifact@v4
         with:
-          run-id: 49647340786
-          github-token: ${{ github.token }}
-          name: m5-economic-queue-terminal-coverage
-          path: ${{ runner.temp }}/original
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 49712922465
-          github-token: ${{ github.token }}
-          name: m5-economic-queue-terminal-coverage
-          path: ${{ runner.temp }}/previous
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 49791645563
-          github-token: ${{ github.token }}
-          name: primary-recovered-independent
-          path: ${{ runner.temp }}/signed
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 49775784000
-          github-token: ${{ github.token }}
-          name: retained-refresh-plan
-          path: ${{ runner.temp }}/retry
-      - uses: actions/download-artifact@v4
-        with:
           run-id: 49576845841
           github-token: ${{ github.token }}
           name: m5-primary-native-sdk
@@ -305,16 +351,8 @@ jobs:
           path: ${{ runner.temp }}/active
       - uses: actions/download-artifact@v4
         with:
-          run-id: 49717045095
-          github-token: ${{ github.token }}
-          pattern: sdk-recovered-audit-*
-          path: ${{ runner.temp }}/prior
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: 49747688211
-          github-token: ${{ github.token }}
-          pattern: sparse-recovered-audit-*
-          path: ${{ runner.temp }}/prior
+          name: combined-replacement-capture-authorization
+          path: ${{ runner.temp }}/bound
       - name: Independent native and signed acceptance
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
@@ -329,7 +367,7 @@ jobs:
           p=Path(os.environ["RUNNER_TEMP"]);r=p/"results"
           _,_,primary,_=bind_plan(p/"bound")
           audit_economic_campaign(p/"source",primary_rows=primary,results_directory=r,audit_seconds=3600)
-          for name in ("source","results","original","previous","active","signed","retry","prior"):
+          for name in ("source","results","active"):
               (p/"bound"/name).symlink_to(p/name,target_is_directory=True)
           result=audit_capture(p/"bound")
           _write(r/"replacement-terminal.json",result)
