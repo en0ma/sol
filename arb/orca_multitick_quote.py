@@ -8,6 +8,26 @@ match all Whirlpool fee rounding, build swaps or authorize execution.
 Q = 1 << 64
 FEE_DENOM = 1_000_000
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+ZERO_LIQUIDITY_POLICY="WHIRLPOOL_FIXED_FEE_AUTHENTICATED_ZERO_LIQUIDITY_CROSSING_V1"
+_zero_liquidity=ContextVar("orca_zero_liquidity",default=False)
+
+
+def active_zero_liquidity_policy():
+    return ZERO_LIQUIDITY_POLICY if _zero_liquidity.get() else None
+
+
+@contextmanager
+def zero_liquidity_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit Whirlpool zero liquidity policy required")
+    token=_zero_liquidity.set(enabled)
+    try:
+        yield
+    finally:
+        _zero_liquidity.reset(token)
+
 
 def _ceil(n, d):
     return (n + d - 1) // d
@@ -32,7 +52,9 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         raise ValueError('mint not in pool')
     down = mint_in == a
     p, liquidity, fee = int(state['sqrt_price_x64']), int(state['liquidity']), state['fee_rate_hundredths_bps']
-    if not 0 < p < (1 << 128) or not 0 < liquidity < (1 << 128):
+    allow_empty=_zero_liquidity.get()
+    minimum_liquidity=0 if allow_empty else 1
+    if not 0 < p < (1 << 128) or not minimum_liquidity <= liquidity < (1 << 128):
         raise ValueError('invalid price or liquidity')
     if type(fee) is not int or not 0 <= fee < FEE_DENOM:
         raise ValueError('invalid fee')
@@ -76,6 +98,22 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
     remaining, output, crosses, steps = amount_in, 0, 0, []
     for target, net, tick_index in prepared:
         stop_only=net is None
+        if allow_empty and liquidity==0:
+            # SDK compute_swap reaches the next price with zero input/output
+            # when active liquidity is zero. Only an actual initialized tick
+            # may reintroduce liquidity; never move beyond a source stop bound.
+            if stop_only:
+                raise ValueError("zero liquidity reaches authenticated terminal price boundary")
+            if crosses>=max_crossings:
+                raise ValueError("crossing budget exceeded")
+            next_liquidity=-net if down else net
+            if not 0<=next_liquidity<1<<128:
+                raise ValueError("invalid zero-liquidity initialized crossing")
+            crosses+=1
+            steps.append({"kind":"cross","tick_index":tick_index,"input":0,"output":0,
+                "liquidity_after":str(next_liquidity),"zero_liquidity_interval":True})
+            liquidity,p=next_liquidity,target
+            continue
         required_net = (_ceil(liquidity * Q * (p - target), p * target)
                         if down else _ceil(liquidity * (target - p), Q))
         if required_net == 0:
@@ -84,7 +122,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             if crosses>=max_crossings:
                 raise ValueError("crossing budget exceeded")
             next_liquidity=liquidity-net
-            if not 0<next_liquidity<1<<128:
+            if not minimum_liquidity<=next_liquidity<1<<128:
                 raise ValueError('invalid liquidity following tick crossing')
             liquidity=next_liquidity
             crosses+=1
@@ -125,7 +163,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         if step_out <= 0:
             raise ValueError('dust at tick crossing')
         next_liquidity = liquidity - net if down else liquidity + net
-        if not 0 < next_liquidity < (1 << 128):
+        if not minimum_liquidity <= next_liquidity < (1 << 128):
             raise ValueError('invalid liquidity following tick crossing')
         remaining -= required_gross
         output += step_out
@@ -138,6 +176,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             break
     if remaining != 0:
         raise ValueError('missing tick coverage for remaining input')
+    if allow_empty and output<=0:
+        raise ValueError('zero liquidity traversal lacks positive aggregate output')
     return {'status': 'INDICATIVE_MULTITICK_ONLY', 'mint_in': mint_in,
             'mint_out': b if down else a, 'amount_in': amount_in,
             'estimated_output_base_units': output, 'ticks_crossed': crosses,
