@@ -5,6 +5,35 @@ This module selects initialized array indexes, not executable liquidity.
 """
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_depth_scope=ContextVar("dlmm_research_quote_depth",default=None)
+
+
+def active_research_array_cap():
+    return _depth_scope.get()
+
+
+@contextmanager
+def research_array_cap_scope(cap=None):
+    """Restrict quote inventory without changing authenticated source bytes."""
+    if cap is not None and (type(cap) is not int or cap != 8):
+        raise ValueError("only the eight-array research cap is supported")
+    token=_depth_scope.set(cap)
+    try:
+        yield
+    finally:
+        _depth_scope.reset(token)
+
+
+def research_array_limit(authenticated_limit):
+    if not valid_bitmap_budget(authenticated_limit):
+        raise ValueError("invalid authenticated array limit")
+    cap=active_research_array_cap()
+    return authenticated_limit if cap is None else min(authenticated_limit,cap)
+
+
 DEFAULT_BITMAP_ARRAY_BUDGET=8
 EXTENDED_BITMAP_ARRAY_BUDGET=12
 MAX_BITMAP_BINS=70*EXTENDED_BITMAP_ARRAY_BUDGET

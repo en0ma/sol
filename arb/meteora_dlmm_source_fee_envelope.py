@@ -51,6 +51,8 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
         raise ValueError("extended DLMM quote requires explicit captured path")
     if maximum_arrays>3 and directional_proof is None:
         raise ValueError("extended DLMM traversal requires contextual bitmap coverage")
+    from arb.meteora_dlmm_bitmap_path import research_array_limit
+    maximum_arrays=research_array_limit(maximum_arrays)
     active=state["active_id"]
     center=active_bin_array_index(active)
     indices=[center+(-i if direction else i) for i in range(maximum_arrays)]

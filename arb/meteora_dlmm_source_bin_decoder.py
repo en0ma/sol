@@ -144,6 +144,8 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
     if maximum_arrays>8 and (source.get("extended_bitmap_policy")!=EXTENDED_BITMAP_POLICY
             or source.get("max_arrays_checked")!=EXTENDED_BITMAP_ARRAY_BUDGET):
         raise ValueError("extended DLMM pricing requires authenticated extended capture")
+    from arb.meteora_dlmm_bitmap_path import research_array_limit
+    maximum_arrays=research_array_limit(maximum_arrays)
     accounts=fixture["accounts"]
     verify_directional_bin_snapshot(pool,source,accounts)
     extension=verified_bitmap_extension_address(pool,proof,fixture)
@@ -209,6 +211,8 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
                 continue
             bins.append({k:b[k] for k in ("bin_id","amount_x","amount_y","price_q64",
                 "open_order_amount","processed_order_remaining_amount","limit_order_ask_side")})
+    if stop=="CAPTURED_DIRECTIONAL_WINDOW_LIMIT" and len(source["observations"])>maximum_arrays:
+        stop="RESEARCH_DIRECTIONAL_ARRAY_LIMIT"
     return {"bins":bins,"arrays":arrays,"missing_arrays":missing,
             "verified_empty_arrays":skipped,"coverage_status":stop,
             "source_slot":fixture["state_accounts_observed_slot"],"source_bitmap_verified":True,
@@ -455,7 +459,7 @@ def source_directional_mm_coverage(fixture, leg_index):
         "source_slot":row["snapshot_slot"],"manifest_sha256":fixture["state_account_manifest_sha256"],
         "input_mint":mint,"leg_index":leg_index,"input_is_x":direction,
         "active_bin_id":state["active_id"],"array_indexes":[a["array_index"] for a in walk["arrays"]],
-        "coverage_status":walk["coverage_status"],"bitmap_path_stop_reason":source.get("stop_reason"),
+        "coverage_status":walk["coverage_status"],"bitmap_path_stop_reason":("ARRAY_ACCOUNT_BUDGET" if walk["coverage_status"]=="RESEARCH_DIRECTIONAL_ARRAY_LIMIT" else source.get("stop_reason")),
         "walked_bins":len(walk["bins"]),"funded_bins":cap["funded_bins"],
         "verified_empty_arrays":walk["verified_empty_arrays"],
         "zero_fee_input_capacity":str(cap["zero_fee_input_capacity"]),
