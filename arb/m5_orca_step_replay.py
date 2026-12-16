@@ -7,7 +7,9 @@ from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,sdk_zero_net_o
 from arb.orca_multitick_quote import orca_zero_step_scope,ORCA_ZERO_STEP_POLICY
 from arb.meteora_damm_v2_native_quote import damm_partial_target_scope,DAMM_PARTIAL_TARGET_POLICY
 
-EXPERIMENT_POLICIES={"orca":ORCA_ZERO_STEP_POLICY,"dlmm_order":SDK_ZERO_NET_ORDER_FEE_POLICY,"damm_partial":DAMM_PARTIAL_TARGET_POLICY}
+from arb.whirlpool_ticks import sparse_zero_range_scope,SPARSE_ZERO_RANGE_POLICY
+
+EXPERIMENT_POLICIES={"orca":ORCA_ZERO_STEP_POLICY,"dlmm_order":SDK_ZERO_NET_ORDER_FEE_POLICY,"damm_partial":DAMM_PARTIAL_TARGET_POLICY,"orca_sparse":SPARSE_ZERO_RANGE_POLICY}
 
 
 def rankable_replay_row(original,grid,plan,metadata):
@@ -35,9 +37,9 @@ def replay(source_dir,evidence_dir,terminal_path,*,window,experiment="orca"):
         if grid!=old["size_grid"]:
             raise ValueError("Whirlpool retained grid identity differs")
         with sdk_zero_output_step_scope():
-            with orca_zero_step_scope(False),sdk_zero_net_order_fee_scope(False),damm_partial_target_scope(False):
+            with orca_zero_step_scope(False),sdk_zero_net_order_fee_scope(False),damm_partial_target_scope(False),sparse_zero_range_scope(False):
                 baseline,meta=economic_size_plan(fixture,grid,**options)
-            with orca_zero_step_scope(experiment=="orca"),sdk_zero_net_order_fee_scope(experiment=="dlmm_order"),damm_partial_target_scope(experiment=="damm_partial"):
+            with orca_zero_step_scope(experiment=="orca"),sdk_zero_net_order_fee_scope(experiment=="dlmm_order"),damm_partial_target_scope(experiment=="damm_partial"),sparse_zero_range_scope(experiment=="orca_sparse"):
                 candidate,new_meta=economic_size_plan(fixture,grid,**options)
                 uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
                 lost,changed,omitted=compare_complete_amounts(fixture,baseline,candidate,
