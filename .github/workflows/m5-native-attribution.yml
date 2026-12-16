@@ -1,0 +1,77 @@
+name: M5 Signed Recovery Factorial Attribution
+on:
+  push:
+    branches: ["research/m5-native-attribution-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-native-attribution.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          github-token: ${{ github.token }}
+          name: combined-replacement-bound-plan
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native reference and candidate boundary binary
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
+          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
+          cp "$reference" "$reference-boundaries"
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49878578938
+          github-token: ${{ github.token }}
+          name: current-native-replay
+          path: ${{ runner.temp }}/replay
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49878578938
+          github-token: ${{ github.token }}
+          name: current-native-independent
+          path: ${{ runner.temp }}/audit
+      - name: Attribute signed recovery across all policy subsets
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_native_attribution import attribute
+          p=Path(os.environ["RUNNER_TEMP"])
+          r=attribute(p)
+          (p/"attribution.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in r.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-attribution
+          path: ${{ runner.temp }}/attribution.json
+          if-no-files-found: error
