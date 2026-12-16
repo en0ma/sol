@@ -2932,6 +2932,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
             or audit.get("native_pricing_policy")!=report.get("native_pricing_policy")
             or audit.get("capacity_refinement_policy")!=report.get("capacity_refinement_policy")
             or audit.get("dlmm_bin_policy")!=report.get("dlmm_bin_policy")
+            or audit.get("orca_sparse_policy")!=report.get("orca_sparse_policy")
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or report.get("primary_exclusion_rechecked") is not True
             or report.get("source_inventory_sha256")!=source_digest
@@ -2995,6 +2996,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
         "candidate_inventory_sha256":candidate_digest,"source_captured":len(captured),
         "original_distinct_packets":len(seen),"selection":selection,
         **({"dlmm_bin_policy":report["dlmm_bin_policy"]} if report.get("dlmm_bin_policy") is not None else {}),
+        **({"orca_sparse_policy":report["orca_sparse_policy"]} if report.get("orca_sparse_policy") is not None else {}),
         "primary_exclusion_rechecked":True,"excluded_from_primary_inventory":True,
         "excluded_from_positive_economic_inventory":True,"net_profit_verified":False,**SAFE}
     return originals,binding,report,seen
@@ -3032,10 +3034,22 @@ def retained_coverage_dlmm_policy(results_directory,audit_directory):
     return policy
 
 
+def retained_coverage_orca_policy(results_directory,audit_directory):
+    from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY
+    report=json.loads((Path(results_directory)/"economic-offline-report.json").read_bytes())
+    audit=json.loads((Path(audit_directory)/"economic-independent-audit.json").read_bytes())
+    policy=report.get("orca_sparse_policy")
+    if policy not in (None,SPARSE_ZERO_RANGE_POLICY) or audit.get("orca_sparse_policy")!=policy:
+        raise ValueError("fresh coverage Whirlpool sparse policy mismatch")
+    return policy
+
+
 def run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,*,hops):
     from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+    from arb.whirlpool_ticks import sparse_zero_range_scope
     policy=retained_coverage_dlmm_policy(results_directory,audit_directory)
-    with sdk_zero_output_step_scope(policy is not None):
+    orca=retained_coverage_orca_policy(results_directory,audit_directory)
+    with sdk_zero_output_step_scope(policy is not None),sparse_zero_range_scope(orca is not None):
         return _run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,hops=hops)
 
 
@@ -3098,8 +3112,10 @@ def _run_fresh_coverage_control(rpc,source_directory,results_directory,audit_dir
 
 def audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory):
     from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+    from arb.whirlpool_ticks import sparse_zero_range_scope
     policy=retained_coverage_dlmm_policy(results_directory,audit_directory)
-    with sdk_zero_output_step_scope(policy is not None):
+    orca=retained_coverage_orca_policy(results_directory,audit_directory)
+    with sdk_zero_output_step_scope(policy is not None),sparse_zero_range_scope(orca is not None):
         return _audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory)
 
 
@@ -3361,21 +3377,24 @@ def price_captured_route(fixture,original,*,optimize_positive=True,native_pricin
 
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False,
-            isolated_signing=False,dlmm_bin_policy=None):
+            isolated_signing=False,dlmm_bin_policy=None,orca_sparse_policy=None):
     """Select explicit native bin arithmetic for the whole pricing/signing lifecycle."""
     from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY,sdk_zero_output_step_scope
     if dlmm_bin_policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) or (historical_baseline and dlmm_bin_policy is not None):
         raise ValueError("invalid campaign DLMM bin policy")
-    with sdk_zero_output_step_scope(dlmm_bin_policy is not None):
+    from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY,sparse_zero_range_scope
+    if orca_sparse_policy not in (None,SPARSE_ZERO_RANGE_POLICY) or (historical_baseline and orca_sparse_policy is not None):
+        raise ValueError("invalid campaign Whirlpool sparse policy")
+    with sdk_zero_output_step_scope(dlmm_bin_policy is not None),sparse_zero_range_scope(orca_sparse_policy is not None):
         return _offline(rpc,directory,pricing_seconds=pricing_seconds,signing_seconds=signing_seconds,
             primary_rows=primary_rows,historical_baseline=historical_baseline,
             native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement,
-            isolated_signing=isolated_signing,dlmm_bin_policy=dlmm_bin_policy)
+            isolated_signing=isolated_signing,dlmm_bin_policy=dlmm_bin_policy,orca_sparse_policy=orca_sparse_policy)
 
 
 def _offline(rpc, directory, *, pricing_seconds, signing_seconds, primary_rows,
             historical_baseline,native_pricing_policy,capacity_refinement,
-            isolated_signing,dlmm_bin_policy):
+            isolated_signing,dlmm_bin_policy,orca_sparse_policy):
     import os
     from contextlib import nullcontext
     from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,fresh_candidate_fork,audit_fork_attempt,OfflineForkLifecycleError
@@ -3437,6 +3456,8 @@ def _offline(rpc, directory, *, pricing_seconds, signing_seconds, primary_rows,
                 if capacity_refinement is True else capacity_refinement)
     if dlmm_bin_policy is not None:
         report["dlmm_bin_policy"]=dlmm_bin_policy
+    if orca_sparse_policy is not None:
+        report["orca_sparse_policy"]=orca_sparse_policy
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if isolated_signing:report["signing_fork_policy"]=ISOLATED_SIGNING_POLICY
     if historical is not None:
@@ -3550,16 +3571,20 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     results=Path(results_directory) if results_directory is not None else Path(directory)
     report=json.loads((results/"economic-offline-report.json").read_bytes())
     dlmm_bin_policy=report.get("dlmm_bin_policy")
+    orca_sparse_policy=report.get("orca_sparse_policy")
     if dlmm_bin_policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) or (historical_baseline and dlmm_bin_policy is not None):
         raise ValueError("invalid audited DLMM bin policy")
-    with sdk_zero_output_step_scope(dlmm_bin_policy is not None):
+    from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY,sparse_zero_range_scope
+    if orca_sparse_policy not in (None,SPARSE_ZERO_RANGE_POLICY) or (historical_baseline and orca_sparse_policy is not None):
+        raise ValueError("invalid campaign Whirlpool sparse policy")
+    with sdk_zero_output_step_scope(dlmm_bin_policy is not None),sparse_zero_range_scope(orca_sparse_policy is not None):
         return _audit_economic_campaign(directory,primary_rows=primary_rows,
             results_directory=results_directory,audit_seconds=audit_seconds,
-            historical_baseline=historical_baseline,dlmm_bin_policy=dlmm_bin_policy)
+            historical_baseline=historical_baseline,dlmm_bin_policy=dlmm_bin_policy,orca_sparse_policy=orca_sparse_policy)
 
 
 def _audit_economic_campaign(directory, *, primary_rows, results_directory,audit_seconds,
-                            historical_baseline,dlmm_bin_policy):
+                            historical_baseline,dlmm_bin_policy,orca_sparse_policy):
     """Independent artifact recheck; no signer, network or simulator is used.
 
     Authenticate retained source identities, independently recompute every
@@ -3579,7 +3604,7 @@ def _audit_economic_campaign(directory, *, primary_rows, results_directory,audit
     report_raw=(results/"economic-offline-report.json").read_bytes()
     historical=historical_source_identity(source_raw,primary_rows,historical_baseline)
     source=json.loads(source_raw); report=json.loads(report_raw)
-    if report.get("historical_source_identity")!=historical or report.get("dlmm_bin_policy")!=dlmm_bin_policy:
+    if report.get("historical_source_identity")!=historical or report.get("dlmm_bin_policy")!=dlmm_bin_policy or report.get("orca_sparse_policy")!=orca_sparse_policy:
         raise ValueError("economic replay historical source or DLMM arithmetic identity differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
@@ -3816,6 +3841,8 @@ def _audit_economic_campaign(directory, *, primary_rows, results_directory,audit
         result["extended_native_parity"]=summary
     if dlmm_bin_policy is not None:
         result["dlmm_bin_policy"]=dlmm_bin_policy
+    if orca_sparse_policy is not None:
+        result["orca_sparse_policy"]=orca_sparse_policy
     if capacity_refinement:
         result["capacity_refinement_policy"]=capacity_policy
     if historical is not None:

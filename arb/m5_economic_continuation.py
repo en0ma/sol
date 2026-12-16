@@ -236,6 +236,7 @@ def audited_attempt_rows(source,report,audit,*,global_rows,source_sha256,report_
             or audit.get("source_inventory_sha256")!=source_sha256
             or audit.get("offline_report_sha256")!=report_sha256
             or report.get("dlmm_bin_policy")!=audit.get("dlmm_bin_policy")
+            or report.get("orca_sparse_policy")!=audit.get("orca_sparse_policy")
             or report.get("candidate_inventory_sha256")!=source["candidate_inventory_sha256"]
             or audit.get("candidate_inventory_sha256")!=source["candidate_inventory_sha256"]
             or report.get("primary_exclusion_rechecked") is not True
@@ -368,7 +369,7 @@ FINAL_COVERAGE_POLICY="REBUILT_ECONOMIC_QUEUE_TERMINAL_COVERAGE_V1"
 
 
 def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_rows,windows_directory,*,
-                                    expected_dlmm_bin_policy=None):
+                                    expected_dlmm_bin_policy=None,expected_orca_sparse_policy=None):
     """Rebuild the cursor from the original and every compact independently audited window.
 
     Individual window auditors re-open the full source fixtures and signed
@@ -418,6 +419,14 @@ def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_row
         raise ValueError("unknown retained terminal DLMM policy")
     if expected_dlmm_bin_policy is not None and any(policy!=expected_dlmm_bin_policy for policy in policies):
         raise ValueError("terminal campaign has mixed or missing DLMM arithmetic policy")
+    from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY
+    if expected_orca_sparse_policy not in (None,SPARSE_ZERO_RANGE_POLICY):
+        raise ValueError("unknown terminal Whirlpool sparse policy")
+    orca_policies=[report.get("orca_sparse_policy") for _,report,_,_ in batches]
+    if any(policy not in (None,SPARSE_ZERO_RANGE_POLICY) for policy in orca_policies):
+        raise ValueError("unknown retained terminal Whirlpool sparse policy")
+    if expected_orca_sparse_policy is not None and any(policy!=expected_orca_sparse_policy for policy in orca_policies):
+        raise ValueError("terminal campaign has mixed or missing Whirlpool sparse policy")
     from collections import Counter,defaultdict
     by_hop={str(h):{"candidates":0,"attempted":0,"captured":0,"capture_blocked":0,
         "pricing_attempted":0,"complete_model":0,"costed_model":0,"positive_model":0,
@@ -485,6 +494,8 @@ def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_row
         "coverage_by_hops":by_hop,"windows":windows,
         **({"dlmm_bin_policy":expected_dlmm_bin_policy,"dlmm_bin_policy_by_window":policies}
             if expected_dlmm_bin_policy is not None else {}),
+        **({"orca_sparse_policy":expected_orca_sparse_policy,"orca_sparse_policy_by_window":orca_policies}
+            if expected_orca_sparse_policy is not None else {}),
         "capture_failure_counts":[{"error_class":k[0],"diagnostic":k[1],"count":v}
             for k,v in sorted(capture_failures.items())],
         "pricing_blocked_sample_counts":[{"venue":k[0],"reason":k[1],"count":v}
