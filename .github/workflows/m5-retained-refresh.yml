@@ -1,0 +1,224 @@
+name: M5 Retained 838 Fresh Context Retry
+on:
+  push:
+    branches: ["perf/m5-retained-refresh-*"]
+    paths:
+      - "arb/m5_retained_refresh.py"
+      - ".github/workflows/m5-retained-refresh.yml"
+  workflow_dispatch:
+    inputs:
+      run_fresh:
+        description: "Run fresh source retry only after active primary source campaign finishes"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-inputs-1
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49726390021
+          github-token: ${{ github.token }}
+          pattern: full-sdk-replay-window-*
+          path: ${{ runner.temp }}/replay
+      - name: Verify exact retained backlog and original IDs
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_retained_refresh import build_plan,_write
+          p=Path(os.environ["RUNNER_TEMP"]);q=p/"queue"
+          primary=json.loads((q/"three-hop-inventory.json").read_bytes())["routes"]
+          plan=build_plan(q/"economic-source-inventory.json",p/"terminal/economic-queue-terminal-coverage.json",
+              [p/"replay"/f"full-sdk-replay-window-{i}"/"full-replay.json" for i in range(5)],primary)
+          _write(q/"retry-plan.json",plan)
+          print({"candidate_count":plan["candidate_count"],"fresh_source_capture":False})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue/
+          if-no-files-found: error
+  fresh:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.run_fresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    env:
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-retained-refresh-pacing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue
+      - name: Fresh contextual source capture only
+        env:
+          SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/source.log" 2>&1 < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import os,time,json
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import prepare
+          p=Path(os.environ["RUNNER_TEMP"]);q=p/"queue";rpc="http://127.0.0.1:8899"
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("fresh source fork unavailable")
+          load=lambda n:json.loads((q/n).read_bytes())
+          report=prepare(rpc,p/"source",load("full-authenticated-pool-inventory.json"),
+              load("three-hop-inventory.json")["routes"],seconds=7200,workers=2,
+              continuation_window=load("retry-plan.json")["window"],shared_direction_preflight=True)
+          if report["unattempted_candidates"]:raise RuntimeError("retry source workload incomplete; retain checkpoint")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retained-refresh-source
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+  offline:
+    needs: fresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 145
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned offline reference
+        run: |
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - name: Price every capture and independently sign positives offline
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import offline
+          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+          from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
+          p=Path(os.environ["RUNNER_TEMP"])
+          primary=json.loads((p/"queue/three-hop-inventory.json").read_bytes())["routes"]
+          r=offline("http://127.0.0.1:8899",p/"source",pricing_seconds=3600,signing_seconds=3600,
+              primary_rows=primary,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
+              capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,isolated_signing=True,
+              dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY)
+          if r["unattempted_pricing_candidates"] or r["unattempted_positive_candidates"]:
+              raise RuntimeError("retry offline workload incomplete")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retained-refresh-results
+          path: |
+            ${{ runner.temp }}/source/economic-offline-report.json
+            ${{ runner.temp }}/source/receipt-EC-*.json
+            ${{ runner.temp }}/source/candidate-fork-logs/
+          if-no-files-found: error
+  independent:
+    needs: offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-refresh-results
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Independent native and signed acceptance
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign,_write
+          from arb.m5_retained_refresh import audit_retry
+          p=Path(os.environ["RUNNER_TEMP"]);q=p/"queue";r=p/"results"
+          primary=json.loads((q/"three-hop-inventory.json").read_bytes())["routes"]
+          audit_economic_campaign(p/"source",primary_rows=primary,results_directory=r,audit_seconds=3600)
+          result=audit_retry(json.loads((q/"retry-plan.json").read_bytes()),p/"source/economic-source-inventory.json",
+              r/"economic-offline-report.json",r/"economic-independent-audit.json",p/"terminal/economic-queue-terminal-coverage.json")
+          _write(r/"retry-terminal.json",result)
+          summary={k:v for k,v in result.items() if k!="rows"}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Separate fresh-context recovery campaign\n\n"+json.dumps(summary,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retained-refresh-independent
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
