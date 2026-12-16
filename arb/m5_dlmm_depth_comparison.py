@@ -10,7 +10,7 @@ from arb.m5_full_sdk_replay import compare_complete_amounts, metrics
 from arb.m5_retained_refresh import audit_retry
 from arb.m5_retained_unpriced_recovery import load, complete
 from arb.meteora_dlmm_bitmap_path import research_array_cap_scope, EXTENDED_BITMAP_POLICY
-from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,sdk_order_fee_scope,SDK_ORDER_FEE_POLICY
 from arb.whirlpool_ticks import sparse_zero_range_scope
 
 POLICY="RETAINED_FRESH_SAME_CONTEXT_DLMM_DEPTH_COMPARISON_V1"
@@ -52,7 +52,10 @@ def blocked_samples(plan):
     return dict(sorted(counts.items()))
 
 
-def compare(root):
+def compare(root,*,experiment="depth"):
+    if experiment not in ("depth","order_fee"):
+        raise ValueError("unsupported retained research experiment")
+    order_fee=experiment=="order_fee"
     p=Path(root)
     source,source_hash=load(p/"source/economic-source-inventory.json")
     report,report_hash=load(p/"results/economic-offline-report.json")
@@ -93,15 +96,19 @@ def compare(root):
                 full,full_meta=economic_size_plan(fixture,grid,**options)
                 if (full,full_meta)!=(old["size_plan"],old.get("size_refinement")):
                     raise ValueError("fresh retry baseline does not reproduce: "+original["id"])
-            with research_array_cap_scope(8):
+            with research_array_cap_scope(None if order_fee else 8),sdk_order_fee_scope(order_fee):
                 short,short_meta=economic_size_plan(fixture,grid,**options)
                 uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
                 if (short,short_meta)!=(uncached,uncached_meta):
                     raise ValueError("eight-array cache parity differs")
-            with research_array_cap_scope():
-                lost,changed,omitted=compare_complete_amounts(fixture,short,full,
+            with research_array_cap_scope(),sdk_order_fee_scope(order_fee):
+                lost,changed,omitted=compare_complete_amounts(fixture,full if order_fee else short,
+                                         short if order_fee else full,
                                          native_policy=options["native_pricing_policy"])
-        if not any(l["captured_array_observations"]>8 for l in legs) and (short,short_meta)!=(full,full_meta):
+        if order_fee:
+            if "meteora_dlmm" not in fixture["route_venues"] and (short,short_meta)!=(full,full_meta):
+                raise ValueError("order fee experiment changed route without DLMM")
+        elif not any(l["captured_array_observations"]>8 for l in legs) and (short,short_meta)!=(full,full_meta):
             raise ValueError("array cap changed a route without extended captured depth")
         for dest,model,meta in ((eight_rows,short,short_meta),(twelve_rows,full,full_meta)):
             dest.append({**original,"size_grid":grid,"size_plan":model,
@@ -114,12 +121,42 @@ def compare(root):
                      "lost_complete_amounts":lost,"changed_complete_amounts":changed,
                      "omitted_complete_amounts_repriced":omitted,
                      "eight_blockers":blocked_samples(short),"twelve_blockers":blocked_samples(full),
-                     "new_complete_samples":[s for s in complete(full) if s["amount"] not in sample_economics(short)],
+                     "new_complete_samples":[s for s in complete(short if order_fee else full)
+                         if s["amount"] not in sample_economics(full if order_fee else short)],
                      **SAFE})
     if len(rows)!=799 or len({r["id"] for r in rows})!=799:
         raise ValueError("fresh retry comparison coverage differs")
     if rank_positive(twelve_rows)!=report["ranked_positive"]:
         raise ValueError("fresh retry positive ranking changed")
+    if order_fee:
+        # The two plans above are intentionally bound to one immutable source
+        # and original pricing policy. Relabel before publishing the result.
+        for row in rows:
+            row["baseline"]=row.pop("twelve")
+            row["candidate"]=row.pop("eight")
+            row["baseline_blockers"]=row.pop("twelve_blockers")
+            row["candidate_blockers"]=row.pop("eight_blockers")
+        recovered=[r["id"] for r in rows if r["candidate"]["complete"] and not r["baseline"]["complete"]]
+        lost_routes=[r["id"] for r in rows if r["baseline"]["complete"] and not r["candidate"]["complete"]]
+        lost_costed=[r["id"] for r in rows if r["baseline"]["costed"] and not r["candidate"]["costed"]]
+        changed=[r["id"] for r in rows if r["lost_complete_amounts"] or r["changed_complete_amounts"]]
+        positives=rank_positive(eight_rows)
+        by_hops={str(h):{"attempted":sum(r["hops"]==h for r in rows),
+                          "baseline_complete":sum(r["hops"]==h and r["baseline"]["complete"] for r in rows),
+                          "candidate_complete":sum(r["hops"]==h and r["candidate"]["complete"] for r in rows)}
+                 for h in range(2,7)}
+        return {"policy":SDK_ORDER_FEE_POLICY,"source_sha256":source_hash,
+                "report_sha256":report_hash,"audit_sha256":audit_hash,"attempted":len(rows),"unattempted":0,
+                "baseline_complete":sum(r["baseline"]["complete"] for r in rows),
+                "candidate_complete":sum(r["candidate"]["complete"] for r in rows),
+                "baseline_costed":sum(r["baseline"]["costed"] for r in rows),
+                "candidate_costed":sum(r["candidate"]["costed"] for r in rows),
+                "recovered_routes":recovered,"lost_routes":lost_routes,"lost_costed_routes":lost_costed,
+                "changed_complete_sample_routes":changed,"positive_models":positives,"by_hops":by_hops,
+                "native_nonregression":not (lost_routes or changed or lost_costed),
+                "signed_recovery_required":bool(recovered or positives),
+                "signed_recovery_verified":False,"rows":rows,"fresh_source_capture":False,
+                "original_queue_coverage_modified":False,"net_profit_verified":False,**SAFE}
     recovered=[r["id"] for r in rows if r["twelve"]["complete"] and not r["eight"]["complete"]]
     lost_routes=[r["id"] for r in rows if r["eight"]["complete"] and not r["twelve"]["complete"]]
     changed=[r["id"] for r in rows if r["lost_complete_amounts"] or r["changed_complete_amounts"]]

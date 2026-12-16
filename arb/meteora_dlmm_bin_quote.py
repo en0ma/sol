@@ -10,6 +10,25 @@ Q=1<<64
 DEN=1000000000
 SDK_ZERO_OUTPUT_STEP_POLICY="DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
 _zero_output_steps=ContextVar("dlmm_sdk_zero_output_steps",default=False)
+SDK_ORDER_FEE_POLICY="DLMM_SDK_LIMIT_ORDER_FEE_ONLY_AND_CHECKED_FILL_V1"
+_order_fee_scope=ContextVar("dlmm_sdk_order_fee_scope",default=False)
+
+
+def active_sdk_order_fee_policy():
+    return SDK_ORDER_FEE_POLICY if _order_fee_scope.get() else None
+
+
+@contextmanager
+def sdk_order_fee_scope(enabled=True):
+    """Retained research opt-in; never change an archived quote by default."""
+    if type(enabled) is not bool:
+        raise ValueError("explicit DLMM SDK order fee policy required")
+    token=_order_fee_scope.set(enabled)
+    try:
+        yield
+    finally:
+        _order_fee_scope.reset(token)
+
 
 def active_dlmm_bin_policy():
     return SDK_ZERO_OUTPUT_STEP_POLICY if _zero_output_steps.get() else None
@@ -128,6 +147,33 @@ def output_fee_amount(gross_output, rate):
     return (gross_output*rate+DEN-1)//DEN
 
 
+def sdk_order_fee_partition(trading_fee,mm_in,net_in,protocol_share):
+    """Mirror pinned SDK quote.rs split_fee, including its zero-input branch.
+
+    Trading fee and the fee attributed to LP/protocol are separate values.
+    SDK returns (0,0) when total net input is zero, even when the rounded
+    included input fee is positive. Do not invent an LP or order recipient.
+    """
+    if (any(type(n) is not int for n in (trading_fee,mm_in,net_in,protocol_share))
+            or not 0<=trading_fee<=MAX_U64 or not 0<=mm_in<=net_in<=MAX_U64
+            or not 0<=protocol_share<=BPS):
+        raise ValueError("invalid DLMM fee partition")
+    if not net_in or not trading_fee:
+        return {"market_maker_trading_fee":0,"limit_order_trading_fee":0,
+                "order_placer_fee":0,"protocol_fee":0,"user_fee":0,
+                "unallocated_trading_fee":trading_fee}
+    mm_fee=(trading_fee*mm_in+net_in-1)//net_in
+    order_fee=trading_fee-mm_fee
+    placer_fee=order_fee*LIMIT_ORDER_FEE_SHARE_BPS//BPS
+    protocol_fee=order_fee-placer_fee+mm_fee*protocol_share//BPS
+    user_fee=trading_fee-protocol_fee
+    if not 0<=placer_fee<=order_fee<=trading_fee or not 0<=protocol_fee<=trading_fee:
+        raise ValueError("DLMM fee partition arithmetic mismatch")
+    return {"market_maker_trading_fee":mm_fee,"limit_order_trading_fee":order_fee,
+            "order_placer_fee":placer_fee,"protocol_fee":protocol_fee,
+            "user_fee":user_fee,"unallocated_trading_fee":0}
+
+
 def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,protocol_share):
     """SDK exact-input order: MM, processed remainder, then open orders.
 
@@ -146,7 +192,12 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
     processed,opened=matching_order_layers(bin_record,swap_x_for_y)
     if not processed and not opened:
         raise ValueError("DLMM matching order layers required")
-    if mm+processed+opened>MAX_U64:
+    if type(mm) is not int or not 0<=mm<=MAX_U64:
+        raise ValueError("DLMM MM liquidity outside u64")
+    # SDK get_max_amount_out_with_limit_orders saturates aggregate capacity.
+    # Each actual fill and accumulated output is checked separately; a large
+    # unconsumed aggregate is not itself an overflow in the exact-in quote.
+    if mm+processed+opened>MAX_U64 and not _order_fee_scope.get():
         raise ValueError("DLMM combined liquidity overflows u64")
     fee=(amount_in*rate+DEN-1)//DEN if fee_on_input else 0
     available=amount_in-fee
@@ -160,6 +211,8 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         used,out=exact_input_liquidity_layer(left,capacity,price,swap_x_for_y)
         left-=used
         gross_out+=out
+        if gross_out>MAX_U64:
+            raise ValueError("DLMM actual order-layer output overflows u64")
         if used:
             fills.append({"layer":name,"capacity_output_base_units":capacity,
                           "net_input_base_units":used,"gross_output_base_units":out,
@@ -176,15 +229,24 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         raise ValueError("DLMM order-layer amount or fee invalid")
     trading_fee=fee+output_fee
     mm_in=sum(f["net_input_base_units"] for f in fills if f["layer"]=="MARKET_MAKER")
-    if net_in:
-        mm_fee=(trading_fee*mm_in+net_in-1)//net_in
-        order_fee=trading_fee-mm_fee
-        placer_fee=order_fee*LIMIT_ORDER_FEE_SHARE_BPS//BPS
-        protocol_fee=order_fee-placer_fee+mm_fee*protocol_share//BPS
+    if _order_fee_scope.get():
+        partition=sdk_order_fee_partition(trading_fee,mm_in,net_in,protocol_share)
+        # Ordinary nonzero fills retain their historical evidence shape.
+        if partition["unallocated_trading_fee"]==0:
+            partition.pop("unallocated_trading_fee")
     else:
-        mm_fee=order_fee=placer_fee=protocol_fee=0
-        if trading_fee:
-            raise ValueError("DLMM fee-only order layer has no allocation")
+        if net_in:
+            mm_fee=(trading_fee*mm_in+net_in-1)//net_in
+            order_fee=trading_fee-mm_fee
+            placer_fee=order_fee*LIMIT_ORDER_FEE_SHARE_BPS//BPS
+            protocol_fee=order_fee-placer_fee+mm_fee*protocol_share//BPS
+        else:
+            mm_fee=order_fee=placer_fee=protocol_fee=0
+            if trading_fee:
+                raise ValueError("DLMM fee-only order layer has no allocation")
+        partition={"market_maker_trading_fee":mm_fee,"limit_order_trading_fee":order_fee,
+                   "order_placer_fee":placer_fee,"protocol_fee":protocol_fee,
+                   "user_fee":trading_fee-protocol_fee}
     if sum(f["net_input_base_units"] for f in fills)!=used-fee:
         raise ValueError("DLMM order-layer input continuity differs")
     return {"gross_input_base_units":used,"fee_input_base_units":fee,
@@ -192,9 +254,7 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
         "output_base_units":got,"liquidity_layers":fills,
         "order_liquidity_consumed":any(f["layer"]!="MARKET_MAKER" for f in fills),
         "fee_split":{"denomination":"INPUT" if fee_on_input else "OUTPUT",
-            "market_maker_trading_fee":mm_fee,"limit_order_trading_fee":order_fee,
-            "order_placer_fee":placer_fee,"protocol_fee":protocol_fee,
-            "user_fee":trading_fee-protocol_fee}}
+            **partition}}
 
 
 def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,
@@ -281,8 +341,14 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
                 uses_orders=step["order_liquidity_consumed"]
                 order_liquidity_consumed|=uses_orders
                 if not uses_orders:
+                    # Fee-only steps consumed no order liquidity. Preserve
+                    # the SDK's explicit nonallocation without labeling them
+                    # as matching order fills.
+                    keep_fee_only=(_order_fee_scope.get() and
+                                   step["fee_split"].get("unallocated_trading_fee",0)>0)
                     step={k:v for k,v in step.items() if k not in
-                          ("liquidity_layers","fee_split","order_liquidity_consumed")}
+                          (("liquidity_layers","order_liquidity_consumed") if keep_fee_only else
+                           ("liquidity_layers","fee_split","order_liquidity_consumed"))}
                 consumed.append({"bin_id":idx,"effective_fee_rate":rate,**step,
                     **({"source_stored_price_q64":0,"derived_price_q64":derived_price,
                         "price_derivation":"SDK_BIN_ID_AND_SOURCE_BIN_STEP_Q64"}

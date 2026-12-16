@@ -1,0 +1,94 @@
+name: M5 SDK Limit Order Fee Exact Input Replay
+on:
+  push:
+    branches: ["research/m5-dlmm-order-fee-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-dlmm-order-fee-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned dependencies and run focused regressions
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          for test in test_m5_dlmm_order_fee.py test_m5_dlmm_depth_comparison.py test_meteora_dlmm_bitmap_path.py test_meteora_dlmm_multibin_quote.py test_meteora_dlmm_source_bin_decoder.py test_m5_economic_campaign.py test_m5_economic_continuation.py; do
+            python3 -m unittest discover -s tests -p "$test" -v || exit 1
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-results
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-independent
+          path: ${{ runner.temp }}/independent
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/latest-primary-terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reproduce audited 799 routes and evaluate SDK order fee arithmetic
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_dlmm_depth_comparison import compare
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=compare(p,experiment="order_fee")
+          (p/"dlmm-order-fee-replay.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k!="rows"}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## SDK DLMM order fee replay\n\n"+json.dumps(summary,indent=2)+"\n")
+          if not result["native_nonregression"] or result["signed_recovery_required"]:
+              raise RuntimeError("Order fee changes require further native or signed review")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dlmm-order-fee-replay
+          path: ${{ runner.temp }}/dlmm-order-fee-replay.json
+          if-no-files-found: error
