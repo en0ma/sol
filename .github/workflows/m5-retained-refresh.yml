@@ -4,6 +4,9 @@ on:
     branches: ["perf/m5-retained-refresh-*"]
     paths:
       - "arb/m5_retained_refresh.py"
+      - "arb/meteora_dlmm_bitmap_path.py"
+      - "arb/m5_economic_campaign.py"
+      - "tests/test_dlmm_extended_bitmap.py"
       - ".github/workflows/m5-retained-refresh.yml"
   workflow_dispatch:
     inputs:
@@ -46,6 +49,7 @@ jobs:
       - name: Verify exact retained backlog and original IDs
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest tests.test_dlmm_extended_bitmap tests.test_orca_sparse_zero_ranges
           python3 - <<'PY'
           import os,json
           from pathlib import Path
@@ -103,7 +107,8 @@ jobs:
           load=lambda n:json.loads((q/n).read_bytes())
           report=prepare(rpc,p/"source",load("full-authenticated-pool-inventory.json"),
               load("three-hop-inventory.json")["routes"],seconds=7200,workers=2,
-              continuation_window=load("retry-plan.json")["window"],shared_direction_preflight=True)
+              continuation_window=load("retry-plan.json")["window"],shared_direction_preflight=False,
+              extended_dlmm_capture=True)
           if report["unattempted_candidates"]:raise RuntimeError("retry source workload incomplete; retain checkpoint")
           PY
       - uses: actions/upload-artifact@v4
