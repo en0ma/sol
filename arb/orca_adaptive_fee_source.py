@@ -75,7 +75,7 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
     liquidity boundaries fail closed rather than inventing zero-liquidity ticks.
     """
     from arb.orca_tick_math import sqrt_price_from_tick_index
-    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts
+    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts,valid_quote_array_status
     if type(canonical_sequence) is not bool:
         raise ValueError("explicit adaptive Whirlpool array policy required")
     if (not isinstance(oracle,dict) or oracle.get("oracle_layout_authenticated") is not True
@@ -113,7 +113,7 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
     by_start={}
     for array in arrays:
         if (not isinstance(array,dict) or
-                array.get("status") not in ("FIXED_VALID","DYNAMIC_VALID") or
+                not valid_quote_array_status(array) or
                 type(array.get("start_tick"))is not int or
                 array["start_tick"]%span or array["start_tick"] in by_start or
                 not isinstance(array.get("ticks"),list)):

@@ -42,8 +42,10 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
             or (pricing_clock_slot is not None and type(pricing_clock_slot) is not int)):
         return compute()
     from arb.meteora_dlmm_bin_quote import active_dlmm_bin_policy
+    from arb.whirlpool_ticks import active_sparse_zero_range_policy
     return scoped_native_quote(fixture,(leg_index,amount_in,observed_unix,clmm_fee_on_input,pricing_clock_slot,
-        active_dlmm_bin_policy()),compute)
+        active_dlmm_bin_policy(),
+        active_sparse_zero_range_policy()),compute)
 
 
 def _quote_leg_uncached(fixture,*,leg_index,amount_in,observed_unix,
@@ -138,6 +140,7 @@ def _quote_leg_uncached(fixture,*,leg_index,amount_in,observed_unix,
                 seen_starts.add(start)
                 decoded_arrays.append({"start_tick":start,"ticks":records,
                     "status":"FIXED_VALID" if is_fixed else "DYNAMIC_VALID"})
+            all_decoded_arrays=list(decoded_arrays)
             sparse=None
             canonical_sequence=False
             for proof in fixture.get("leg_evidence_by_index",[]):
@@ -159,33 +162,57 @@ def _quote_leg_uncached(fixture,*,leg_index,amount_in,observed_unix,
                             break
                         prefix.append(by_start[ix])
                     decoded_arrays=prefix
-            if sparse is not None and not decoded_arrays:
+            try:
+                if sparse is not None and not decoded_arrays:
+                    if orca_fee_oracle is not None:
+                        from arb.orca_adaptive_fee_source import quote_adaptive_from_arrays
+                        native=quote_adaptive_from_arrays(state,leg["input_mint"],amount_in,[],
+                            orca_fee_oracle,observed_unix=observed_unix,
+                            observed_absent_fixture=fixture,pool=pool)
+                    else:
+                        from arb.orca_spot_quote import quote_inside_observed_absent_array
+                        native=quote_inside_observed_absent_array(state,leg["input_mint"],amount_in,
+                            pool=pool,fixture=fixture)
+                elif decoded_arrays:
+                    if orca_fee_oracle is not None:
+                        from arb.orca_adaptive_fee_source import quote_adaptive_from_arrays
+                        native=quote_adaptive_from_arrays(
+                            state,leg["input_mint"],amount_in,decoded_arrays,
+                            orca_fee_oracle,observed_unix=observed_unix,
+                            **({"canonical_sequence":True} if canonical_sequence else {}))
+                    else:
+                        native=quote_from_decoded_arrays(
+                            state,leg["input_mint"],amount_in,
+                            decoded_arrays,max_crossings=64,
+                            **({"canonical_sequence":True} if canonical_sequence else {}))
+                else:
+                    if orca_fee_oracle is not None:
+                        raise ValueError("adaptive Whirlpool must have authenticated tick arrays")
+                    native=quote_bounded_single_tick(state,leg["input_mint"],amount_in,
+                        lower_sqrt_x64=lower,upper_sqrt_x64=upper)
+            except ValueError:
+                from arb.whirlpool_ticks import active_sparse_zero_range_policy,authenticated_sparse_model_arrays
+                if (active_sparse_zero_range_policy() is None or not canonical_sequence
+                        or not isinstance(sparse,dict) or not sparse.get("absent_arrays")):
+                    raise
+                model_arrays=authenticated_sparse_model_arrays(fixture,pool=pool,state=state,
+                    mint_in=leg["input_mint"],decoded_arrays=all_decoded_arrays,claim=sparse)
                 if orca_fee_oracle is not None:
                     from arb.orca_adaptive_fee_source import quote_adaptive_from_arrays
-                    native=quote_adaptive_from_arrays(state,leg["input_mint"],amount_in,[],
-                        orca_fee_oracle,observed_unix=observed_unix,
-                        observed_absent_fixture=fixture,pool=pool)
+                    if observed_unix<orca_fee_oracle["trade_enable_timestamp"]:
+                        raise ValueError("adaptive sparse trade not yet enabled")
+                    native=quote_adaptive_from_arrays(state,leg["input_mint"],amount_in,
+                        model_arrays,orca_fee_oracle,observed_unix=observed_unix,canonical_sequence=True)
                 else:
-                    from arb.orca_spot_quote import quote_inside_observed_absent_array
-                    native=quote_inside_observed_absent_array(state,leg["input_mint"],amount_in,
-                        pool=pool,fixture=fixture)
-            elif decoded_arrays:
-                if orca_fee_oracle is not None:
-                    from arb.orca_adaptive_fee_source import quote_adaptive_from_arrays
-                    native=quote_adaptive_from_arrays(
-                        state,leg["input_mint"],amount_in,decoded_arrays,
-                        orca_fee_oracle,observed_unix=observed_unix,
-                        **({"canonical_sequence":True} if canonical_sequence else {}))
-                else:
-                    native=quote_from_decoded_arrays(
-                        state,leg["input_mint"],amount_in,
-                        decoded_arrays,max_crossings=64,
-                        **({"canonical_sequence":True} if canonical_sequence else {}))
-            else:
-                if orca_fee_oracle is not None:
-                    raise ValueError("adaptive Whirlpool must have authenticated tick arrays")
-                native=quote_bounded_single_tick(state,leg["input_mint"],amount_in,
-                    lower_sqrt_x64=lower,upper_sqrt_x64=upper)
+                    native=quote_from_decoded_arrays(state,leg["input_mint"],amount_in,
+                        model_arrays,max_crossings=64,canonical_sequence=True)
+                native["sparse_source_coverage"]={"source_slot":sparse["source_slot"],
+                    "policy":active_sparse_zero_range_policy(),
+                    "present_contiguous_array_starts":[a["start_tick"] for a in decoded_arrays],
+                    "observed_absent_arrays":sparse["absent_arrays"],
+                    "modeled_ordered_array_starts":sparse["ordered_array_starts"],
+                    "observed_absent_ranges_modeled":True,
+                    "source_account_bytes_created":False,"protocol_exact_verified":False}
             if sparse is not None and "sparse_source_coverage" not in native:
                 native["sparse_source_coverage"]={"source_slot":sparse["source_slot"],
                     "present_contiguous_array_starts":[a["start_tick"] for a in decoded_arrays],

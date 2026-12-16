@@ -529,3 +529,77 @@ def verify_sparse_tick_offline(rpc,fixture):
     return {"status":"OFFLINE_SPARSE_WHIRLPOOL_PDAS_ABSENT",
         "source_slot":fixture["state_accounts_observed_slot"],"offline_slot":slot,
         "absent_arrays":missing,"actionable":False,"broadcast":False,"live_execution_approved":False}
+
+
+# Scoped research policy; a zeroed range is not a fabricated account.
+from contextlib import contextmanager
+from contextvars import ContextVar
+SPARSE_ZERO_RANGE_POLICY="WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
+_sparse_zero_ranges=ContextVar("whirlpool_sparse_zero_ranges",default=False)
+OBSERVED_EMPTY_RANGE="OBSERVED_ABSENT_CANONICAL_PDA"
+
+
+def active_sparse_zero_range_policy():
+    return SPARSE_ZERO_RANGE_POLICY if _sparse_zero_ranges.get() else None
+
+
+@contextmanager
+def sparse_zero_range_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit sparse zero-range policy required")
+    token=_sparse_zero_ranges.set(enabled)
+    try:
+        yield
+    finally:
+        _sparse_zero_ranges.reset(token)
+
+
+def authenticated_sparse_model_arrays(fixture,*,pool,state,mint_in,decoded_arrays,claim):
+    """Reconstruct the SDK's sparse sequence from independently verified PDAs.
+
+    A null PDA contributes no initialized ticks, NOT a new account or new
+    liquidity. Never substitute a missing, malformed or unobserved present
+    array. Return only model records, leave the source manifest unchanged.
+    """
+    if active_sparse_zero_range_policy() is None:
+        raise ValueError("sparse zero-range research policy not enabled")
+    if (not isinstance(claim,dict) or claim.get("array_policy")!=CANONICAL_SWAP_ARRAY_POLICY
+            or claim.get("pool")!=pool or claim.get("input_mint")!=mint_in
+            or claim.get("source_slot")!=fixture.get("state_accounts_observed_slot")
+            or not claim.get("absent_arrays")):
+        raise ValueError("canonical observed absent PDA proof required")
+    missing=set(verify_sparse_tick_fixture(fixture))
+    starts=canonical_swap_array_starts(state["tick_current_index"],state["tick_spacing"],
+        mint_in==state["token_mint_a"])
+    ordered=addresses(pool,starts)
+    if claim["ordered_array_starts"]!=starts or claim["ordered_arrays"]!=ordered:
+        raise ValueError("sparse model canonical array sequence differs")
+    if claim not in [p.get("auxiliary",{}).get("sparse_tick_source")
+                     for p in fixture["leg_evidence_by_index"]]:
+        raise ValueError("sparse proof not bound to original fixture")
+    present=set(claim["present_arrays"]);absent=set(claim["absent_arrays"])
+    if present&absent or present|absent!=set(ordered) or not absent<=missing:
+        raise ValueError("sparse model PDA partition differs")
+    indexed={a["start_tick"]:a for a in decoded_arrays}
+    if len(indexed)!=len(decoded_arrays):
+        raise ValueError("duplicate sparse model decoded array")
+    result=[]
+    for start,address in zip(starts,ordered):
+        if address in absent:
+            if start in indexed or address in fixture["accounts"]:
+                raise ValueError("absent sparse model PDA has present bytes")
+            result.append({"start_tick":start,"ticks":[],"status":OBSERVED_EMPTY_RANGE})
+        else:
+            record=indexed.get(start)
+            if (record is None or record.get("status") not in ("FIXED_VALID","DYNAMIC_VALID")
+                    or address not in fixture["accounts"]):
+                raise ValueError("present sparse model PDA is not decoded")
+            result.append(record)
+    return result
+
+
+def valid_quote_array_status(record):
+    if record.get("status") in ("FIXED_VALID","DYNAMIC_VALID"):
+        return True
+    return (active_sparse_zero_range_policy() is not None
+            and record.get("status")==OBSERVED_EMPTY_RANGE and record.get("ticks")==[])
