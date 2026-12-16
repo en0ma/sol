@@ -78,10 +78,11 @@ def load_prior(root):
     old,h=load(p/"original/economic-queue-terminal-coverage.json")
     latest,lh=load(p/"previous/economic-queue-terminal-coverage.json")
     active,ah=load(p/"active/economic-queue-terminal-coverage.json")
-    signed,sh=load(p/"signed/audit.json")
+    signed,sh=load(p/"signed/primary-recovered-audit.json")
     retry,rh=load(p/"retry/retry-plan.json")
     if (h!="2359e4be06407f360aeb2e119c81551b1259796922d5c1d24cc40f08c8e50813"
             or lh!="757e20f96e0885a93d96590c4408b00483489a775037894fc147e3cbb11079a2"
+            or sh!="00d44aa1c989ef454b5a9ed0f4dee58bc90d3390f18dff97edd185749996c7bf"
             or rh!=PINNED["retry/retry-plan.json"]):
         raise ValueError("historical prior packet evidence digest differs")
     packets=terminal_packets(old)|terminal_packets(latest)|terminal_packets(active)
