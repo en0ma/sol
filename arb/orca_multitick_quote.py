@@ -5,6 +5,28 @@ validated, slot-consistent accounts. This pure model does not prove those inputs
 match all Whirlpool fee rounding, build swaps or authorize execution.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+ORCA_ZERO_STEP_POLICY="WHIRLPOOL_FIXED_FEE_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+_orca_zero_steps=ContextVar("orca_zero_steps",default=False)
+
+
+def active_orca_step_policy():
+    return ORCA_ZERO_STEP_POLICY if _orca_zero_steps.get() else None
+
+
+@contextmanager
+def orca_zero_step_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit Whirlpool step policy required")
+    token=_orca_zero_steps.set(enabled)
+    try:
+        yield
+    finally:
+        _orca_zero_steps.reset(token)
+
+
 Q = 1 << 64
 FEE_DENOM = 1_000_000
 
@@ -73,6 +95,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         prepared.append((boundary_price,None,boundary_tick))
     if not prepared:
         raise ValueError('missing initialized tick coverage')
+    sdk_steps=_orca_zero_steps.get()
     remaining, output, crosses, steps = amount_in, 0, 0, []
     for target, net, tick_index in prepared:
         stop_only=net is None
@@ -96,7 +119,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         required_gross = _ceil(required_net * FEE_DENOM, FEE_DENOM - fee)
         if remaining < required_gross:
             effective = remaining - _ceil(remaining * fee, FEE_DENOM)
-            if effective <= 0:
+            if effective <= 0 and not (sdk_steps and output>0):
                 raise ValueError('input consumed by fees')
             if down:
                 next_p = _ceil(liquidity * Q * p, liquidity * Q + effective * p)
@@ -104,9 +127,9 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             else:
                 next_p = p + effective * Q // liquidity
                 step_out = liquidity * Q * (next_p - p) // (p * next_p)
-            if not (target < next_p < p if down else p < next_p < target):
+            if not (target < next_p <= p if down else p <= next_p < target) or (next_p==p and not sdk_steps):
                 raise ValueError('partial step reached tick unexpectedly')
-            if step_out <= 0:
+            if step_out <= 0 and not (sdk_steps and output>0):
                 raise ValueError('dust output')
             output += step_out
             steps.append({'kind': 'partial', 'input': remaining, 'output': step_out,
@@ -122,7 +145,7 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             step_out = liquidity * (p - target) // Q
         else:
             step_out = liquidity * Q * (target - p) // (p * target)
-        if step_out <= 0:
+        if step_out <= 0 and not sdk_steps:
             raise ValueError('dust at tick crossing')
         next_liquidity = liquidity - net if down else liquidity + net
         if not 0 < next_liquidity < (1 << 128):
@@ -138,6 +161,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             break
     if remaining != 0:
         raise ValueError('missing tick coverage for remaining input')
+    if sdk_steps and not 0<output<1<<64:
+        raise ValueError('Whirlpool full input has no positive bounded output')
     return {'status': 'INDICATIVE_MULTITICK_ONLY', 'mint_in': mint_in,
             'mint_out': b if down else a, 'amount_in': amount_in,
             'estimated_output_base_units': output, 'ticks_crossed': crosses,
