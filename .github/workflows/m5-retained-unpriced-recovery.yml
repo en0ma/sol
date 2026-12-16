@@ -1,0 +1,130 @@
+name: M5 Retained 842 Unpriced Native Route Recovery
+on:
+  push:
+    branches: ["perf/m5-unpriced-recovery-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    name: Native replay window ${{ matrix.window }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - window: 0
+            run: 49576845841
+            source: m5-economic-source-fixtures
+          - window: 1
+            run: 49647340786
+            source: m5-economic-continuation-source-1
+          - window: 2
+            run: 49647340786
+            source: m5-economic-continuation-source-2
+          - window: 3
+            run: 49647340786
+            source: m5-economic-continuation-source-3
+          - window: 4
+            run: 49647340786
+            source: m5-economic-continuation-source-4
+    env:
+      WINDOW: ${{ matrix.window }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          name: ${{ matrix.source }}
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        if: matrix.window != 0
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-${{ matrix.window }}
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reopen source bytes and reprice V6 versus V7
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_retained_unpriced_recovery import replay
+          root=Path(os.environ["RUNNER_TEMP"])
+          result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]))
+          (root/"recovery.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k!="rows"}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Retained native coverage replay\n\n"+json.dumps(summary,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unpriced-recovery-window-${{ matrix.window }}
+          path: ${{ runner.temp }}/recovery.json
+          if-no-files-found: error
+  cumulative:
+    needs: replay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unpriced-recovery-window-*
+          path: ${{ runner.temp }}/windows
+      - name: Require all 842 historical unpriced routes and report recovery
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          windows=[json.loads((root/"windows"/f"unpriced-recovery-window-{i}"/"recovery.json").read_text()) for i in range(5)]
+          rows=[r for w in windows for r in w["rows"]]
+          assert len(rows)==842 and len({r["id"] for r in rows})==842
+          summary={k:sum(w[k] for w in windows) for k in ("original_unpriced","v6_recovered","v7_recovered","v7_incremental_routes","remaining_unpriced")}
+          summary.update(actionable=False,broadcast=False,live_execution_approved=False,net_profit_verified=False)
+          print(json.dumps(summary))
+          (root/"cumulative.json").write_text(json.dumps(summary,indent=2)+"\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## All 842 retained unpriced routes — native models only\n\n| Metric | Count |\n|---|---:|\n")
+              for k,v in summary.items():f.write(f"| {k} | {v} |\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unpriced-recovery-cumulative
+          path: ${{ runner.temp }}/cumulative.json
+          if-no-files-found: error
