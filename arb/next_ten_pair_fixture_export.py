@@ -352,7 +352,7 @@ def authenticate_preliminary_header(rpc,venue,pool,mints):
 
 
 def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dlmm=False,
-                   reuse_authenticated_header=False,canonical_orca_tick_arrays=False):
+                   reuse_authenticated_header=False,canonical_orca_tick_arrays=False,dlmm_bitmap_array_budget=8):
     from arb.next_ten_fork_pool_probe import snapshot, MINT_KEYS
     from arb.orca_whirlpool import fetch_pool as fetch_orca
     from arb.whirlpool_swap import select_tick_arrays
@@ -366,6 +366,10 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
     if (type(canonical_orca_tick_arrays) is not bool
             or canonical_orca_tick_arrays and (venue!="orca" or not directional_only)):
         raise ValueError("canonical Whirlpool arrays require an explicit source direction")
+    from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_ARRAY_BUDGET
+    if (type(dlmm_bitmap_array_budget) is not int or dlmm_bitmap_array_budget not in (8,EXTENDED_BITMAP_ARRAY_BUDGET)
+            or (dlmm_bitmap_array_budget!=8 and not (venue=="meteora_dlmm" and directional_only and bitmap_dlmm))):
+        raise ValueError("extended DLMM budget requires explicit directional bitmap source")
     if type(reuse_authenticated_header) is not bool:
         raise ValueError("invalid preliminary header reuse option")
     header_state=None
@@ -450,6 +454,7 @@ def venue_accounts(rpc, venue, pool, mints, *, directional_only=False, bitmap_dl
                     from arb.meteora_dlmm_bin_preflight import inspect_initialized_bitmap_path
                     source_direction=inspect_initialized_bitmap_path(
                         rpc,pool,input_is_x=mints[0]==state["token_x_mint"],
+                        **({"max_arrays":dlmm_bitmap_array_budget} if dlmm_bitmap_array_budget!=8 else {}),
                         **({"linked_oracle":state["oracle"]} if reuse_authenticated_header else {}))
                     if source_direction["active_bin_array_index"]!=active:
                         raise ValueError("DLMM active index shifted during bitmap preflight")

@@ -1265,7 +1265,7 @@ def pricing_coverage(captured,rows):
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
-            shared_direction_preflight=False):
+            shared_direction_preflight=False,extended_dlmm_capture=False):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1275,6 +1275,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     local_rpc_only(rpc)
     if type(shared_direction_preflight) is not bool or (shared_direction_preflight and workers<2):
         raise ValueError("shared preflight requires explicit parallel capture")
+    if type(extended_dlmm_capture) is not bool or (extended_dlmm_capture and
+            (continuation_window is None or shared_direction_preflight)):
+        raise ValueError("extended DLMM capture requires explicit retry window and worker-local cache")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1335,6 +1338,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if extended_dlmm_capture:
+        from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_POLICY
+        report["dlmm_extended_capture_policy"]=EXTENDED_BITMAP_POLICY
     shared_cache=None
     if shared_direction_preflight:
         from arb.m5_shared_direction_preflight import SharedDirectionalPreflight,POLICY
@@ -1361,7 +1367,12 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         partial=root/("."+name+".partial")
         try:
             refresh={}
-            captured=capture_with_context_refresh(capture,rpc,graph,i,partial,
+            # Only one DLMM leg and at most four hops: the existing hard
+            # 100-account contextual guard still decides actual admission.
+            route_graph=graph
+            if extended_dlmm_capture and len(route["legs"])<=4 and sum(l["venue"]=="meteora_dlmm" for l in route["legs"])==1:
+                route_graph={**graph,"dlmm_bitmap_array_budget":12}
+            captured=capture_with_context_refresh(capture,rpc,route_graph,i,partial,
                 venue_cache=cache,refresh_evidence=refresh,capture_context_clock=True,allow_sparse_orca=True,
                 program_size_hints=program_sizes)
             raw=partial.read_bytes()

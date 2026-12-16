@@ -22,7 +22,8 @@ def source_direction_cache_key(graph,leg):
     full=graph.get("full_pool_discovery")
     if (venue=="meteora_dlmm" and isinstance(full,dict)
             and "pool_count_limit" in full and full["pool_count_limit"] is None):
-        return (*key,"initialized_bitmap_path")
+        budget=graph.get("dlmm_bitmap_array_budget",8)
+        return (*key,"initialized_bitmap_path" if budget==8 else "initialized_bitmap_path_12")
     return key
 
 
@@ -117,6 +118,8 @@ def source_leg_preflight(rpc,graph,leg):
     key=source_direction_cache_key(graph,leg)
     if len(key)==5 and venue=="meteora_dlmm":
         options["bitmap_dlmm"]=True
+        if key[-1]=="initialized_bitmap_path_12":
+            options["dlmm_bitmap_array_budget"]=12
     if len(key)==5 and venue=="orca":
         options["canonical_orca_tick_arrays"]=True
     extras,aux=venue_accounts(rpc,venue,pool,mints,**options)
