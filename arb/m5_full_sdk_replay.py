@@ -60,7 +60,7 @@ def bind_window(source_dir,evidence_dir,terminal_path,window):
     return captured,report,offset,(source_hash,report_hash,audit_hash)
 
 
-def preserve_historical_sizes(fixture,old,fixed,*,native_policy):
+def compare_complete_amounts(fixture,old,fixed,*,native_policy):
     """Check every historical complete amount even if V6 chooses other probes."""
     old_full=complete(old)
     fixed_by={s["amount"]:s for s in fixed["samples"]}
@@ -81,7 +81,7 @@ def preserve_historical_sizes(fixture,old,fixed,*,native_policy):
             lost.append(n)
         elif new!=sample:
             changed.append({"amount":n,"old":sample,"new":new})
-    return lost,changed
+    return lost,changed,missing
 
 
 def metrics(plan):
@@ -111,12 +111,14 @@ def replay_full(source_dir,evidence_dir,terminal_path,*,window):
             fixed,fixed_meta=economic_size_plan(f,grid,capacity_refinement=downstream_boundary_policy(),**options)
             uncached,uncached_meta=economic_size_plan(f,grid,capacity_refinement=downstream_boundary_policy(),
                 memoize_native_quotes=False,**options)
-            lost,changed=preserve_historical_sizes(f,historical["size_plan"],fixed,
+            lost,changed,historical_omitted=compare_complete_amounts(f,historical["size_plan"],fixed,
+                native_policy=report.get("native_pricing_policy"))
+            v6_lost,v6_changed,v6_omitted=compare_complete_amounts(f,v6,fixed,
                 native_policy=report.get("native_pricing_policy"))
         if (fixed,fixed_meta)!=(uncached,uncached_meta):
             raise ValueError("full SDK replay cache parity differs")
-        v6_by={s["amount"]:s for s in fixed["samples"]}
-        v6_changed=[s["amount"] for s in complete(v6) if v6_by.get(s["amount"])!=s]
+        # A different adaptive probe selection is not a different quote.
+        # Same-amount comparisons above explicitly reprice every omitted complete size.
         old=metrics(historical["size_plan"]);new=metrics(fixed)
         global_id="EC-%05d"%(offset+int(original["id"][3:]))
         fixed_rows.append({**original,"size_grid":grid,"size_plan":fixed,
@@ -126,7 +128,9 @@ def replay_full(source_dir,evidence_dir,terminal_path,*,window):
             "fixture_sha256":original["fixture_sha256"],"manifest_sha256":original["manifest_sha256"],
             "historical_reproduced":historical_reproduced,"old":old,"v6":metrics(v6),"sdk":new,
             "lost_historical_complete_amounts":lost,"changed_historical_complete_amounts":changed,
-            "changed_v6_complete_amounts":v6_changed,**SAFE})
+            "lost_v6_complete_amounts":v6_lost,"changed_v6_complete_amounts":v6_changed,
+            "omitted_historical_complete_amounts_repriced":historical_omitted,
+            "omitted_v6_complete_amounts_repriced":v6_omitted,**SAFE})
     ranks=rank_positive(fixed_rows)
     by_id={r["id"]:r for r in rows}
     positive=[{**r,"id":"EC-%05d"%(offset+int(r["id"][3:]))} for r in ranks]
@@ -154,7 +158,10 @@ def cumulative(windows):
     lost=[r["id"] for r in rows if r["old"]["complete"] and not r["sdk"]["complete"]]
     lost_cost=[r["id"] for r in rows if r["old"]["costed"] and not r["sdk"]["costed"]]
     changed=[r["id"] for r in rows if r["lost_historical_complete_amounts"] or r["changed_historical_complete_amounts"]
-        or r["changed_v6_complete_amounts"]]
+        or r["lost_v6_complete_amounts"] or r["changed_v6_complete_amounts"]]
+    adaptive=[{"id":r["id"],"historical":r["omitted_historical_complete_amounts_repriced"],
+        "v6":r["omitted_v6_complete_amounts_repriced"]} for r in rows
+        if r["omitted_historical_complete_amounts_repriced"] or r["omitted_v6_complete_amounts_repriced"]]
     mismatched=[r["id"] for r in rows if not r["historical_reproduced"]]
     positives=[r for w in windows for r in w["positive_models"]]
     new_positive=[r["id"] for r in rows if r["sdk"]["positive"] and not r["old"]["positive"]]
@@ -168,6 +175,7 @@ def cumulative(windows):
         "sdk_remaining_unpriced":sum(not r["sdk"]["complete"] for r in rows),
         "recovered_routes":recovered,"lost_routes":lost,"lost_costed_routes":lost_cost,
         "changed_complete_sample_routes":changed,"historical_reproduction_mismatches":mismatched,
+        "adaptive_selection_differences_repriced":adaptive,
         "new_positive_routes":new_positive,"lost_positive_routes":lost_positive,"positive_models":positives,
         "signed_recovered_controls_covered":sorted(SIGNED_RECOVERED.intersection(recovered)),
         "native_nonregression":not (lost or lost_cost or changed or mismatched or lost_positive),
