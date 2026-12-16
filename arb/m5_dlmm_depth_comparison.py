@@ -9,6 +9,8 @@ from arb.m5_economic_campaign import (
 from arb.m5_full_sdk_replay import compare_complete_amounts, metrics
 from arb.m5_retained_refresh import audit_retry
 from arb.m5_retained_unpriced_recovery import load, complete
+from arb.m5_unpriced_route_recovery import measured_target_recovery_scope,TARGET_POLICY
+from arb.m5_economic_campaign import UNPRICED_RECOVERY_POLICY
 from arb.meteora_dlmm_bitmap_path import research_array_cap_scope, EXTENDED_BITMAP_POLICY
 from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,sdk_order_fee_scope,SDK_ORDER_FEE_POLICY
 from arb.whirlpool_ticks import sparse_zero_range_scope
@@ -53,9 +55,11 @@ def blocked_samples(plan):
 
 
 def compare(root,*,experiment="depth"):
-    if experiment not in ("depth","order_fee"):
+    if experiment not in ("depth","order_fee","measured_targets"):
         raise ValueError("unsupported retained research experiment")
     order_fee=experiment=="order_fee"
+    measured_targets=experiment=="measured_targets"
+    candidate_experiment=order_fee or measured_targets
     p=Path(root)
     source,source_hash=load(p/"source/economic-source-inventory.json")
     report,report_hash=load(p/"results/economic-offline-report.json")
@@ -96,19 +100,20 @@ def compare(root,*,experiment="depth"):
                 full,full_meta=economic_size_plan(fixture,grid,**options)
                 if (full,full_meta)!=(old["size_plan"],old.get("size_refinement")):
                     raise ValueError("fresh retry baseline does not reproduce: "+original["id"])
-            with research_array_cap_scope(None if order_fee else 8),sdk_order_fee_scope(order_fee):
-                short,short_meta=economic_size_plan(fixture,grid,**options)
-                uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
+            with research_array_cap_scope(None if candidate_experiment else 8),sdk_order_fee_scope(order_fee),measured_target_recovery_scope(measured_targets):
+                candidate_options={**options,"capacity_refinement":UNPRICED_RECOVERY_POLICY} if measured_targets else options
+                short,short_meta=economic_size_plan(fixture,grid,**candidate_options)
+                uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**candidate_options)
                 if (short,short_meta)!=(uncached,uncached_meta):
                     raise ValueError("eight-array cache parity differs")
             with research_array_cap_scope(),sdk_order_fee_scope(order_fee):
-                lost,changed,omitted=compare_complete_amounts(fixture,full if order_fee else short,
-                                         short if order_fee else full,
+                lost,changed,omitted=compare_complete_amounts(fixture,full if candidate_experiment else short,
+                                         short if candidate_experiment else full,
                                          native_policy=options["native_pricing_policy"])
         if order_fee:
             if "meteora_dlmm" not in fixture["route_venues"] and (short,short_meta)!=(full,full_meta):
                 raise ValueError("order fee experiment changed route without DLMM")
-        elif not any(l["captured_array_observations"]>8 for l in legs) and (short,short_meta)!=(full,full_meta):
+        elif not measured_targets and not any(l["captured_array_observations"]>8 for l in legs) and (short,short_meta)!=(full,full_meta):
             raise ValueError("array cap changed a route without extended captured depth")
         for dest,model,meta in ((eight_rows,short,short_meta),(twelve_rows,full,full_meta)):
             dest.append({**original,"size_grid":grid,"size_plan":model,
@@ -121,14 +126,15 @@ def compare(root,*,experiment="depth"):
                      "lost_complete_amounts":lost,"changed_complete_amounts":changed,
                      "omitted_complete_amounts_repriced":omitted,
                      "eight_blockers":blocked_samples(short),"twelve_blockers":blocked_samples(full),
-                     "new_complete_samples":[s for s in complete(short if order_fee else full)
-                         if s["amount"] not in sample_economics(full if order_fee else short)],
+                     **({"target_recovery":(short_meta or {}).get("unpriced_route_recovery")} if measured_targets else {}),
+                     "new_complete_samples":[s for s in complete(short if candidate_experiment else full)
+                         if s["amount"] not in sample_economics(full if candidate_experiment else short)],
                      **SAFE})
     if len(rows)!=799 or len({r["id"] for r in rows})!=799:
         raise ValueError("fresh retry comparison coverage differs")
     if rank_positive(twelve_rows)!=report["ranked_positive"]:
         raise ValueError("fresh retry positive ranking changed")
-    if order_fee:
+    if candidate_experiment:
         # The two plans above are intentionally bound to one immutable source
         # and original pricing policy. Relabel before publishing the result.
         for row in rows:
@@ -145,7 +151,7 @@ def compare(root,*,experiment="depth"):
                           "baseline_complete":sum(r["hops"]==h and r["baseline"]["complete"] for r in rows),
                           "candidate_complete":sum(r["hops"]==h and r["candidate"]["complete"] for r in rows)}
                  for h in range(2,7)}
-        return {"policy":SDK_ORDER_FEE_POLICY,"source_sha256":source_hash,
+        return {"policy":TARGET_POLICY if measured_targets else SDK_ORDER_FEE_POLICY,"source_sha256":source_hash,
                 "report_sha256":report_hash,"audit_sha256":audit_hash,"attempted":len(rows),"unattempted":0,
                 "baseline_complete":sum(r["baseline"]["complete"] for r in rows),
                 "candidate_complete":sum(r["candidate"]["complete"] for r in rows),
@@ -153,6 +159,9 @@ def compare(root,*,experiment="depth"):
                 "candidate_costed":sum(r["candidate"]["costed"] for r in rows),
                 "recovered_routes":recovered,"lost_routes":lost_routes,"lost_costed_routes":lost_costed,
                 "changed_complete_sample_routes":changed,"positive_models":positives,"by_hops":by_hops,
+                **({"target_stop_reasons":dict(Counter((r["target_recovery"] or {}).get("stop_reason","ALREADY_COMPLETE") for r in rows)),
+                    "route_probes":sum(len((r["target_recovery"] or {}).get("observations",[])) for r in rows),
+                    "local_leg_probes":sum(len((r["target_recovery"] or {}).get("local_observations",[])) for r in rows)} if measured_targets else {}),
                 "native_nonregression":not (lost_routes or changed or lost_costed),
                 "signed_recovery_required":bool(recovered or positives),
                 "signed_recovery_verified":False,"rows":rows,"fresh_source_capture":False,

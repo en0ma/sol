@@ -4,12 +4,30 @@ Input amounts are sampled integers, not inferred prices or executable bounds.
 Unknown observations never imply zero output or infinite capacity.
 """
 from math import isqrt
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 POLICY = "SOURCE_CLOCK_UNPRICED_ROUTE_INTERVAL_RECOVERY_V7"
 SAFE = {"actionable": False, "broadcast": False, "live_execution_approved": False}
 COMPLETE = "PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
 BLOCKED = "PRIMARY_SOURCE_ECONOMICS_UNAVAILABLE"
 MAX_PROBES = 24
+TARGET_POLICY = "SOURCE_CLOCK_MEASURED_LEG_TARGET_RECOVERY_V8"
+TARGET_PROBES = 64
+_target_scope = ContextVar("m5_target_recovery_scope", default=False)
+
+
+@contextmanager
+def measured_target_recovery_scope(enabled=True):
+    """Explicit research opt-in, preserving historical V7 by default."""
+    if type(enabled) is not bool:
+        raise ValueError("explicit measured target recovery policy required")
+    token = _target_scope.set(enabled)
+    try:
+        yield
+    finally:
+        _target_scope.reset(token)
+
 
 
 def observation(sample, hops):
@@ -122,27 +140,37 @@ def source_recovery(fixture, plan, *, upper, native_pricing_policy):
             ("source_slot","manifest_sha256","pricing_clock","start_mint",*SAFE)):
             raise ValueError("recovery source binding differs")
         return next(s for s in measured["samples"] if s["amount"]==n)
-    result = recover(plan["samples"], upper=upper, hops=len(fixture["route_venues"]), measure=measure)
+    if _target_scope.get():
+        from arb.m5_measured_target_recovery import recover_targets, native_leg_measure
+        result=recover_targets(plan["samples"],upper=upper,hops=len(fixture["route_venues"]),
+            measure=measure,measure_leg=native_leg_measure(fixture,plan,native_pricing_policy))
+    else:
+        result = recover(plan["samples"], upper=upper, hops=len(fixture["route_venues"]), measure=measure)
     return {**result, "source_slot":plan["source_slot"], "manifest_sha256":plan["manifest_sha256"],
         "pricing_clock":plan["pricing_clock"]}
 
 
 def validate_metadata(meta, samples, known, *, upper, hops, slot, manifest, clock):
     """Verify shape and selection; independent economic audit re-runs native probes."""
-    if (meta.get("policy") != POLICY or meta.get("upper_start_input") != upper
+    targeted=meta.get("policy")==TARGET_POLICY
+    budget=TARGET_PROBES if targeted else MAX_PROBES
+    if (meta.get("policy") not in (POLICY,TARGET_POLICY) or meta.get("upper_start_input") != upper
             or meta.get("hops") != hops or meta.get("source_slot") != slot
             or meta.get("manifest_sha256") != manifest or meta.get("pricing_clock") != clock
-            or meta.get("probe_budget") != MAX_PROBES
+            or meta.get("probe_budget") != budget
             or any(meta.get(k) is not False for k in (*SAFE,"net_profit_verified",
                 "interpolated_prices_used","exhaustive_search"))):
         raise ValueError("recovery metadata identity differs")
     observed = meta.get("observations"); selected = meta.get("additional_amounts")
-    if (not isinstance(observed,list) or len(observed)>MAX_PROBES
+    if (not isinstance(observed,list) or len(observed)>budget
             or not isinstance(selected,list) or len(selected)>1
             or any(type(o.get("amount")) is not int or not 0<o["amount"]<=upper
                 or o["amount"] in known for o in observed)
             or len({o["amount"] for o in observed})!=len(observed)):
         raise ValueError("recovery probe coverage differs")
+    if targeted:
+        from arb.m5_measured_target_recovery import validate_target_metadata
+        validate_target_metadata(meta,[s for s in samples if s["amount"] in known],upper=upper,hops=hops)
     full = [o for o in observed if o.get("depth")==hops]
     if [o["amount"] for o in full]!=selected:
         raise ValueError("recovery selected amount differs")
