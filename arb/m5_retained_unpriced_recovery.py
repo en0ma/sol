@@ -20,8 +20,8 @@ def complete(plan):
     return [s for s in (plan or {}).get("samples",[]) if s["status"]==COMPLETE]
 
 
-def replay(source_dir, evidence_dir, terminal_path, *, window):
-    if type(window) is not int or not 0<=window<len(EXPECTED):
+def replay(source_dir, evidence_dir, terminal_path, *, window, sdk_zero_steps=False):
+    if type(sdk_zero_steps) is not bool or type(window) is not int or not 0<=window<len(EXPECTED):
         raise ValueError("invalid retained window")
     terminal,digest=load(terminal_path)
     if digest!=TERMINAL_SHA or terminal["coverage_complete"] is not True:
@@ -67,12 +67,28 @@ def replay(source_dir, evidence_dir, terminal_path, *, window):
         by_size={s["amount"]:s for s in v7["samples"]}
         if any(by_size.get(s["amount"])!=s for s in v6["samples"]):
             raise ValueError("V7 changed or dropped an existing V6 sample")
+        sdk={}
+        if sdk_zero_steps:
+            from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,SDK_ZERO_OUTPUT_STEP_POLICY
+            # Scope the model and cache together, so historical baseline
+            # quotes cannot be reused under the changed bin arithmetic.
+            with sdk_zero_output_step_scope():
+                fixed,metadata=economic_size_plan(f,grid,capacity_refinement=downstream_boundary_policy(),**options)
+                uncached,uncached_meta=economic_size_plan(f,grid,capacity_refinement=downstream_boundary_policy(),
+                    memoize_native_quotes=False,**options)
+            if (fixed,metadata)!=(uncached,uncached_meta):
+                raise ValueError("SDK zero-step native cache parity differs")
+            fixed_by_size={s["amount"]:s for s in fixed["samples"]}
+            if any(fixed_by_size.get(s["amount"])!=s for s in complete(v6)):
+                raise ValueError("SDK zero-step model changed existing complete V6 samples")
+            sdk={"sdk_policy":SDK_ZERO_OUTPUT_STEP_POLICY,"sdk_complete":bool(complete(fixed)),
+                "sdk_complete_samples":complete(fixed)}
         rows.append({"id":"EC-%05d"%(offset+int(old["id"][3:])),
             "local_id":old["id"],"source_slot":original["source_slot"],
             "fixture_sha256":original["fixture_sha256"],"manifest_sha256":original["manifest_sha256"],
             "v6_complete":bool(complete(v6)),"v7_complete":bool(complete(v7)),
             "new_complete_samples":[s for s in complete(v7) if s["amount"] not in v6["grid"]],
-            "recovery":(meta7 or {}).get("unpriced_route_recovery"),**SAFE})
+            "recovery":(meta7 or {}).get("unpriced_route_recovery"),**sdk,**SAFE})
     if len(rows)!=EXPECTED[window]:
         raise ValueError("retained unpriced population differs")
     return {"status":"RETAINED_UNPRICED_ROUTE_REPLAY_NATIVE_ONLY","window":window,
@@ -80,5 +96,6 @@ def replay(source_dir, evidence_dir, terminal_path, *, window):
         "v7_recovered":sum(r["v7_complete"] for r in rows),
         "v7_incremental_routes":sum(r["v7_complete"] and not r["v6_complete"] for r in rows),
         "remaining_unpriced":sum(not r["v7_complete"] for r in rows),
+        **({"sdk_recovered":sum(r["sdk_complete"] for r in rows),"sdk_remaining_unpriced":sum(not r["sdk_complete"] for r in rows)} if sdk_zero_steps else {}),
         "source_inventory_sha256":source_hash,"offline_report_sha256":report_hash,
         "independent_audit_sha256":audit_hash,"rows":rows,"net_profit_verified":False,**SAFE}

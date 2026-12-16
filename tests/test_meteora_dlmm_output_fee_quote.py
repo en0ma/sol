@@ -27,6 +27,37 @@ class OutputFeeTests(unittest.TestCase):
         self.assertEqual(out["bins_traversed"][0]["gross_output_base_units"],5)
         self.assertFalse(out["protocol_exact_verified"])
 
+    def test_sdk_output_fee_consumes_zero_net_first_bin(self):
+        from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+        bins=[{"bin_id":0,"amount_x":0,"amount_y":1,"price_q64":Q},
+              {"bin_id":-1,"amount_x":0,"amount_y":100,"price_q64":Q}]
+        args=dict(amount_in=11,swap_x_for_y=True,bins=bins,
+                  total_fee_rate=100000000,fee_on_input=False)
+        with self.assertRaisesRegex(ValueError,"positive output"):
+            quote_bins(**args)
+        with sdk_zero_output_step_scope():
+            out=quote_bins(**args)
+            self.assertEqual(out["amount_out"],9)
+            self.assertEqual(out["fee_output_base_units"],2)
+            self.assertEqual(out["bins_traversed"][0]["output_base_units"],0)
+            self.assertEqual(sum(b["gross_input_base_units"] for b in out["bins_traversed"]),11)
+            with self.assertRaises(ValueError):
+                quote_bins(**{**args,"amount_in":1})
+        with self.assertRaisesRegex(ValueError,"positive output"):
+            quote_bins(**args)
+
+    def test_sdk_input_fee_terminal_dust_does_not_erase_prior_output(self):
+        from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+        bins=[{"bin_id":0,"amount_x":0,"amount_y":4,"price_q64":Q,
+               "effective_fee_rate":100000000},
+              {"bin_id":-1,"amount_x":0,"amount_y":100,"price_q64":Q,
+               "effective_fee_rate":200000000}]
+        with sdk_zero_output_step_scope():
+            out=quote_bins(amount_in=6,swap_x_for_y=True,bins=bins,total_fee_rate=0)
+        self.assertEqual(out["amount_out"],4)
+        self.assertEqual(out["fee_input_base_units"],2)
+        self.assertEqual(out["bins_traversed"][-1]["output_base_units"],0)
+
     def test_fee_mode_requires_explicit_direction(self):
         raw=bytearray(SIZE);raw[:8]=DISC;raw[36]=1
         args=dict(bin_step=25,observed_unix=10,active_bin_id=0,visited_bin_ids=[0])

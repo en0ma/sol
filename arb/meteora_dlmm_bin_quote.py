@@ -3,8 +3,28 @@
 The caller must decode active-bin reserves and fee from the same actual
 fork state. This is a bounded one-bin model, NOT a complete DLMM swap.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 Q=1<<64
 DEN=1000000000
+SDK_ZERO_OUTPUT_STEP_POLICY="DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+_zero_output_steps=ContextVar("dlmm_sdk_zero_output_steps",default=False)
+
+@contextmanager
+def sdk_zero_output_step_scope():
+    """Experimental native replay only; historical model defaults are unchanged.
+
+    MeteoraAg/dlmm-sdk 1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1,
+    commons/src/quote.rs quote_exact_in accumulates every positive consumed
+    input, even when the individual bin yields zero net output.
+    """
+    token=_zero_output_steps.set(True)
+    try:
+        yield
+    finally:
+        _zero_output_steps.reset(token)
+
 
 def quote_one_bin(*,amount_in,swap_x_for_y,price_q64,bin_x,bin_y,total_fee_rate,
                   active_bin_id,observed_bin_id):
@@ -301,8 +321,13 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
         if (not 0<used<=remaining or not 0<=fee<=used
                 or not 0<=output_fee<=gross_out<=capacity):
             raise ValueError("invalid DLMM capacity input or fee")
-        if got<=0:
+        if got<=0 and not _zero_output_steps.get():
             raise ValueError("DLMM input cannot produce positive output in funded bin")
+        # The SDK exact-in loop consumes the bin's actual gross input and
+        # accumulates output/fee independently. A fully fee-rounded bin
+        # or final dust step may have zero net output. Do not skip its
+        # input, fabricate output, or continue if all input was consumed.
+        # The existing terminal positive-output/full-fill gate still applies.
         remaining-=used;output+=got;fees+=fee;output_fees+=output_fee
         consumed.append({"bin_id":idx,"gross_input_base_units":used,
                          "fee_input_base_units":fee,"output_base_units":got,

@@ -86,7 +86,7 @@ jobs:
           from pathlib import Path
           from arb.m5_retained_unpriced_recovery import replay
           root=Path(os.environ["RUNNER_TEMP"])
-          result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]))
+          result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]),sdk_zero_steps=True)
           (root/"recovery.json").write_text(json.dumps(result,indent=2)+"\n")
           summary={k:v for k,v in result.items() if k!="rows"}
           print(json.dumps(summary))
@@ -115,7 +115,7 @@ jobs:
           windows=[json.loads((root/"windows"/f"unpriced-recovery-window-{i}"/"recovery.json").read_text()) for i in range(5)]
           rows=[r for w in windows for r in w["rows"]]
           assert len(rows)==842 and len({r["id"] for r in rows})==842
-          summary={k:sum(w[k] for w in windows) for k in ("original_unpriced","v6_recovered","v7_recovered","v7_incremental_routes","remaining_unpriced")}
+          summary={k:sum(w[k] for w in windows) for k in ("original_unpriced","v6_recovered","v7_recovered","v7_incremental_routes","remaining_unpriced","sdk_recovered","sdk_remaining_unpriced")}
           summary.update(actionable=False,broadcast=False,live_execution_approved=False,net_profit_verified=False)
           print(json.dumps(summary))
           (root/"cumulative.json").write_text(json.dumps(summary,indent=2)+"\n")
