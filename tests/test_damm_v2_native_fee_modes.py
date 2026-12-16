@@ -11,12 +11,18 @@ class OfficialSDKOnlyTests(unittest.TestCase):
   with patch("arb.meteora_damm_v2_native_quote.decode",return_value={
       "token_a_mint":"A","token_b_mint":"B"}),patch(
       "arb.meteora_damm_v2_native_quote.subprocess.run",
-      return_value=SimpleNamespace(returncode=0,stdout='{"amount_out":124}',stderr="")) as run:
+      return_value=SimpleNamespace(returncode=0,stdout='{"status":"OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT","official_repository_revision":"5398b5c7c534de014091132da37c6478cce671a8","amount_in":1000,"amount_out":124,"amount_left":0,"actionable":false,"broadcast":false,"live_execution_approved":false}',stderr="")) as run:
    result=quote_pool_account(account,mint_in="A",amount_in=1000,
       fork_unix_timestamp=42,fork_clock_slot=70)
    self.assertEqual(result["amount_out"],124)
    self.assertEqual(result["native_pricing_engine"],"OFFICIAL_METEORA_RUST_SDK")
    self.assertTrue(run.called)
+ def test_incomplete_sdk_response_is_rejected(self):
+  account={"owner":PROGRAM,"executable":False,"data":[base64.b64encode(b"pool").decode(),"base64"]}
+  with patch("arb.meteora_damm_v2_native_quote.decode",return_value={"token_a_mint":"A","token_b_mint":"B"}),patch(
+      "arb.meteora_damm_v2_native_quote.subprocess.run",return_value=SimpleNamespace(returncode=0,stdout='{"amount_out":124}',stderr="")):
+   with self.assertRaisesRegex(ValueError,"incomplete or inconsistent"):
+    quote_pool_account(account,mint_in="A",amount_in=1000,fork_unix_timestamp=42,fork_clock_slot=70)
  def test_unauthenticated_pool_is_rejected(self):
   with self.assertRaises(ValueError):
    quote_pool_account({"owner":"wrong","executable":False},mint_in="A",
