@@ -9,8 +9,8 @@ class PumpDirectionalFallbackTests(unittest.TestCase):
             "fees":{"lp_fee_bps":20,"protocol_fee_bps":30,"creator_fee_bps":0}}
         args=dict(tier=tier,pool="P",source_slot=42,mint_in="A",mint_out="B",amount_in=1,
             from_base=True,base=100,quote=100000,virtual=0,accrued=0)
-        with self.assertRaises(ValueError):
-            quote_component_rounding_scenarios(amount_in=1,reserve_in=100,reserve_out=100000,component_fee_bps=[20,30,0])
+        hypotheses=quote_component_rounding_scenarios(amount_in=1,reserve_in=100,reserve_out=100000,component_fee_bps=[20,30,0])
+        self.assertNotIn("AGGREGATE_CEIL",[r["rounding_mode"] for r in hypotheses["modeled_outputs"]])
         self.assertIsNone(source_direction_only_envelope(**args))
         with pump_directional_fallback_scope():
             result=source_direction_only_envelope(**args)
@@ -29,3 +29,19 @@ class PumpDirectionalFallbackTests(unittest.TestCase):
         with pump_directional_fallback_scope():
             self.assertIsNone(source_direction_only_envelope(tier=tier,pool="P",source_slot=42,mint_in="B",
                 mint_out="A",amount_in=1,from_base=False,base=100000,quote=100,virtual=0,accrued=0))
+
+    def test_official_first_tier_below_floor(self):
+        from unittest.mock import patch
+        from arb.pumpswap_source_tier_selector import choose_tier_by_source_market_cap
+        from arb.pumpswap_pool import NATIVE_WSOL_MINT
+        fees={"lp_fee_bps":20,"protocol_fee_bps":30,"creator_fee_bps":0}
+        state={"base_mint":"A","quote_mint":NATIVE_WSOL_MINT,"virtual_quote_reserves":0,
+            "is_mayhem_mode":0,"is_cashback_coin":0}
+        args=dict(pool_state=state,fee_config={"account_authenticated":True,
+            "fee_tiers":[{"market_cap_threshold":2000000000,"fees":fees}]},
+            base_reserve=1000000000,quote_reserve=100,base_decimals=0,base_supply_base_units=1000000000)
+        with patch("arb.pumpswap_source_tier_selector.classify_pool",return_value={"canonical":True}):
+            with self.assertRaisesRegex(ValueError,"no matching floor"):
+                choose_tier_by_source_market_cap(**args)
+            with pump_directional_fallback_scope():
+                self.assertEqual(choose_tier_by_source_market_cap(**args)["fees"],fees)
