@@ -173,7 +173,12 @@ def selected_directional_model(envelope,*,allow_non_wsol_flat=False):
         raise ValueError("explicit non-WSOL flat-fee research policy required")
     if not isinstance(envelope,dict) or envelope.get("fee_mode_selected_from_source") is not True:
         return None
-    if (envelope.get("status")!="PUMPSWAP_SOURCE_FEE_TIER_SCENARIOS_NOT_EXHAUSTIVE"
+    from arb.pumpswap_source_tier_selector import active_pump_directional_policy
+    status=envelope.get("status")
+    fallback=(status=="PUMPSWAP_SOURCE_SELECTED_DIRECTION_ONLY"
+        and active_pump_directional_policy() is not None
+        and envelope.get("directional_fallback_policy")==active_pump_directional_policy())
+    if ((status!="PUMPSWAP_SOURCE_FEE_TIER_SCENARIOS_NOT_EXHAUSTIVE" and not fallback)
             or any(envelope.get(k) is not False for k in SAFE)):
         return None
     tier=envelope.get("canonical_source_tier_selection") or {}
@@ -221,6 +226,41 @@ def selected_directional_model(envelope,*,allow_non_wsol_flat=False):
             **({"experimental_non_wsol_flat_model":True,
                 "ordinary_economic_ranking_allowed":False} if experimental_flat else {}),
             "protocol_exact_verified":False,"effective_fee_verified":False,**SAFE}
+
+
+def source_direction_only_envelope(*,tier,pool,source_slot,mint_in,mint_out,amount_in,
+                                   from_base,base,quote,virtual,accrued):
+    """Rescue only a preselected full-input directional model.
+
+    The input-deduction constant-product hypotheses are not the directional
+    V2 formula. Their failure does not disprove a quote-denominated sell.
+    No min/max envelope is asserted where those hypotheses cannot fill.
+    """
+    from arb.pumpswap_source_tier_selector import active_pump_directional_policy
+    policy=active_pump_directional_policy()
+    if policy is None or not isinstance(tier,dict) or tier.get("tier_selected") is not True:
+        return None
+    fees=tier.get("fees")
+    if (not isinstance(fees,dict) or set(fees)!={"lp_fee_bps","protocol_fee_bps","creator_fee_bps"}
+            or any(type(v) is not int or v<0 for v in fees.values()) or sum(fees.values())>=10000):
+        return None
+    scenarios=directional_quote_scenarios(amount_in=amount_in,base_reserve=base,
+        quote_reserve=quote+virtual,quote_spendable=quote-accrued,from_base=from_base,
+        component_fee_bps=[fees[k] for k in ("lp_fee_bps","protocol_fee_bps","creator_fee_bps")])
+    envelope={"status":"PUMPSWAP_SOURCE_SELECTED_DIRECTION_ONLY",
+        "directional_fallback_policy":policy,"pool":pool,"source_slot":source_slot,
+        "input_mint":mint_in,"output_mint":mint_out,"amount_in":amount_in,
+        "direction":"SELL_BASE" if from_base else "BUY_WITH_QUOTE",
+        "source_reserves":{"base":base,"quote_vault":quote,"virtual_quote":virtual,
+            "quote_spendable":quote-accrued,"accrued_quote_fee_liabilities":accrued},
+        "candidate_count":1,"candidates":[{"tier":"selected_onchain_source_tier",
+            "directional_fee_scenarios":scenarios,"fee_rounding_is_protocol_verified":False}],
+        "canonical_source_tier_selection":tier,"fee_mode_selected_from_source":True,
+        "effective_fee_verified":False,"protocol_exact_verified":False,**SAFE}
+    # Do not broaden the existing selected mode or full-input checks.
+    if selected_directional_model(envelope,allow_non_wsol_flat=True) is None:
+        return None
+    return envelope
 
 
 def quote_fee_candidates(fixture,*,pool,mint_in,amount_in):
@@ -329,6 +369,12 @@ def quote_fee_candidates(fixture,*,pool,mint_in,amount_in):
                              quote_spendable=spent_quote,from_base=from_base,component_fee_bps=values),
                          "fee_rounding_is_protocol_verified":False})
     if not outcomes:
+        fallback=source_direction_only_envelope(tier=selected,pool=pool,
+            source_slot=fixture["state_accounts_observed_slot"],mint_in=mint_in,
+            mint_out=quote_mint if from_base else base_mint,amount_in=amount_in,
+            from_base=from_base,base=base,quote=quote,virtual=virtual,accrued=accrued)
+        if fallback is not None:
+            return fallback
         return {"status":"PUMPSWAP_SOURCE_FEE_CANDIDATES_CANNOT_FILL",
                 "source_slot":fixture["state_accounts_observed_slot"],
                 "effective_fee_verified":False,"protocol_exact_verified":False,**SAFE}

@@ -12,6 +12,26 @@ SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
 USDC="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 BASE_SUPPLY_HUMAN=1_000_000_000
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+PUMP_DIRECTIONAL_FALLBACK_POLICY="PUMP_SOURCE_SELECTED_DIRECTION_AND_FIRST_TIER_FALLBACK_V1"
+_directional_fallback=ContextVar("pump_directional_fallback",default=False)
+
+
+def active_pump_directional_policy():
+    return PUMP_DIRECTIONAL_FALLBACK_POLICY if _directional_fallback.get() else None
+
+
+@contextmanager
+def pump_directional_fallback_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit PumpSwap directional policy required")
+    token=_directional_fallback.set(enabled)
+    try:
+        yield
+    finally:
+        _directional_fallback.reset(token)
+
 def mint_decimals_from_account(raw):
     if type(raw)is not bytes or len(raw)!=82 or raw[45]!=1:
         raise ValueError("only initialized classic SPL mint bytes supported")
@@ -137,7 +157,11 @@ def choose_tier_by_source_market_cap(*,pool_state,fee_config,
         else:
             break
     if selected is None:
-        raise ValueError("no matching floor fee tier in source account")
+        if active_pump_directional_policy() is None:
+            raise ValueError("no matching floor fee tier in source account")
+        # Official calculateFeeTier returns the first tier below its floor.
+        # The first row has already been validated in the loop above.
+        selected=(tiers[0]["market_cap_threshold"],tiers[0]["fees"])
     threshold,fees=selected
     return {"status":"PUMP_CANONICAL_SOURCE_MARKET_CAP_TIER_SELECTED",
             "tier_selected":True,"quote_asset":"USDC" if stable else "WSOL",
