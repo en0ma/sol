@@ -176,6 +176,8 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
         ref_vol=v["volatility_accumulator"]*const["reduction_factor"]//10000
     Q=1<<64
     DEN=1000000
+    from arb.orca_native_step_math import active_native_step_policy,exact_input_step,checked_output
+    native_steps=active_native_step_policy() is not None
     remaining=amount_in
     output=0
     trace=[]
@@ -210,7 +212,13 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
             target=min(initialized_price,group_price)
         if not (target<=price if down else target>=price):
             raise ValueError("source adaptive swap target reverses price")
-        if target==price:
+        if native_steps:
+            native=exact_input_step(remaining,rate,liquidity,price,target,down)
+            spent=native["gross_input"]
+            next_price=native["next_price"]
+            out_step=native["output"]
+            reached=native["reached"]
+        elif target==price:
             spent=0
             next_price=price
             out_step=0
@@ -243,7 +251,7 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
         if next_price==end_price and remaining>spent:
             raise ValueError("Orca source arrays exhausted before exact input")
         remaining-=spent
-        output+=out_step
+        output=checked_output(output,out_step) if native_steps else output+out_step
         trace.append({"fee_rate_ppm":rate,"dynamic_fee_rate_ppm":dynamic,
                       "volatility_accumulator":vol,"tick_group_index":group,
                       "gross_input_base_units":spent,"output_base_units":out_step,
@@ -252,7 +260,7 @@ def quote_adaptive_from_arrays(state,mint_in,amount_in,arrays,oracle,*,observed_
         if reached and initialized_index is not None and price==initialized_price:
             after=(liquidity-ticks[initialized_index] if down else
                    liquidity+ticks[initialized_index])
-            if not 0<after<2**128 and remaining:
+            if (not 0<after<2**128 and remaining) or (native_steps and not 0<=after<2**128):
                 raise ValueError("Whirlpool initialized crossing exhausted liquidity")
             liquidity=after
             crossed.append(initialized_index)

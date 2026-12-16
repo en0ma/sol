@@ -73,6 +73,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         prepared.append((boundary_price,None,boundary_tick))
     if not prepared:
         raise ValueError('missing initialized tick coverage')
+    from arb.orca_native_step_math import active_native_step_policy,exact_input_step,checked_output
+    native_steps=active_native_step_policy() is not None
     remaining, output, crosses, steps = amount_in, 0, 0, []
     for target, net, tick_index in prepared:
         stop_only=net is None
@@ -94,6 +96,17 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
         if required_net < 0:
             raise ValueError('invalid negative-input crossing')
         required_gross = _ceil(required_net * FEE_DENOM, FEE_DENOM - fee)
+        if native_steps:
+            native=exact_input_step(remaining,fee,liquidity,p,target,down)
+            if not native["reached"]:
+                output=checked_output(output,native["output"])
+                p=native["next_price"]
+                steps.append({'kind':'partial','input':native["gross_input"],
+                    'output':native["output"],'post_sqrt_price_x64':str(p)})
+                remaining-=native["gross_input"]
+                break
+            if native["gross_input"]!=required_gross:
+                raise ValueError("Whirlpool native crossing input differs")
         if remaining < required_gross:
             effective = remaining - _ceil(remaining * fee, FEE_DENOM)
             if effective <= 0:
@@ -122,13 +135,13 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             step_out = liquidity * (p - target) // Q
         else:
             step_out = liquidity * Q * (target - p) // (p * target)
-        if step_out <= 0:
+        if step_out <= 0 and not native_steps:
             raise ValueError('dust at tick crossing')
         next_liquidity = liquidity - net if down else liquidity + net
         if not 0 < next_liquidity < (1 << 128):
             raise ValueError('invalid liquidity following tick crossing')
         remaining -= required_gross
-        output += step_out
+        output = checked_output(output,step_out) if native_steps else output+step_out
         crosses += 1
         steps.append({'kind': 'cross', 'tick_index': tick_index,
                       'input': required_gross, 'output': step_out,
@@ -138,6 +151,8 @@ def quote_multitick(state, mint_in, amount_in, ticks, *, max_crossings=12,
             break
     if remaining != 0:
         raise ValueError('missing tick coverage for remaining input')
+    if native_steps and not 0<output<1<<64:
+        raise ValueError('Whirlpool completed input has no positive bounded output')
     return {'status': 'INDICATIVE_MULTITICK_ONLY', 'mint_in': mint_in,
             'mint_out': b if down else a, 'amount_in': amount_in,
             'estimated_output_base_units': output, 'ticks_crossed': crosses,
