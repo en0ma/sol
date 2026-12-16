@@ -367,7 +367,8 @@ def advance_progress(base_path,previous,source_path,report_path,audit_path,prima
 FINAL_COVERAGE_POLICY="REBUILT_ECONOMIC_QUEUE_TERMINAL_COVERAGE_V1"
 
 
-def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_rows,windows_directory):
+def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_rows,windows_directory,*,
+                                    expected_dlmm_bin_policy=None):
     """Rebuild the cursor from the original and every compact independently audited window.
 
     Individual window auditors re-open the full source fixtures and signed
@@ -409,6 +410,14 @@ def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_row
         windows.append({"window":n,**rebuilt["last_window"],
             "remaining":progress["unattempted_candidates"],"progress_sha256":canonical_digest(progress)})
         batches.append((source,read_json(report),read_json(audit),start))
+    from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
+    if expected_dlmm_bin_policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY):
+        raise ValueError("unknown terminal DLMM policy")
+    policies=[report.get("dlmm_bin_policy") for _,report,_,_ in batches]
+    if any(policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) for policy in policies):
+        raise ValueError("unknown retained terminal DLMM policy")
+    if expected_dlmm_bin_policy is not None and any(policy!=expected_dlmm_bin_policy for policy in policies):
+        raise ValueError("terminal campaign has mixed or missing DLMM arithmetic policy")
     from collections import Counter,defaultdict
     by_hop={str(h):{"candidates":0,"attempted":0,"captured":0,"capture_blocked":0,
         "pricing_attempted":0,"complete_model":0,"costed_model":0,"positive_model":0,
@@ -474,6 +483,8 @@ def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_row
         "candidate_count":progress["candidate_count"],"completed_windows":progress["completed_windows"],
         **progress_counts(progress["attempts"],progress["candidate_count"]),
         "coverage_by_hops":by_hop,"windows":windows,
+        **({"dlmm_bin_policy":expected_dlmm_bin_policy,"dlmm_bin_policy_by_window":policies}
+            if expected_dlmm_bin_policy is not None else {}),
         "capture_failure_counts":[{"error_class":k[0],"diagnostic":k[1],"count":v}
             for k,v in sorted(capture_failures.items())],
         "pricing_blocked_sample_counts":[{"venue":k[0],"reason":k[1],"count":v}

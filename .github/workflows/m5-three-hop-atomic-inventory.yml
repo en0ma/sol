@@ -25,6 +25,7 @@ on:
       - "arb/fixture_all_venue_signed_quotes.py"
       - "arb/meteora_damm_v2_native_quote.py"
       - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/meteora_dlmm_bin_quote.py"
       - "arb/orca_spot_quote.py"
       - "arb/orca_multitick_quote.py"
       - "ci/build_meteora_damm_v2_reference.sh"
@@ -670,13 +671,15 @@ jobs:
           import json,os
           from pathlib import Path
           from arb.m5_economic_campaign import offline
+          from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
           root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
           original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
                                "three-hop-inventory.json").read_text())
           from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
           report=offline("http://127.0.0.1:8899",root,pricing_seconds=1800,signing_seconds=1800,
                          primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
-                         capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6",isolated_signing=True)
+                         capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6",isolated_signing=True,
+                         dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY)
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
           if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
@@ -1066,6 +1069,7 @@ jobs:
       previous_window: 0
       capture_seconds: 7200
       max_routes: 900
+      dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1078,6 +1082,7 @@ jobs:
       previous_window: 1
       capture_seconds: 7200
       max_routes: 900
+      dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1090,6 +1095,7 @@ jobs:
       previous_window: 2
       capture_seconds: 7200
       max_routes: 900
+      dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1102,6 +1108,7 @@ jobs:
       previous_window: 3
       capture_seconds: 7200
       max_routes: 900
+      dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1111,3 +1118,4 @@ jobs:
     uses: ./.github/workflows/m5-economic-queue-final-audit.yml
     with:
       queue_artifact: m5-economic-candidate-queue
+      expected_dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"

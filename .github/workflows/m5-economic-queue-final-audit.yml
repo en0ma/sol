@@ -8,6 +8,9 @@ on:
       queue_artifact:
         type: string
         required: true
+      expected_dlmm_bin_policy:
+        type: string
+        default: ""
 permissions:
   contents: read
   actions: read
@@ -16,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      EXPECTED_DLMM_BIN_POLICY: ${{ inputs.expected_dlmm_bin_policy }}
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
     steps:
@@ -61,7 +65,7 @@ jobs:
               raise ValueError("terminal primary exclusion identity differs")
           report=rebuild_terminal_queue_coverage(root/"queue/economic-source-inventory.json",
               root/"base-results/economic-offline-report.json",root/"base-audit/economic-independent-audit.json",
-              primary,root/"windows")
+              primary,root/"windows",expected_dlmm_bin_policy=os.environ["EXPECTED_DLMM_BIN_POLICY"] or None)
           _write(root/"economic-queue-terminal-coverage.json",report)
           summary={k:v for k,v in report.items() if k not in ("packet_signatures","capture_failure_counts",
               "pricing_blocked_sample_counts","positive_candidates_by_start_mint","windows")}

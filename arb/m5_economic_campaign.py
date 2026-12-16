@@ -2931,6 +2931,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
             or audit.get("historical_source_identity") is not None
             or audit.get("native_pricing_policy")!=report.get("native_pricing_policy")
             or audit.get("capacity_refinement_policy")!=report.get("capacity_refinement_policy")
+            or audit.get("dlmm_bin_policy")!=report.get("dlmm_bin_policy")
             or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             or report.get("primary_exclusion_rechecked") is not True
             or report.get("source_inventory_sha256")!=source_digest
@@ -2993,6 +2994,7 @@ def fresh_coverage_inputs(source_directory,results_directory,audit_directory):
         "economic_independent_audit_sha256":hashlib.sha256(audit_raw).hexdigest(),
         "candidate_inventory_sha256":candidate_digest,"source_captured":len(captured),
         "original_distinct_packets":len(seen),"selection":selection,
+        **({"dlmm_bin_policy":report["dlmm_bin_policy"]} if report.get("dlmm_bin_policy") is not None else {}),
         "primary_exclusion_rechecked":True,"excluded_from_primary_inventory":True,
         "excluded_from_positive_economic_inventory":True,"net_profit_verified":False,**SAFE}
     return originals,binding,report,seen
@@ -3019,7 +3021,25 @@ def selected_coverage_model(fixture,original,selected):
     return model
 
 
+def retained_coverage_dlmm_policy(results_directory,audit_directory):
+    """The supplemental signed controls must reprice under their parent policy."""
+    from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
+    report=json.loads((Path(results_directory)/"economic-offline-report.json").read_bytes())
+    audit=json.loads((Path(audit_directory)/"economic-independent-audit.json").read_bytes())
+    policy=report.get("dlmm_bin_policy")
+    if policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) or audit.get("dlmm_bin_policy")!=policy:
+        raise ValueError("fresh coverage DLMM bin policy mismatch")
+    return policy
+
+
 def run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,*,hops):
+    from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+    policy=retained_coverage_dlmm_policy(results_directory,audit_directory)
+    with sdk_zero_output_step_scope(policy is not None):
+        return _run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,hops=hops)
+
+
+def _run_fresh_coverage_control(rpc,source_directory,results_directory,audit_directory,output,*,hops):
     """One independently selected nonpositive control in its own offline fork."""
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     if type(hops) is not int or hops not in (4,5,6):
@@ -3077,6 +3097,13 @@ def run_fresh_coverage_control(rpc,source_directory,results_directory,audit_dire
 
 
 def audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory):
+    from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+    policy=retained_coverage_dlmm_policy(results_directory,audit_directory)
+    with sdk_zero_output_step_scope(policy is not None):
+        return _audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory)
+
+
+def _audit_fresh_coverage_results(source_directory,results_directory,audit_directory,coverage_directory):
     """Recompute source model and every retained acceptance/rejection independently."""
     from arb.blockzilla_multihop import audit_signed_core,reserve_receipt_signatures
     from arb.dlmm_offline_clock import audit_contextual_replay_clock
