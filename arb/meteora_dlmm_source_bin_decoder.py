@@ -893,7 +893,17 @@ def source_contextual_capacity_probe_targets(fixture,leg_index,*,observed_inputs
         bin_step=state["bin_step"],bin_range=(max(-443636,static["min_bin_id"]),
             min(443636,static["max_bin_id"])),protocol_share=static["protocol_share"],
         observed_inputs=observed_inputs)
+    from arb.meteora_dlmm_consumed_input_targets import active_consumed_input_policy,native_target_candidates,combine_targets
+    trace=None
+    if active_consumed_input_policy() and observed_inputs:
+        trace=native_target_candidates(bins=bins,rates=schedule["rates"],
+            x_to_y=evidence["input_is_x"],fee_on_input=evidence["fee_on_input"],
+            limit_order_support=evidence["limit_order_support"],bin_step=state["bin_step"],
+            bin_range=(max(-443636,static["min_bin_id"]),min(443636,static["max_bin_id"])),
+            protocol_share=static["protocol_share"],observed_inputs=observed_inputs)
+        targets["targets"]=combine_targets(targets["targets"],trace["targets"])
     return {**evidence,"pricing_clock":clock,"targets":targets["targets"],
+        **({"consumed_input_trace":trace} if trace is not None else {}),
         **({"observed_blocked_leg_inputs":sorted(set(observed_inputs)),
             "target_selection_policy":"OBSERVED_RETAINED_LAYER_BOUNDARIES_V2"} if observed_inputs is not None else {}),
         "modeled_gross_input_capacity":targets["gross_input_capacity"],

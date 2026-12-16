@@ -257,9 +257,28 @@ def quote_order_layers(*,amount_in,bin_record,swap_x_for_y,rate,fee_on_input,pro
             **partition}}
 
 
+class IncompleteBinFill(ValueError):
+    """Actual integer trace from the authenticated walk; never a completed quote."""
+    def __init__(self, *, requested, remaining, output, fees, output_fees, consumed, fee_on_input):
+        super().__init__("DLMM bin inventory cannot fill bounded exact input/output")
+        self.evidence={"requested_input":requested,"consumed_input":requested-remaining,
+            "remaining_input":remaining,"partial_output":output,
+            "input_fee":fees,"output_fee":output_fees,"fee_on_input":fee_on_input,
+            "bins_traversed":consumed,"exact_input_filled":False,
+            "protocol_exact_verified":False,"actionable":False,
+            "broadcast":False,"live_execution_approved":False}
+        if (not 0<=remaining<=requested or not 0<=output<2**64
+                or not 0<=fees<2**64 or not 0<=output_fees<2**64
+                or sum(s["gross_input_base_units"] for s in consumed)!=requested-remaining
+                or sum(s["output_base_units"] for s in consumed)!=output
+                or sum(s["fee_input_base_units"] for s in consumed)!=fees
+                or sum(s["fee_output_base_units"] for s in consumed)!=output_fees):
+            raise ValueError("DLMM incomplete fill trace arithmetic differs")
+
+
 def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_input=True,
                limit_order_support=False,model_limit_orders=False,protocol_share=None,
-               source_bin_step=None,source_bin_range=None):
+               source_bin_step=None,source_bin_range=None,retain_incomplete=False):
     """Price a bounded sequence of externally decoded DLMM bins.
 
     Bins MUST be provided in directional walk order by a source-authenticated
@@ -267,6 +286,8 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
     output liquidity capacity is enforced at every step. Refuse partial fills,
     crossed unsupported fee regimes, or exhausted arrays.
     """
+    if type(retain_incomplete) is not bool:
+        raise ValueError("explicit DLMM incomplete trace policy required")
     if type(amount_in)is not int or not 0<amount_in<2**64:
         raise ValueError("DLMM positive integer input required")
     if type(swap_x_for_y)is not bool or type(total_fee_rate)is not int or not 0<=total_fee_rate<DEN:
@@ -411,6 +432,9 @@ def quote_bins(*,amount_in,swap_x_for_y,bins,total_fee_rate,max_bins=32,fee_on_i
         if orders:
             raise ValueError("DLMM matching limit-order liquidity requires separate native model")
     if remaining or not 0<output<2**64 or not 0<=fees<2**64 or not 0<=output_fees<2**64:
+        if retain_incomplete and 0<=output<2**64 and 0<=fees<2**64 and 0<=output_fees<2**64:
+            raise IncompleteBinFill(requested=amount_in,remaining=remaining,output=output,
+                fees=fees,output_fees=output_fees,consumed=consumed,fee_on_input=fee_on_input)
         raise ValueError("DLMM bin inventory cannot fill bounded exact input/output")
     return {"amount_out":output,"fee_input_base_units":fees,
             "fee_output_base_units":output_fees,"fee_on_input":fee_on_input,
