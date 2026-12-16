@@ -17,13 +17,27 @@ MAX_CYCLES=2000
 
 def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=False,min_hops=2,hint_only=False,required_first_pool=None,
            max_edge_visits=None,search_stats=None,venue_priority=None,maximum_pools=MAX_POOLS,
-           per_anchor=False,anchor_order=None):
+           per_anchor=False,anchor_order=None,direction_priority=None,excluded_cycle_identities=None):
     """Discover cycles; optionally stream independent search results per anchor.
 
     In per-anchor mode, each yielded (anchor, routes, stats) has its own
     cycle/edge budget and identity set. All searches reuse one authenticated
     graph index. Default mode retains the existing aggregate search contract.
     """
+    # Optional research ordering: historical observations never delete edges.
+    if direction_priority is not None and (not isinstance(direction_priority,dict)
+            or any(not isinstance(k,tuple) or len(k)!=4 or k[0] not in TARGET_VENUES
+                   or any(not isinstance(x,str) or not x for x in k)
+                   or not isinstance(v,tuple) or len(v)!=3
+                   or any(type(n) is not int or n<0 for n in v)
+                   for k,v in direction_priority.items())):
+        raise ValueError("invalid directed source scheduling priorities")
+    if excluded_cycle_identities is not None and (not isinstance(excluded_cycle_identities,(set,frozenset))
+            or any(not isinstance(k,tuple) or not 2<=len(k)<=6
+                   or any(not isinstance(e,tuple) or len(e)!=3
+                          or any(not isinstance(x,str) or not x for x in e) for e in k)
+                   for k in excluded_cycle_identities)):
+        raise ValueError("invalid previously sampled cycle identities")
     if type(per_anchor) is not bool or (per_anchor and search_stats is not None):
         raise ValueError("invalid per-anchor search mode")
     if venue_priority is not None and (not isinstance(venue_priority,dict)
@@ -63,7 +77,12 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
         for src,dst in ((a,b),(b,a)):
             edges[src].append({"input":src,"output":dst,"venue":venue,"pool":address})
     for token in edges:
-        if venue_priority is None:
+        if direction_priority is not None:
+            edges[token].sort(key=lambda e:(direction_priority.get(
+                (e["venue"],e["pool"],e["input"],e["output"]),(0,0,0)),
+                venue_priority[e["venue"]] if venue_priority is not None else 0,
+                e["output"],e["venue"],e["pool"]))
+        elif venue_priority is None:
             edges[token].sort(key=lambda e:(e["output"],e["venue"],e["pool"]))
         else:
             edges[token].sort(key=lambda e:(venue_priority[e["venue"]],e["output"],e["venue"],e["pool"]))
@@ -82,10 +101,10 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
     ordered_anchors=sorted(anchors) if anchor_order is None else list(anchor_order)
     def search(anchor_set,stats):
         found=[];identities=set()
-        edge_visits=0;stop_reason=None
+        edge_visits=0;stop_reason=None;excluded_count=0
         class BoundedDiscoveryComplete(Exception):pass
         def visit(start,current,path,used,visited):
-            nonlocal edge_visits,stop_reason
+            nonlocal edge_visits,stop_reason,excluded_count
             options=(closing.get((current,start),[]) if maximum_pools is None and
                      len(path)==max_hops-1 else edges[current])
             for e in options:
@@ -104,6 +123,11 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
                     identity=tuple((x["venue"],x["pool"],x["input"]) for x in new)
                     if identity in identities:continue
                     identities.add(identity)
+                    # Previously sampled cycles still count as traversed work
+                    # but cannot consume the novel-result quota.
+                    if excluded_cycle_identities is not None and identity in excluded_cycle_identities:
+                        excluded_count+=1
+                        continue
                     found.append({
                         "start_mint":start,"hops":len(new),
                         "legs":new,"venues":sorted(set(x["venue"] for x in new)),
@@ -126,6 +150,10 @@ def cycles(pools,anchors=None,max_hops=MAX_HOPS,max_cycles=MAX_CYCLES,truncate=F
             stats.update(edge_visits=edge_visits,stop_reason=stop_reason,
                                 complete=stop_reason is None,returned_cycles=len(found),
                                 venue_priority_traversal=venue_priority is not None)
+            if direction_priority is not None:
+                stats["direction_priority_traversal"]=True
+            if excluded_cycle_identities is not None:
+                stats["previously_sampled_cycles_skipped"]=excluded_count
         return found
     if per_anchor:
         def stream():

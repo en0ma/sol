@@ -1,0 +1,88 @@
+name: M5 Unresolved Parent Graph Reroute
+on:
+  push:
+    branches: ["research/m5-replacement-reroute-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-replacement-reroute.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p 'test_m5_replacement*.py' -v
+          python3 -m unittest discover -s tests -p 'test_opportunity_graph.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_economic_continuation.py' -v
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/retry
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-inputs-4
+          path: ${{ runner.temp }}/latest
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845804418
+          github-token: ${{ github.token }}
+          name: dlmm-partial-fill
+          path: ${{ runner.temp }}/replay
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-results
+          path: ${{ runner.temp }}/report
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49857589002
+          github-token: ${{ github.token }}
+          name: retained-replacement-plan
+          path: ${{ runner.temp }}/plan
+      - name: Build graph reroute queue from unresolved parents
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_replacement_reroute import build
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=build(p)
+          (p/"reroute-plan.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k not in ("attempts","window","searches")}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Unresolved graph reroute queue (not fresh capture)\n\n"+json.dumps(summary,indent=2)+"\n")
+          PY
+      - name: Reconstruct plan in independent process
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_replacement_reroute import audit
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=audit(p,json.loads((p/"reroute-plan.json").read_bytes()))
+          (p/"reroute-plan-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-reroute-plan
+          path: |
+            ${{ runner.temp }}/reroute-plan.json
+            ${{ runner.temp }}/reroute-plan-audit.json
+          if-no-files-found: error
