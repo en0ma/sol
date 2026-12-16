@@ -1,0 +1,138 @@
+name: M5 Whirlpool Fixed Fee Zero Liquidity Recovery
+on:
+  push:
+    branches: ["perf/m5-orca-zero-liquidity-*"]
+    paths:
+      - "arb/m5_orca_zero_liquidity_replay.py"
+      - "arb/pumpswap_source_fee_envelope.py"
+      - "arb/pumpswap_source_tier_selector.py"
+      - "arb/fixture_all_venue_signed_quotes.py"
+      - ".github/workflows/m5-orca-zero-liquidity-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    name: Native replay window ${{ matrix.window }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - window: 0
+            run: 49576845841
+            source: m5-economic-source-fixtures
+          - window: 1
+            run: 49647340786
+            source: m5-economic-continuation-source-1
+          - window: 2
+            run: 49647340786
+            source: m5-economic-continuation-source-2
+          - window: 3
+            run: 49647340786
+            source: m5-economic-continuation-source-3
+          - window: 4
+            run: 49647340786
+            source: m5-economic-continuation-source-4
+    env:
+      WINDOW: ${{ matrix.window }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          name: ${{ matrix.source }}
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        if: matrix.window != 0
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-${{ matrix.window }}
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reprice all retained native routes and compare original complete samples
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest tests.test_orca_zero_liquidity
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_orca_zero_liquidity_replay import replay
+          root=Path(os.environ["RUNNER_TEMP"])
+          for experiment in ("orca_zero_liquidity",):
+              result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]),experiment=experiment)
+              (root/(experiment+"-step-replay.json")).write_text(json.dumps(result,indent=2)+"\n")
+              print(json.dumps({"experiment":experiment,"window":result["window"],"attempted":len(result["rows"]),"complete":sum(r["experiment"]["complete"] for r in result["rows"])}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orca-zero-liquidity-replay-window-${{ matrix.window }}
+          path: ${{ runner.temp }}/orca_zero_liquidity-step-replay.json
+          if-no-files-found: error
+  cumulative:
+    needs: replay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: orca-zero-liquidity-replay-window-*
+          path: ${{ runner.temp }}/windows
+      - name: Require full coverage and preserve nonregression evidence
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_orca_zero_liquidity_replay import cumulative
+          root=Path(os.environ["RUNNER_TEMP"])
+          outcomes={}
+          for experiment in ("orca_zero_liquidity",):
+              windows=[json.loads((root/"windows"/f"orca-zero-liquidity-replay-window-{i}"/(experiment+"-step-replay.json")).read_bytes()) for i in range(5)]
+              outcomes[experiment]=cumulative(windows,experiment=experiment)
+          (root/"orca-zero-liquidity-cumulative.json").write_text(json.dumps(outcomes,indent=2)+"\n")
+          print(json.dumps(outcomes))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Whirlpool fixed-fee zero-liquidity recovery against promoted baseline\n\n"+json.dumps(outcomes,indent=2)+"\n")
+          if any(not r["native_nonregression"] or r["new_positive_routes"] for r in outcomes.values()):
+              raise RuntimeError("Step experiment blocked by native regression or changed positive models")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: orca-zero-liquidity-cumulative
+          path: ${{ runner.temp }}/orca-zero-liquidity-cumulative.json
+          if-no-files-found: error
