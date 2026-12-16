@@ -1,0 +1,148 @@
+name: M5 Shared Direction Fresh Source Validation
+on:
+  push:
+    branches: ["perf/m5-*"]
+    paths:
+      - "arb/m5_shared_direction_preflight.py"
+      - "arb/m5_economic_campaign.py"
+      - "arb/m5_four_to_six_source_capture.py"
+      - ".github/workflows/m5-shared-direction-fresh-source.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: m5-three-hop-inventory-feat/surfpool-ci-validation
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-shared-preflight-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-inputs-1
+          path: ${{ runner.temp }}/queue
+      - name: Capture bounded fresh experiment from original retained candidate queue
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/shared-source.log" 2>&1 < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import os,time,json
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import prepare,_write
+          from arb.m5_economic_continuation import plan_window,read_json,raw_digest
+          root=Path(os.environ["RUNNER_TEMP"]);queue=root/"queue";rpc="http://127.0.0.1:8899"
+          base=queue/"economic-source-inventory.json"
+          window=plan_window(read_json(base),read_json(queue/"previous-progress.json"),
+              base_sha256=raw_digest(base),max_routes=24)
+          assert window["start_offset"]==231 and window["stop_offset"]==255
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("fresh source validation unavailable")
+          report=prepare(rpc,root/"source",read_json(queue/"full-authenticated-pool-inventory.json"),
+              read_json(queue/"three-hop-inventory.json")["routes"],seconds=240,workers=2,
+              continuation_window=window,shared_direction_preflight=True)
+          print(json.dumps({k:report[k] for k in ("candidate_count","source_captured","unattempted_candidates",
+              "capture_elapsed_seconds","shared_direction_preflight_summary")}))
+          assert report["source_captured"]>0
+          assert report["shared_direction_preflight_summary"]["shared_reuses"]>0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shared-preflight-fresh-source
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+  independent-native:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-preflight-fresh-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-inputs-1
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reopen all fresh account manifests and compare cached and uncached native models
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import json,os,time
+          from pathlib import Path
+          from collections import Counter
+          from arb.m5_economic_campaign import validate_candidate_manifest,validate_source_inventory,verify_capture_journal,_fixture,source_size_grid,economic_size_plan,_write,SAFE
+          from arb.m5_economic_continuation import read_json,raw_digest,plan_window
+          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
+          root=Path(os.environ["RUNNER_TEMP"]);source=root/"source";queue=root/"queue"
+          inventory=read_json(source/"economic-source-inventory.json")
+          base=queue/"economic-source-inventory.json"
+          window=plan_window(read_json(base),read_json(queue/"previous-progress.json"),base_sha256=raw_digest(base),max_routes=24)
+          assert inventory["continuation_window"]==window
+          primary=read_json(queue/"three-hop-inventory.json")["routes"]
+          validate_candidate_manifest(inventory,primary)
+          captured=validate_source_inventory(inventory)
+          journal=verify_capture_journal(source,inventory)
+          assert journal["shared_direction_preflight_summary"]["shared_reuses"]>0
+          totals=Counter();rows=[];elapsed_cached=elapsed_uncached=0
+          opts={"optimize_positive":True,"native_pricing_policy":FRESH_PUMP_FLAT_NATIVE_POLICY,
+              "capacity_refinement":DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY}
+          for row in captured:
+              f=_fixture(source,row);grid=source_size_grid(f);metrics={}
+              begin=time.monotonic()
+              cached=economic_size_plan(f,grid,native_quote_metrics=metrics,**opts)
+              elapsed_cached+=time.monotonic()-begin
+              begin=time.monotonic()
+              uncached=economic_size_plan(f,grid,memoize_native_quotes=False,**opts)
+              elapsed_uncached+=time.monotonic()-begin
+              if cached!=uncached:raise ValueError("native quote cache changed source economics")
+              totals.update(metrics)
+              rows.append({"id":row["id"],"source_slot":row["source_slot"],"manifest_sha256":row["manifest_sha256"],
+                  "fixture_sha256":row["fixture_sha256"],"complete_model":any(s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" for s in cached[0]["samples"]),
+                  "native_quote_metrics":metrics})
+          result={"status":"SHARED_PREFLIGHT_FRESH_FIXTURES_AND_NATIVE_GRID_PARITY_RECHECKED",
+              "journal":journal,"captured":len(captured),"complete_models":sum(r["complete_model"] for r in rows),
+              "native_quote_metrics":dict(totals),"cached_seconds":elapsed_cached,"uncached_seconds":elapsed_uncached,
+              "rows":rows,"independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+          _write(root/"shared-preflight-fresh-audit.json",result)
+          print(json.dumps({k:v for k,v in result.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-preflight-fresh-audit
+          path: ${{ runner.temp }}/shared-preflight-fresh-audit.json
+          if-no-files-found: error

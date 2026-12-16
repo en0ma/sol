@@ -11,6 +11,10 @@ POLICY="FRESH_OFFLINE_FORK_PER_POSITIVE_V1"
 SAFE={"actionable":False,"broadcast":False,"live_execution_approved":False}
 
 
+class OfflineForkLifecycleError(RuntimeError):
+    """An ambiguous shutdown is a hard CI error, never a candidate rejection."""
+
+
 def require_offline_environment():
     if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
         raise ValueError("candidate fork requires explicit offline environment")
@@ -81,7 +85,7 @@ def fresh_candidate_fork(rpc,candidate_id,logs_directory):
             for _ in range(20):
                 if not port_open():break
                 time.sleep(.25)
-            else:raise RuntimeError("candidate offline simulator did not release RPC port")
+            else:raise OfflineForkLifecycleError("candidate offline simulator did not release RPC port")
 
 
 def audit_fork_attempt(attempt,fixture,seen):

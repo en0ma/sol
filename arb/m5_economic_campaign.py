@@ -3315,7 +3315,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             isolated_signing=False):
     import os
     from contextlib import nullcontext
-    from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,fresh_candidate_fork,audit_fork_attempt
+    from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,fresh_candidate_fork,audit_fork_attempt,OfflineForkLifecycleError
     if type(isolated_signing) is not bool or (isolated_signing and historical_baseline):
         raise ValueError("invalid isolated economic signing policy")
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
@@ -3427,6 +3427,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             _write(receipt_path,exc.packet)
             attempt.update(status="SIGNED_PREFIX_REJECTED",receipt_sha256=hashlib.sha256(
                 receipt_path.read_bytes()).hexdigest(),rejected_prefix_audit=failure)
+        except OfflineForkLifecycleError:
+            raise
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             attempt["error_class"] = type(exc).__name__
             if isolated_signing:attempt["diagnostic"]=str(exc)[:450]
