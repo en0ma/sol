@@ -22,7 +22,7 @@ _decoded_scope=ContextVar("source_native_decoded_scope",default=None)
 
 
 @contextmanager
-def fixture_decode_scope(fixture):
+def fixture_decode_scope(fixture,*,memoize_native_quotes=False,native_quote_metrics=None):
     """Reuse decoded immutable source rows only inside a single pricing grid.
 
     A scope cannot authorize another fixture. Recheck the source manifest
@@ -31,12 +31,67 @@ def fixture_decode_scope(fixture):
     downstream native adapters may modify their working dictionaries.
     No process-global or cross-audit quote cache.
     """
-    token=_decoded_scope.set({"fixture":fixture,"binding":None,"rows":None})
+    if type(memoize_native_quotes) is not bool or (native_quote_metrics is not None and
+            (not memoize_native_quotes or not isinstance(native_quote_metrics,dict) or native_quote_metrics)):
+        raise ValueError("invalid fixture native quote memoization policy")
+    scope={"fixture":fixture,"binding":None,"rows":None,"memoize_quotes":memoize_native_quotes,
+        "quote_snapshot":None,"quote_results":{},"quote_disabled":False,
+        "quote_metrics":{"lookups":0,"hits":0,"uncached_evaluations":0,"retained_complete_quotes":0}}
+    token=_decoded_scope.set(scope)
     try:
         with verified_manifest_scope(fixture):
             yield
     finally:
+        if native_quote_metrics is not None:native_quote_metrics.update(scope["quote_metrics"])
         _decoded_scope.reset(token)
+
+
+def scoped_native_quote(fixture,key,compute):
+    """Memoize only successful native amounts within one immutable fixture grid.
+
+    Full fixture structure is checked, not just the account manifest: Clock,
+    topology, optional source-native aux and directional proof metadata can
+    all influence native quote arithmetic. Independent grids get empty caches.
+    Transport/SDK errors and unsupported/blocked quotes never enter the cache.
+    """
+    scope=_decoded_scope.get()
+    if (scope is None or scope["fixture"] is not fixture or not scope["memoize_quotes"]
+            or scope["quote_disabled"]):
+        return compute()
+    from arb.source_snapshot_manifest import _plain_json,_same_json
+    verify(fixture)
+    original=scope["quote_snapshot"]
+    if original is None:
+        if not _plain_json(fixture):
+            scope["quote_disabled"]=True
+            return compute()
+        original=scope["quote_snapshot"]=deepcopy(fixture)
+    elif not _same_json(fixture,original):
+        raise ValueError("native quote fixture changed within pricing grid")
+    metrics=scope["quote_metrics"];metrics["lookups"]+=1
+    cache=scope["quote_results"]
+    if key in cache:
+        metrics["hits"]+=1
+        return deepcopy(cache[key])
+    result=compute();metrics["uncached_evaluations"]+=1
+    if not _same_json(fixture,original):
+        raise ValueError("native quote mutated source fixture within pricing grid")
+    if not isinstance(result,dict) or any(result.get(k) is not False for k in SAFE):
+        return result
+    status=result.get("quote_status")
+    output=result.get("predicted_output_base_units")
+    envelope=result.get("native_fee_envelope") or {}
+    effective=envelope.get("source_derived_dynamic_fee_quote") or {}
+    # Only known deterministic native complete outputs: do not memoize a
+    # missing runtime, an SDK rejection, an unknown fee envelope, or a failure.
+    valid=((status=="SOURCE_BOUND_INDICATIVE" and type(output) is int and output>0)
+           or (status=="NATIVE_QUOTE_SOURCE_DERIVED_NOT_EXACT"
+               and effective.get("status")=="SOURCE_VOLATILITY_DYNAMIC_FEE_MODELED"
+               and type(effective.get("amount_out")) is int and effective["amount_out"]>0))
+    if valid and len(cache)<512:
+        cache[key]=deepcopy(result)
+        metrics["retained_complete_quotes"]+=1
+    return result
 
 
 def extract_pool_states(fixture):

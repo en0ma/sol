@@ -31,6 +31,21 @@ def orca_directional_coverage(native):
 
 def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
               clmm_fee_on_input=True,pricing_clock_slot=None):
+    from arb.fixture_quote_execution_pipeline import scoped_native_quote
+    def compute():
+        return _quote_leg_uncached(fixture,leg_index=leg_index,amount_in=amount_in,
+            observed_unix=observed_unix,clmm_fee_on_input=clmm_fee_on_input,
+            pricing_clock_slot=pricing_clock_slot)
+    # Preserve ordinary argument validation on malformed/noncanonical inputs.
+    if (type(leg_index) is not int or type(amount_in) is not int
+            or type(observed_unix) is not int or type(clmm_fee_on_input) is not bool
+            or (pricing_clock_slot is not None and type(pricing_clock_slot) is not int)):
+        return compute()
+    return scoped_native_quote(fixture,(leg_index,amount_in,observed_unix,clmm_fee_on_input,pricing_clock_slot),compute)
+
+
+def _quote_leg_uncached(fixture,*,leg_index,amount_in,observed_unix,
+              clmm_fee_on_input=True,pricing_clock_slot=None):
     if type(clmm_fee_on_input)is not bool:
         raise ValueError("CLMM source fee mode must be explicit")
     if type(leg_index)is not int or not 0<=leg_index<6 or type(amount_in)is not int or not 0<amount_in<2**64:

@@ -59,9 +59,13 @@ def bind_recovery_positive_models(source_dir,results_dir,evidence_dir,terminal_p
         priced=next(r for r in report["pricing_rows"] if r["id"]==rid)
         fixture=_fixture(root,original)
         grid=source_size_grid(fixture)
-        plan,refinement=economic_size_plan(fixture,grid,optimize_positive=True,
-            native_pricing_policy=report.get("native_pricing_policy"),
-            capacity_refinement=report["capacity_refinement_policy"])
+        options={"optimize_positive":True,"native_pricing_policy":report.get("native_pricing_policy"),
+            "capacity_refinement":report["capacity_refinement_policy"]}
+        metrics={}
+        plan,refinement=economic_size_plan(fixture,grid,native_quote_metrics=metrics,**options)
+        uncached=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
+        if uncached!=(plan,refinement):
+            raise ValueError("recovery source native grid memoization changed pricing results")
         if (grid!=priced["size_grid"] or plan!=priced["size_plan"] or refinement!=priced.get("size_refinement")
                 or any(attempt.get(k)!=v for k,v in candidate.items())):
             raise ValueError("recovery original native size plan differs")

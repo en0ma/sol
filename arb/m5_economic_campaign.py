@@ -352,13 +352,14 @@ def economic_refinement_phases(policy):
 
 
 def economic_size_plan(fixture,grid,*,optimize_positive=False,native_pricing_policy=None,
-                       capacity_refinement=False):
-    """Reuse only decoded source rows; all amounts still use native models."""
+                       capacity_refinement=False,memoize_native_quotes=True,native_quote_metrics=None):
+    """Reuse immutable native results inside one grid, never across source fixtures."""
     if type(optimize_positive) is not bool:
         raise ValueError("explicit economic refinement policies required")
     economic_refinement_phases(capacity_refinement)
     from arb.fixture_quote_execution_pipeline import fixture_decode_scope
-    with fixture_decode_scope(fixture):
+    with fixture_decode_scope(fixture,memoize_native_quotes=memoize_native_quotes,
+                              native_quote_metrics=native_quote_metrics):
         return _economic_size_plan(fixture,grid,optimize_positive=optimize_positive,
             native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement)
 

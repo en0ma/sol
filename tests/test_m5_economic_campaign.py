@@ -1343,3 +1343,46 @@ class RetainedPositiveBaselineTests(unittest.TestCase):
         self.assertEqual(len(retained_positive_baseline(DEC15_RUN)["digests"]),4)
         for invalid in (True,"49576845841",1):
             with self.assertRaises(ValueError):retained_positive_baseline(invalid)
+
+
+class NativeQuoteGridMemoizationTests(unittest.TestCase):
+    def test_complete_native_quote_memoization_is_scoped_and_mutation_safe(self):
+        from arb.fixture_quote_execution_pipeline import fixture_decode_scope,scoped_native_quote
+        from arb.source_snapshot_manifest import digest
+        from arb.m5_economic_campaign import SAFE
+        fixture={"state_account_addresses":["p"],"state_account_count":1,
+            "state_accounts_observed_slot":42,"accounts":{"p":{"data":["abc","base64"]}},
+            "leg_evidence_by_index":[{"pool":"p","auxiliary":{"tick_arrays":["a"]}}],**SAFE}
+        fixture["state_account_manifest_sha256"]=digest(fixture["accounts"],["p"],42)
+        calls=[];metrics={}
+        def quote():
+            calls.append(1)
+            return {"quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":7,
+                "detail":{"native":True},**SAFE}
+        key=(0,10,500,True,42)
+        with fixture_decode_scope(fixture,memoize_native_quotes=True,native_quote_metrics=metrics):
+            first=scoped_native_quote(fixture,key,quote)
+            first["detail"]["native"]=False
+            self.assertTrue(scoped_native_quote(fixture,key,quote)["detail"]["native"])
+            self.assertEqual(len(calls),1)
+            fixture["leg_evidence_by_index"][0]["auxiliary"]["tick_arrays"].append("b")
+            with self.assertRaisesRegex(ValueError,"fixture changed"):
+                scoped_native_quote(fixture,key,quote)
+        self.assertEqual(metrics["hits"],1)
+        with fixture_decode_scope(fixture,memoize_native_quotes=True):
+            scoped_native_quote(fixture,key,quote)
+        self.assertEqual(len(calls),2)
+
+    def test_incomplete_quotes_do_not_poison_followup(self):
+        from arb.fixture_quote_execution_pipeline import fixture_decode_scope,scoped_native_quote
+        from arb.source_snapshot_manifest import digest
+        from arb.m5_economic_campaign import SAFE
+        fixture={"state_account_addresses":["p"],"state_account_count":1,
+            "state_accounts_observed_slot":42,"accounts":{"p":{"data":["abc","base64"]}},**SAFE}
+        fixture["state_account_manifest_sha256"]=digest(fixture["accounts"],["p"],42)
+        values=iter([{"quote_status":"NATIVE_QUOTE_BLOCKED",**SAFE},
+            {"quote_status":"SOURCE_BOUND_INDICATIVE","predicted_output_base_units":3,**SAFE}])
+        with fixture_decode_scope(fixture,memoize_native_quotes=True):
+            self.assertEqual(scoped_native_quote(fixture,(0,),lambda:next(values))["quote_status"],"NATIVE_QUOTE_BLOCKED")
+            self.assertEqual(scoped_native_quote(fixture,(0,),lambda:next(values))["predicted_output_base_units"],3)
+            self.assertEqual(scoped_native_quote(fixture,(0,),lambda:self.fail("cache miss"))["predicted_output_base_units"],3)
