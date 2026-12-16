@@ -27,6 +27,38 @@ def row(rid, mint, net, *, amount=BASE):
 
 class EconomicCampaignTests(unittest.TestCase):
 
+    def test_explicit_dlmm_bin_policy_scopes_offline_and_resets(self):
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import offline
+        from arb.meteora_dlmm_bin_quote import active_dlmm_bin_policy,SDK_ZERO_OUTPUT_STEP_POLICY,sdk_zero_output_step_scope
+        with patch("arb.m5_economic_campaign._offline",side_effect=lambda *a,**kw:active_dlmm_bin_policy()):
+            self.assertEqual(offline("unused","unused",dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY),SDK_ZERO_OUTPUT_STEP_POLICY)
+            self.assertIsNone(active_dlmm_bin_policy())
+            with sdk_zero_output_step_scope():
+                self.assertIsNone(offline("unused","unused"))
+                self.assertEqual(active_dlmm_bin_policy(),SDK_ZERO_OUTPUT_STEP_POLICY)
+            with self.assertRaises(ValueError):
+                offline("unused","unused",historical_baseline=True,dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY)
+            with self.assertRaises(ValueError):
+                offline("unused","unused",dlmm_bin_policy="unknown")
+
+    def test_dlmm_audit_policy_comes_from_persisted_report(self):
+        import tempfile,json
+        from pathlib import Path
+        from unittest.mock import patch
+        from arb.m5_economic_campaign import audit_economic_campaign
+        from arb.meteora_dlmm_bin_quote import active_dlmm_bin_policy,SDK_ZERO_OUTPUT_STEP_POLICY
+        with tempfile.TemporaryDirectory() as temp:
+            p=Path(temp)/"economic-offline-report.json"
+            p.write_text(json.dumps({"dlmm_bin_policy":SDK_ZERO_OUTPUT_STEP_POLICY}))
+            with patch("arb.m5_economic_campaign._audit_economic_campaign",side_effect=lambda *a,**kw:active_dlmm_bin_policy()):
+                self.assertEqual(audit_economic_campaign(temp,primary_rows=[]),SDK_ZERO_OUTPUT_STEP_POLICY)
+                self.assertIsNone(active_dlmm_bin_policy())
+                p.write_text(json.dumps({"dlmm_bin_policy":"unrecognized"}))
+                with self.assertRaises(ValueError):
+                    audit_economic_campaign(temp,primary_rows=[])
+
+
     def test_dlmm_capacity_policy_cannot_be_enabled_on_historical_campaign(self):
         from arb.m5_economic_campaign import offline
         with self.assertRaises(ValueError):

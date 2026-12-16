@@ -3334,7 +3334,21 @@ def price_captured_route(fixture,original,*,optimize_positive=True,native_pricin
 
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
             historical_baseline=False,native_pricing_policy=None,capacity_refinement=False,
-            isolated_signing=False):
+            isolated_signing=False,dlmm_bin_policy=None):
+    """Select explicit native bin arithmetic for the whole pricing/signing lifecycle."""
+    from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY,sdk_zero_output_step_scope
+    if dlmm_bin_policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) or (historical_baseline and dlmm_bin_policy is not None):
+        raise ValueError("invalid campaign DLMM bin policy")
+    with sdk_zero_output_step_scope(dlmm_bin_policy is not None):
+        return _offline(rpc,directory,pricing_seconds=pricing_seconds,signing_seconds=signing_seconds,
+            primary_rows=primary_rows,historical_baseline=historical_baseline,
+            native_pricing_policy=native_pricing_policy,capacity_refinement=capacity_refinement,
+            isolated_signing=isolated_signing,dlmm_bin_policy=dlmm_bin_policy)
+
+
+def _offline(rpc, directory, *, pricing_seconds, signing_seconds, primary_rows,
+            historical_baseline,native_pricing_policy,capacity_refinement,
+            isolated_signing,dlmm_bin_policy):
     import os
     from contextlib import nullcontext
     from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,fresh_candidate_fork,audit_fork_attempt,OfflineForkLifecycleError
@@ -3394,6 +3408,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             from arb.m5_source_indicative_route_chain import DLMM_CAPACITY_REFINEMENT_POLICY
             report["capacity_refinement_policy"]=(DLMM_CAPACITY_REFINEMENT_POLICY
                 if capacity_refinement is True else capacity_refinement)
+    if dlmm_bin_policy is not None:
+        report["dlmm_bin_policy"]=dlmm_bin_policy
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
     if isolated_signing:report["signing_fork_policy"]=ISOLATED_SIGNING_POLICY
     if historical is not None:
@@ -3503,6 +3519,20 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
 
 def audit_economic_campaign(directory, *, primary_rows, results_directory=None,audit_seconds=1800,
                             historical_baseline=False):
+    from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY,sdk_zero_output_step_scope
+    results=Path(results_directory) if results_directory is not None else Path(directory)
+    report=json.loads((results/"economic-offline-report.json").read_bytes())
+    dlmm_bin_policy=report.get("dlmm_bin_policy")
+    if dlmm_bin_policy not in (None,SDK_ZERO_OUTPUT_STEP_POLICY) or (historical_baseline and dlmm_bin_policy is not None):
+        raise ValueError("invalid audited DLMM bin policy")
+    with sdk_zero_output_step_scope(dlmm_bin_policy is not None):
+        return _audit_economic_campaign(directory,primary_rows=primary_rows,
+            results_directory=results_directory,audit_seconds=audit_seconds,
+            historical_baseline=historical_baseline,dlmm_bin_policy=dlmm_bin_policy)
+
+
+def _audit_economic_campaign(directory, *, primary_rows, results_directory,audit_seconds,
+                            historical_baseline,dlmm_bin_policy):
     """Independent artifact recheck; no signer, network or simulator is used.
 
     Authenticate retained source identities, independently recompute every
@@ -3522,8 +3552,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     report_raw=(results/"economic-offline-report.json").read_bytes()
     historical=historical_source_identity(source_raw,primary_rows,historical_baseline)
     source=json.loads(source_raw); report=json.loads(report_raw)
-    if report.get("historical_source_identity")!=historical:
-        raise ValueError("economic replay historical source identity differs")
+    if report.get("historical_source_identity")!=historical or report.get("dlmm_bin_policy")!=dlmm_bin_policy:
+        raise ValueError("economic replay historical source or DLMM arithmetic identity differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,primary_rows)
     capture_journal=verify_capture_journal(root,source)
@@ -3757,6 +3787,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         if report.get("extended_native_parity")!=summary:
             raise ValueError("expanded native signed parity summary differs")
         result["extended_native_parity"]=summary
+    if dlmm_bin_policy is not None:
+        result["dlmm_bin_policy"]=dlmm_bin_policy
     if capacity_refinement:
         result["capacity_refinement_policy"]=capacity_policy
     if historical is not None:

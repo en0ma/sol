@@ -235,6 +235,7 @@ def audited_attempt_rows(source,report,audit,*,global_rows,source_sha256,report_
     if (report.get("source_inventory_sha256")!=source_sha256
             or audit.get("source_inventory_sha256")!=source_sha256
             or audit.get("offline_report_sha256")!=report_sha256
+            or report.get("dlmm_bin_policy")!=audit.get("dlmm_bin_policy")
             or report.get("candidate_inventory_sha256")!=source["candidate_inventory_sha256"]
             or audit.get("candidate_inventory_sha256")!=source["candidate_inventory_sha256"]
             or report.get("primary_exclusion_rechecked") is not True

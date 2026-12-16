@@ -41,7 +41,9 @@ def quote_leg(fixture,*,leg_index,amount_in,observed_unix,
             or type(observed_unix) is not int or type(clmm_fee_on_input) is not bool
             or (pricing_clock_slot is not None and type(pricing_clock_slot) is not int)):
         return compute()
-    return scoped_native_quote(fixture,(leg_index,amount_in,observed_unix,clmm_fee_on_input,pricing_clock_slot),compute)
+    from arb.meteora_dlmm_bin_quote import active_dlmm_bin_policy
+    return scoped_native_quote(fixture,(leg_index,amount_in,observed_unix,clmm_fee_on_input,pricing_clock_slot,
+        active_dlmm_bin_policy()),compute)
 
 
 def _quote_leg_uncached(fixture,*,leg_index,amount_in,observed_unix,

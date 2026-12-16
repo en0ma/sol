@@ -11,15 +11,21 @@ DEN=1000000000
 SDK_ZERO_OUTPUT_STEP_POLICY="DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
 _zero_output_steps=ContextVar("dlmm_sdk_zero_output_steps",default=False)
 
+def active_dlmm_bin_policy():
+    return SDK_ZERO_OUTPUT_STEP_POLICY if _zero_output_steps.get() else None
+
+
 @contextmanager
-def sdk_zero_output_step_scope():
+def sdk_zero_output_step_scope(enabled=True):
     """Experimental native replay only; historical model defaults are unchanged.
 
     MeteoraAg/dlmm-sdk 1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1,
     commons/src/quote.rs quote_exact_in accumulates every positive consumed
     input, even when the individual bin yields zero net output.
     """
-    token=_zero_output_steps.set(True)
+    if type(enabled) is not bool:
+        raise ValueError("explicit DLMM bin arithmetic scope required")
+    token=_zero_output_steps.set(enabled)
     try:
         yield
     finally:

@@ -2,6 +2,10 @@ name: M5 Retained 842 Unpriced Native Route Recovery
 on:
   push:
     branches: ["perf/m5-unpriced-recovery-*"]
+    paths:
+      - "arb/m5_retained_unpriced_recovery.py"
+      - "arb/meteora_dlmm_bin_quote.py"
+      - ".github/workflows/m5-retained-unpriced-recovery.yml"
   workflow_dispatch:
 permissions:
   contents: read
