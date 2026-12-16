@@ -180,7 +180,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
     and gaps in the array traversal fail closed. No on-chain validation is
     implied by providing a callback, and the result is never executable.
     """
-    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts
+    from arb.whirlpool_ticks import ARRAY_TICKS,start_tick,MAX_TICK,canonical_swap_array_starts,valid_quote_array_status
     if type(canonical_sequence) is not bool:
         raise ValueError("explicit Whirlpool quote array policy required")
     if sqrt_price_at_tick is None:
@@ -214,7 +214,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
     first_gap = None
     while covered < len(indexed):
         entry = indexed.get(start)
-        if entry is None or entry.get("status") not in ("FIXED_VALID","DYNAMIC_VALID"):
+        if entry is None or not valid_quote_array_status(entry):
             if covered == 0:
                 raise ValueError("missing or unsupported tick array")
             first_gap = start
@@ -272,7 +272,7 @@ def quote_from_decoded_arrays(state, mint_in, amount_in, arrays, sqrt_price_at_t
         # edge only as a STOP boundary, never as a liquidity event. Larger
         # trades must fail closed rather than crossing a fabricated tick.
         current_array=indexed.get(first)
-        if current_array is None or current_array.get("status") not in ("FIXED_VALID","DYNAMIC_VALID"):
+        if current_array is None or not valid_quote_array_status(current_array):
             raise ValueError("missing authenticated current tick array")
         edge=(first if down else first+span-spacing)
         if canonical_sequence:
