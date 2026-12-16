@@ -167,8 +167,10 @@ def dynamic_fee_rate_by_bin(raw, *, bin_step, observed_unix, active_bin_id,
     observed local slot and explicit swap direction only. Swap fee collection
     mode and SPL token transfer extensions remain separately gated.
     """
+    from arb.meteora_dlmm_bitmap_path import MAX_BITMAP_BINS
+    maximum_bins=MAX_BITMAP_BINS if authenticate_bitmap_gaps is True else 560
     if (type(active_bin_id)is not int or type(swap_x_for_y)is not bool
-            or not isinstance(visited_bin_ids,list) or not 1<=len(visited_bin_ids)<=560
+            or not isinstance(visited_bin_ids,list) or not 1<=len(visited_bin_ids)<=maximum_bins
             or type(authenticate_bitmap_gaps) is not bool
             or (not authenticate_bitmap_gaps and visited_bin_ids[0]!=active_bin_id)
             or any(type(i)is not int for i in visited_bin_ids)

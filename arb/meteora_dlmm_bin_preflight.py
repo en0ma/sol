@@ -202,7 +202,8 @@ def initialized_bitmap_path(pool,accounts,*,input_is_x,max_arrays=8):
     Absent extension is unknown external coverage, never an all-zero bitmap.
     The existing eight-array instruction budget remains unchanged.
     """
-    if type(input_is_x) is not bool or type(max_arrays) is not int or not 1<=max_arrays<=8:
+    from arb.meteora_dlmm_bitmap_path import valid_bitmap_budget,EXTENDED_BITMAP_ARRAY_BUDGET,EXTENDED_BITMAP_POLICY
+    if type(input_is_x) is not bool or not valid_bitmap_budget(max_arrays):
         raise ValueError("invalid DLMM bitmap path budget")
     raw=_source_account_bytes(accounts.get(pool),"bitmap pool")
     state=decode(raw)
@@ -223,7 +224,8 @@ def initialized_bitmap_path(pool,accounts,*,input_is_x,max_arrays=8):
             "input_is_x":input_is_x,"max_arrays_checked":max_arrays,
             "initialized_indexes":indexes,"bitmap_coverage":coverage,
             "bitmap_extension_address":address if ext_raw is not None else None,
-            "stop_reason":stop}
+            "stop_reason":stop,
+            **({"extended_bitmap_policy":EXTENDED_BITMAP_POLICY} if max_arrays==EXTENDED_BITMAP_ARRAY_BUDGET else {})}
 
 
 def _authenticated_bitmap_array(pool,index,address,account):
@@ -360,7 +362,11 @@ def audit_initialized_bitmap_instruction(fixture,*,leg_index,ordered_metas,
     source=aux.get("directional_bin_source")
     if not isinstance(source,dict) or source.get("mode")!=BITMAP_PATH_MODE:
         raise ValueError("DLMM initialized bitmap path required")
-    if source.get("max_arrays_checked")!=8:
+    from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_ARRAY_BUDGET,EXTENDED_BITMAP_POLICY
+    budget=source.get("max_arrays_checked")
+    if (budget not in (8,EXTENDED_BITMAP_ARRAY_BUDGET)
+            or (budget==EXTENDED_BITMAP_ARRAY_BUDGET and source.get("extended_bitmap_policy")!=EXTENDED_BITMAP_POLICY)
+            or (budget==8 and source.get("extended_bitmap_policy") is not None)):
         raise ValueError("DLMM signed bitmap audit array budget mismatch")
     accounts=fixture["accounts"]
     verify_initialized_bitmap_snapshot(pool,source,accounts)
@@ -404,6 +410,7 @@ def audit_initialized_bitmap_instruction(fixture,*,leg_index,ordered_metas,
             "oracle_instruction_position":8,"oracle_preflight_batched_with_arrays":True,
             "preflight_rpc_origin_independently_attested":False}
             if "batched_oracle_observation" in source else {}),
+        **({"extended_bitmap_policy":EXTENDED_BITMAP_POLICY,"max_arrays_checked":budget} if budget==EXTENDED_BITMAP_ARRAY_BUDGET else {}),
         "ordered_meta_count":len(expected),"source_account_binding_verified":True,
         "protocol_exact_verified":False,"net_profit_verified":False,
         "actionable":False,"broadcast":False,"live_execution_approved":False}

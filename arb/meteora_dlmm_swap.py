@@ -28,7 +28,11 @@ def build_swap(pool,state,authority,user_input,user_output,oracle,
     if len({state["token_x_mint"],state["token_y_mint"],state["reserve_x"],state["reserve_y"]})!=4:
         raise ValueError("DLMM pool mint or reserve duplicates")
     directional=state.get("directional_bin_source")
-    max_count=8 if directional is not None else 3
+    from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_ARRAY_BUDGET,EXTENDED_BITMAP_POLICY
+    extended=(isinstance(directional,dict) and directional.get("mode")==BITMAP_PATH_MODE
+        and directional.get("extended_bitmap_policy")==EXTENDED_BITMAP_POLICY
+        and directional.get("max_arrays_checked")==EXTENDED_BITMAP_ARRAY_BUDGET)
+    max_count=EXTENDED_BITMAP_ARRAY_BUDGET if extended else 8 if directional is not None else 3
     if (not isinstance(bin_arrays,(tuple,list)) or
             not 1<=len(bin_arrays)<=max_count):
         raise ValueError("one to eight authenticated directional DLMM bin arrays required")
@@ -58,7 +62,7 @@ def build_swap(pool,state,authority,user_input,user_output,oracle,
                 directional.get("active_bin_array_index")!=active_index or
                 directional.get("input_is_x") is not input_is_x or
                 directional.get("bin_arrays")!=list(bin_arrays) or
-                directional.get("max_arrays_checked")!=8):
+                directional.get("max_arrays_checked")!=(EXTENDED_BITMAP_ARRAY_BUDGET if extended else 8)):
             raise ValueError("unbound directional DLMM source evidence")
         # The bitmap can legitimately skip absent neighboring bin-array PDAs.
         # Only already-captured, owner-authenticated accounts may be included;

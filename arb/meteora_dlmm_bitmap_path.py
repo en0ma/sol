@@ -5,6 +5,16 @@ This module selects initialized array indexes, not executable liquidity.
 """
 
 
+DEFAULT_BITMAP_ARRAY_BUDGET=8
+EXTENDED_BITMAP_ARRAY_BUDGET=12
+MAX_BITMAP_BINS=70*EXTENDED_BITMAP_ARRAY_BUDGET
+EXTENDED_BITMAP_POLICY="DLMM_AUTHENTICATED_TWELVE_ARRAY_FRESH_CAPTURE_V1"
+
+
+def valid_bitmap_budget(value):
+    return type(value) is int and (1<=value<=DEFAULT_BITMAP_ARRAY_BUDGET or value==EXTENDED_BITMAP_ARRAY_BUDGET)
+
+
 def select_initialized_indexes(internal, positive, negative, *, active_index,
                                input_is_x, max_arrays=8):
     if (type(internal) is not int or not 0 <= internal < (1 << 1024)
@@ -12,7 +22,7 @@ def select_initialized_indexes(internal, positive, negative, *, active_index,
             or any(type(mask) is not int or not 0 <= mask < (1 << 6144)
                    for mask in (positive, negative) if mask is not None)
             or type(active_index) is not int or type(input_is_x) is not bool
-            or type(max_arrays) is not int or not 1 <= max_arrays <= 8):
+            or not valid_bitmap_budget(max_arrays)):
         raise ValueError("invalid DLMM bitmap path inputs")
     low, high = (-6656, 6655) if positive is not None else (-512, 511)
     if not low <= active_index <= high:

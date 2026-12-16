@@ -17,7 +17,8 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
                        maximum_arrays=None):
     if type(amount_in)is not int or not 0<amount_in<2**64:
         raise ValueError("positive DLMM integer input required")
-    if maximum_arrays is not None and (type(maximum_arrays)is not int or not 1<=maximum_arrays<=8):
+    from arb.meteora_dlmm_bitmap_path import valid_bitmap_budget,EXTENDED_BITMAP_ARRAY_BUDGET,EXTENDED_BITMAP_POLICY
+    if maximum_arrays is not None and not valid_bitmap_budget(maximum_arrays):
         raise ValueError("bounded DLMM array traversal required")
     rows=extract_pool_states(fixture)
     row=next((x for x in rows if x["venue"]=="meteora_dlmm"
@@ -42,7 +43,12 @@ def quote_fee_envelope(fixture, *, pool, mint_in, amount_in, observed_unix,
                 extension_evidence=aux["bitmap_extension_source"]
                 if aux.get("directional_bin_source") is not None:
                     directional_proof=aux
-    maximum_arrays=maximum_arrays if maximum_arrays is not None else (8 if directional_proof else 3)
+    claim=(directional_proof or {}).get("directional_bin_source",{})
+    extended=claim.get("extended_bitmap_policy")==EXTENDED_BITMAP_POLICY
+    maximum_arrays=maximum_arrays if maximum_arrays is not None else (
+        EXTENDED_BITMAP_ARRAY_BUDGET if extended else 8 if directional_proof else 3)
+    if maximum_arrays>8 and not extended:
+        raise ValueError("extended DLMM quote requires explicit captured path")
     if maximum_arrays>3 and directional_proof is None:
         raise ValueError("extended DLMM traversal requires contextual bitmap coverage")
     active=state["active_id"]

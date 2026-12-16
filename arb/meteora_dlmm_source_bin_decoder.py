@@ -116,7 +116,7 @@ def bitmap_initialized(raw,index,*,extension_raw=None):
     return bool((int.from_bytes(extension_raw[offset:offset+768],"little")>>bit)&1)
 
 
-def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays=8):
+def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays=None):
     """Walk only source-captured initialized arrays with proven empty gaps.
 
     At most eight source window positions, never synthesize bins or skip a
@@ -126,11 +126,14 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
     from arb.source_snapshot_manifest import verify
     from arb.meteora_dlmm_bin_preflight import (active_bin_array_index,
         verify_directional_bin_snapshot,verified_bitmap_extension_address)
+    from arb.meteora_dlmm_bitmap_path import valid_bitmap_budget,EXTENDED_BITMAP_ARRAY_BUDGET,EXTENDED_BITMAP_POLICY
     verify(fixture)
+    if maximum_arrays is None:
+        claim=proof.get("directional_bin_source",{}) if isinstance(proof,dict) else {}
+        maximum_arrays=EXTENDED_BITMAP_ARRAY_BUDGET if claim.get("extended_bitmap_policy")==EXTENDED_BITMAP_POLICY else 8
     if (any(fixture.get(k) is not False for k in SAFE)
             or pool not in fixture["state_account_addresses"]
-            or type(x_to_y) is not bool or type(maximum_arrays) is not int
-            or not 1<=maximum_arrays<=8 or not isinstance(proof,dict)
+            or type(x_to_y) is not bool or not valid_bitmap_budget(maximum_arrays) or not isinstance(proof,dict)
             or proof.get("bitmap_extension_source") is None):
         raise ValueError("bound DLMM bitmap directional fixture required")
     source=proof.get("directional_bin_source")
@@ -138,6 +141,9 @@ def bitmap_directional_bins(fixture,*,pool,active_id,x_to_y,proof,maximum_arrays
     if (not isinstance(source,dict) or source.get("active_bin_array_index")!=center
             or source.get("input_is_x") is not x_to_y):
         raise ValueError("DLMM bitmap source direction mismatch")
+    if maximum_arrays>8 and (source.get("extended_bitmap_policy")!=EXTENDED_BITMAP_POLICY
+            or source.get("max_arrays_checked")!=EXTENDED_BITMAP_ARRAY_BUDGET):
+        raise ValueError("extended DLMM pricing requires authenticated extended capture")
     accounts=fixture["accounts"]
     verify_directional_bin_snapshot(pool,source,accounts)
     extension=verified_bitmap_extension_address(pool,proof,fixture)
@@ -216,7 +222,7 @@ def bitmap_gap_fee_options(fixture,pool,bins,active_id,skipped):
     gaps require a second bitmap authentication inside the fee decoder, not
     just a caller-provided list of purported clear arrays.
     """
-    if not bins or (bins[0]["bin_id"]==active_id and len(skipped)<=7):
+    if not bins or (bins[0]["bin_id"]==active_id and len(skipped)<=7 and len(bins)<=560):
         return {}
     from arb.meteora_dlmm_bin_preflight import BITMAP_PATH_MODE,verified_bitmap_extension_address
     matches=[p for p in fixture["leg_evidence_by_index"] if p.get("pool")==pool
@@ -321,8 +327,9 @@ def directional_mm_capacity(bins, *, x_to_y, limit_order_support):
     Stop before matching limit orders, even when the bin also holds MM funds.
     No price or liquidity is inferred for missing arrays.
     """
+    from arb.meteora_dlmm_bitmap_path import MAX_BITMAP_BINS
     if (type(x_to_y) is not bool or type(limit_order_support) is not bool
-            or not isinstance(bins,list) or len(bins)>560):
+            or not isinstance(bins,list) or len(bins)>MAX_BITMAP_BINS):
         raise ValueError("invalid DLMM directional capacity inventory")
     q=1<<64
     prefix=[]; capacity=0; output=0; funded=0; prior=None
@@ -645,7 +652,8 @@ def order_aware_capacity_boundaries(bins,rates,*,x_to_y,fee_on_input,bin_step,bi
     """
     from arb.meteora_dlmm_bin_quote import Q,DEN,matching_order_layers,source_bin_price_from_id
     from arb.meteora_dlmm_source_fee_decoder import MAX_FEE_NUMERATOR
-    if (not isinstance(bins,list) or not 1<=len(bins)<=560
+    from arb.meteora_dlmm_bitmap_path import MAX_BITMAP_BINS
+    if (not isinstance(bins,list) or not 1<=len(bins)<=MAX_BITMAP_BINS
             or not isinstance(rates,list) or len(rates)!=len(bins)
             or type(x_to_y) is not bool or type(fee_on_input) is not bool
             or type(bin_step) is not int or not 0<bin_step<10000
