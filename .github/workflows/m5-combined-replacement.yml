@@ -38,12 +38,19 @@ jobs:
           github-token: ${{ github.token }}
           name: retained-reroute-plan
           path: ${{ runner.temp }}/bound/reroute
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-candidate-queue
+          path: ${{ runner.temp }}/bound/current
       - name: Validate immutable replacement plan before source capture
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 -m unittest discover -s tests -p 'test_m5_replacement*.py' -v
           python3 -m unittest discover -s tests -p 'test_m5_combined_replacement.py' -v
           python3 -m unittest discover -s tests -p 'test_m5_fee_path_portfolio.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_replacement_refresh.py' -v
           python3 - <<'PY'
           import json,os
           from pathlib import Path
@@ -55,6 +62,17 @@ jobs:
           print(json.dumps({**{k:v for k,v in plan.items() if k not in ("mapping","window","unresolved_parents")},
               "plan_sha256":canonical_digest(plan),"unresolved_parent_count":len(plan["unresolved_parents"])}))
           PY
+      - name: Bind refreshed primary topology hints without changing the replacement queue
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_replacement_refresh import bind_refreshed
+          p=Path(os.environ["RUNNER_TEMP"])/"bound"
+          _,report=bind_refreshed(p)
+          (p/"refreshed-topology.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in report.items() if k!="rows"}))
+          PY
       - name: Reconstruct combined plan in separate process
         run: |
           python3 - <<'PY'
@@ -63,7 +81,8 @@ jobs:
           from arb.m5_combined_replacement import bind_plan
           from arb.m5_economic_continuation import canonical_digest
           p=Path(os.environ["RUNNER_TEMP"])/"bound"
-          rebuilt=bind_plan(p)[0]
+          from arb.m5_replacement_refresh import require_refreshed
+          rebuilt=require_refreshed(p)[0]
           if rebuilt!=json.loads((p/"combined-plan.json").read_bytes()):
               raise ValueError("combined independent reconstruction differs")
           print(json.dumps({"plan_sha256":canonical_digest(rebuilt),"candidate_count":len(rebuilt["mapping"]),
@@ -106,7 +125,8 @@ jobs:
           from arb.m5_replacement_capture import terminal_packets,ACTIVE_PRIMARY_RUN
           from arb.m5_combined_replacement import bind_plan
           p=Path(os.environ["RUNNER_TEMP"])
-          bind_plan(p/"bound")
+          from arb.m5_replacement_refresh import require_refreshed
+          require_refreshed(p/"bound")
           terminal=json.loads((p/"active/economic-queue-terminal-coverage.json").read_bytes())
           terminal_packets(terminal)
           print({"previous_primary_attempted":terminal["attempted_candidates"],"previous_primary_unattempted":terminal["unattempted_candidates"]})
@@ -154,7 +174,8 @@ jobs:
                   break
               except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
           else:raise RuntimeError("fresh source fork unavailable")
-          plan,readiness,primary,_=bind_plan(p/"bound")
+          from arb.m5_replacement_refresh import require_refreshed
+          plan,readiness,primary,_=require_refreshed(p/"bound")
           report=prepare(rpc,p/"source",readiness,primary,seconds=7200,workers=2,
               continuation_window=plan["window"],shared_direction_preflight=True,
               extended_dlmm_capture=False,fee_path_portfolio=True)
