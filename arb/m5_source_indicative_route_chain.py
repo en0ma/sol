@@ -1009,6 +1009,21 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
                 # and activation remain the pinned SDK's responsibility.
                 boundary_candidates.extend(n for n in (edge-1,edge,edge//2,edge//4,edge+1)
                     if 0<n<=leg_upper)
+        if range_only and venue=="meteora_damm_v2":
+            from arb.meteora_damm_v2_native_quote import active_damm_partial_target_policy,partial_capacity_exact_targets
+            if active_damm_partial_target_policy() is not None:
+                # The native SDK computes the actual consumed gross input,
+                # including the source fee scheduler. The returned output
+                # is never chained: only exact rechecked sizes are targets.
+                try:
+                    partial=partial_capacity_exact_targets(fixture["accounts"][pools[i]],
+                        mint_in=mints[i],amount_in=min(leg_upper,high),
+                        fork_unix_timestamp=unix,fork_clock_slot=clock_slot)
+                except (ValueError,RuntimeError,KeyError,TypeError,ArithmeticError,OSError):
+                    partial=None
+                if partial is not None:
+                    row["damm_partial_capacity_targets"]=partial
+                    boundary_candidates=list(dict.fromkeys(partial["candidate_amounts"]+boundary_candidates))
         if boundary_candidates:
             remainder=proposed_order if range_only else sorted(proposed)
             proposed_order=list(dict.fromkeys(boundary_candidates+remainder))

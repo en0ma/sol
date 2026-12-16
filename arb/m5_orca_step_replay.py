@@ -5,6 +5,9 @@ from arb.m5_full_sdk_replay import bind_window,compare_complete_amounts,metrics,
 from arb.m5_retained_unpriced_recovery import complete
 from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,sdk_zero_net_order_fee_scope,SDK_ZERO_NET_ORDER_FEE_POLICY
 from arb.orca_multitick_quote import orca_zero_step_scope,ORCA_ZERO_STEP_POLICY
+from arb.meteora_damm_v2_native_quote import damm_partial_target_scope,DAMM_PARTIAL_TARGET_POLICY
+
+EXPERIMENT_POLICIES={"orca":ORCA_ZERO_STEP_POLICY,"dlmm_order":SDK_ZERO_NET_ORDER_FEE_POLICY,"damm_partial":DAMM_PARTIAL_TARGET_POLICY}
 
 
 def rankable_replay_row(original,grid,plan,metadata):
@@ -17,9 +20,9 @@ def rankable_replay_row(original,grid,plan,metadata):
 
 
 def replay(source_dir,evidence_dir,terminal_path,*,window,experiment="orca"):
-    if experiment not in ("orca","dlmm_order"):
+    if experiment not in EXPERIMENT_POLICIES:
         raise ValueError("unknown retained step experiment")
-    policy=ORCA_ZERO_STEP_POLICY if experiment=="orca" else SDK_ZERO_NET_ORDER_FEE_POLICY
+    policy=EXPERIMENT_POLICIES[experiment]
     captured,report,offset,digests=bind_window(source_dir,evidence_dir,terminal_path,window)
     originals={r["id"]:r for r in captured}
     rows=[];baseline_rows=[];experiment_rows=[]
@@ -32,9 +35,9 @@ def replay(source_dir,evidence_dir,terminal_path,*,window,experiment="orca"):
         if grid!=old["size_grid"]:
             raise ValueError("Whirlpool retained grid identity differs")
         with sdk_zero_output_step_scope():
-            with orca_zero_step_scope(False),sdk_zero_net_order_fee_scope(False):
+            with orca_zero_step_scope(False),sdk_zero_net_order_fee_scope(False),damm_partial_target_scope(False):
                 baseline,meta=economic_size_plan(fixture,grid,**options)
-            with orca_zero_step_scope(experiment=="orca"),sdk_zero_net_order_fee_scope(experiment=="dlmm_order"):
+            with orca_zero_step_scope(experiment=="orca"),sdk_zero_net_order_fee_scope(experiment=="dlmm_order"),damm_partial_target_scope(experiment=="damm_partial"):
                 candidate,new_meta=economic_size_plan(fixture,grid,**options)
                 uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
                 lost,changed,omitted=compare_complete_amounts(fixture,baseline,candidate,
@@ -63,9 +66,9 @@ def replay(source_dir,evidence_dir,terminal_path,*,window,experiment="orca"):
 
 
 def cumulative(windows,*,experiment="orca"):
-    if experiment not in ("orca","dlmm_order"):
+    if experiment not in EXPERIMENT_POLICIES:
         raise ValueError("unknown retained step experiment")
-    policy=ORCA_ZERO_STEP_POLICY if experiment=="orca" else SDK_ZERO_NET_ORDER_FEE_POLICY
+    policy=EXPERIMENT_POLICIES[experiment]
     if [w["window"] for w in windows]!=list(range(5)):
         raise ValueError("Whirlpool retained window sequence differs")
     rows=[r for w in windows for r in w["rows"]]
