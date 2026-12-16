@@ -3310,8 +3310,13 @@ def price_captured_route(fixture,original,*,optimize_positive=True,native_pricin
 
 
 def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary_rows=None,
-            historical_baseline=False,native_pricing_policy=None,capacity_refinement=False):
+            historical_baseline=False,native_pricing_policy=None,capacity_refinement=False,
+            isolated_signing=False):
     import os
+    from contextlib import nullcontext
+    from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,fresh_candidate_fork,audit_fork_attempt
+    if type(isolated_signing) is not bool or (isolated_signing and historical_baseline):
+        raise ValueError("invalid isolated economic signing policy")
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     from arb.m5_source_indicative_route_chain import DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
     if ((type(capacity_refinement) is not bool and capacity_refinement not in (DUST_CAPACITY_REFINEMENT_POLICY,RANGE_CAPACITY_REFINEMENT_POLICY,EXACT_BOUNDARY_REFINEMENT_POLICY,OBSERVED_BOUNDARY_REFINEMENT_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY))
@@ -3367,6 +3372,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
             report["capacity_refinement_policy"]=(DLMM_CAPACITY_REFINEMENT_POLICY
                 if capacity_refinement is True else capacity_refinement)
     report["priority_sensitivity_policy"]="NATIVE_TOTAL_FEE_REPRICING_V1"
+    if isolated_signing:report["signing_fork_policy"]=ISOLATED_SIGNING_POLICY
     if historical is not None:
         report["historical_source_identity"]=historical
         if len(rows)!=len(captured):
@@ -3375,6 +3381,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
     deadline = time.monotonic()+signing_seconds
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     seen = set(); rejected_signatures=set(); prefix_signatures=set(); program_cache = {}
+    fork_ids=set()
     for candidate in ranked:
         if time.monotonic() >= deadline:
             break
@@ -3399,10 +3406,19 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                     rpc,f,attempt,economic_clock_selection)
             else:
                 align_permissioned_dlmm_clock(rpc,f)
-            # An attempted aligned replay that fails never silently retries
-            # using another clock; preserve its rejection or preparation error.
-            receipt = run_four_to_six_venue(rpc,f,amount_in=amount,program_cache=program_cache,
-                ephemeral_source_registry=True,retain_audit_evidence=True,**options)
+            # Never carry hydrated program or account state into a new fork.
+            lifecycle=fresh_candidate_fork(rpc,r["id"],root/"candidate-fork-logs") if isolated_signing else nullcontext(None)
+            with lifecycle as fork:
+                if isolated_signing:
+                    attempt["isolated_signing_fork"]=fork
+                    def require_context():
+                        if not select_contextual_signing_clock(rpc,f,attempt,economic_clock_selection):
+                            raise ValueError("fresh candidate fork cannot reach retained contextual Clock")
+                        return True
+                    options["contextual_clock_selector"]=require_context
+                receipt = run_four_to_six_venue(rpc,f,amount_in=amount,
+                    program_cache={} if isolated_signing else program_cache,
+                    ephemeral_source_registry=True,retain_audit_evidence=True,**options)
         except SignedPrefixFailure as exc:
             failure=audit_economic_prefix(exc.packet,f,r,amount)
             reserve_economic_rejected_signature(failure,seen|rejected_signatures,prefix_signatures)
@@ -3412,6 +3428,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 receipt_path.read_bytes()).hexdigest(),rejected_prefix_audit=failure)
         except (ValueError,RuntimeError,KeyError,TypeError,OSError) as exc:
             attempt["error_class"] = type(exc).__name__
+            if isolated_signing:attempt["diagnostic"]=str(exc)[:450]
         else:
             receipt_path = root/("receipt-"+r["id"]+".json")
             _write(receipt_path,receipt)
@@ -3441,6 +3458,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
                 failure=audit_economic_rejected_packet(receipt,f,r,amount)
                 reserve_economic_rejected_signature(failure,seen|prefix_signatures,rejected_signatures)
                 attempt["rejected_packet_audit"]=failure
+        if isolated_signing:audit_fork_attempt(attempt,f,fork_ids)
         report["attempts"].append(attempt)
         _write(root/"economic-offline-report.json",report)
     accepted = [a for a in report["attempts"] if a["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"]
@@ -3510,6 +3528,11 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
     if native_pricing_policy not in (None,FRESH_PUMP_FLAT_NATIVE_POLICY) or (
             historical is not None and native_pricing_policy is not None):
         raise ValueError("invalid audited economic native pricing policy")
+    from arb.m5_offline_candidate_fork import POLICY as ISOLATED_SIGNING_POLICY,audit_fork_attempt
+    fork_policy=report.get("signing_fork_policy")
+    if fork_policy not in (None,ISOLATED_SIGNING_POLICY) or (historical is not None and fork_policy is not None):
+        raise ValueError("invalid audited economic signing fork policy")
+    fork_ids=set()
     rows=report["pricing_rows"]; attempts=report["attempts"]
     if any(r.get("size_plan") is not None and r["size_plan"].get("native_pricing_policy")!=native_pricing_policy for r in rows):
         raise ValueError("economic grid pricing policy differs from campaign")
@@ -3588,6 +3611,8 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
                 or any(attempt.get(k) is not False for k in SAFE)):
             raise ValueError("economic signed attempt differs from ranked candidate")
         rid=candidate["id"];original=originals[rid]
+        if fork_policy is not None:audit_fork_attempt(attempt,load_fixture(original),fork_ids)
+        elif "isolated_signing_fork" in attempt:raise ValueError("isolated fork evidence lacks campaign policy")
         name="receipt-"+rid+".json"
         if attempt.get("status")=="SIGNED_PREPARATION_BLOCKED":
             if (not isinstance(attempt.get("error_class"),str)
@@ -3698,6 +3723,9 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
     if capture_journal is not None:
         result["capture_journal_audit"]=capture_journal
+    if fork_policy is not None:
+        result.update(signing_fork_policy=fork_policy,distinct_recorded_signing_forks=len(fork_ids),
+            signing_process_identity_independently_attested=False)
     if native_pricing_policy is not None:
         result["native_pricing_policy"]=native_pricing_policy
         summary=campaign_native_parity_summary(attempts)
