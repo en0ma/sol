@@ -1,0 +1,195 @@
+name: M5 Current Primary Composed Native Recovery
+on:
+  push:
+    branches: ["research/m5-current-window-native-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-current-window-native.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    outputs:
+      controls: ${{ steps.replay.outputs.controls }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          github-token: ${{ github.token }}
+          name: combined-replacement-bound-plan
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native reference and candidate boundary binary
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
+          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
+          cp "$reference" "$reference-boundaries"
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
+      - name: Reprice every current audited fixture and compare all complete amounts
+        id: replay
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_current_native_replay import replay
+          p=Path(os.environ["RUNNER_TEMP"])
+          r=replay(p)
+          (p/"current-native-replay.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in r.items() if k not in ("rows","selected_controls")}))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("controls="+str(len(r["selected_controls"]))+"\n")
+          if not r["native_nonregression"]:
+              raise RuntimeError("native regression or original rank changed; do not promote")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-native-replay
+          path: ${{ runner.temp }}/current-native-replay.json
+          if-no-files-found: error
+  signed:
+    needs: replay
+    if: needs.replay.outputs.controls != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          github-token: ${{ github.token }}
+          name: combined-replacement-bound-plan
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native reference and candidate boundary binary
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
+          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
+          cp "$reference" "$reference-boundaries"
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          name: current-native-replay
+          path: ${{ runner.temp }}/replay
+      - name: Isolated signed native recovery controls
+        run: |
+          bash ci/install_surfpool.sh
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_current_native_replay import run
+          p=Path(os.environ["RUNNER_TEMP"])
+          run(p,json.loads((p/"replay/current-native-replay.json").read_bytes()),p/"controls")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-native-signed
+          path: ${{ runner.temp }}/controls/
+          if-no-files-found: error
+  independent:
+    needs: signed
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          github-token: ${{ github.token }}
+          name: combined-replacement-bound-plan
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49845862508
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native reference and candidate boundary binary
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
+          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
+          cp "$reference" "$reference-boundaries"
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          name: current-native-replay
+          path: ${{ runner.temp }}/replay
+      - uses: actions/download-artifact@v4
+        with:
+          name: current-native-signed
+          path: ${{ runner.temp }}/controls
+      - name: Independently reprice and audit signed receipts
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_current_native_replay import audit
+          p=Path(os.environ["RUNNER_TEMP"])
+          r=audit(p,json.loads((p/"replay/current-native-replay.json").read_bytes()),p/"controls")
+          (p/"current-native-audit.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r))
+          if not r["signed_recovery_verified"]:
+              raise RuntimeError("new native controls not all independently accepted")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: current-native-independent
+          path: ${{ runner.temp }}/current-native-audit.json
+          if-no-files-found: error
