@@ -1265,7 +1265,7 @@ def pricing_coverage(captured,rows):
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
-            shared_direction_preflight=False,extended_dlmm_capture=False):
+            shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1278,6 +1278,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if type(extended_dlmm_capture) is not bool or (extended_dlmm_capture and
             (continuation_window is None or shared_direction_preflight)):
         raise ValueError("extended DLMM capture requires explicit retry window and worker-local cache")
+    if type(fee_path_portfolio) is not bool or (fee_path_portfolio and continuation_window is None):
+        raise ValueError("fee portfolio requires an explicit research capture window")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1338,6 +1340,10 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if fee_path_portfolio:
+        from arb.m5_fee_path_portfolio import POLICY
+        graph["fee_path_portfolio"]=True
+        report["fee_path_portfolio_policy"]=POLICY
     if extended_dlmm_capture:
         from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_POLICY
         report["dlmm_extended_capture_policy"]=EXTENDED_BITMAP_POLICY

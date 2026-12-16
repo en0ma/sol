@@ -302,7 +302,11 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 raise ValueError("fee-only source pool reauthentication failed")
             return extra,{"venue":leg["venue"],"pool":leg["pool"],
                 "source_slot":proof["slot"],"auxiliary":dict(aux)}
-        fee_prepared=prepare_fee_capture(route["fee_conversion_path_candidates"],mints[0],
+        prepare_fee=prepare_fee_capture
+        if graph.get("fee_path_portfolio") is True:
+            from arb.m5_fee_path_portfolio import prepare_portfolio
+            prepare_fee=prepare_portfolio
+        fee_prepared=prepare_fee(route["fee_conversion_path_candidates"],mints[0],
             route_addresses,load_leg=load_fee_leg,
             prefer_external=WSOL in mints,
             allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
@@ -480,9 +484,18 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                             pool,row["decoded_pool_state"],fee["route_mints"][i],
                             aux,fee["accounts"],fee["state_accounts_observed_slot"])
             try:
-                result["fee_conversion_source"]=bind_fee_capture(result,fee_prepared,
-                    contextual_accounts,validate_fixture=validate_fee_fixture)
+                if fee_prepared.get("portfolio_policy") is not None:
+                    from arb.m5_fee_path_portfolio import bind_portfolio,verify_portfolio
+                    selected,portfolio=bind_portfolio(result,fee_prepared,contextual_accounts,
+                        validate_fixture=validate_fee_fixture)
+                    result["fee_conversion_source"]=selected
+                    result["fee_conversion_portfolio"]=portfolio
+                    verify_portfolio(result,portfolio,candidate_plan=route["fee_conversion_path_candidates"])
+                else:
+                    result["fee_conversion_source"]=bind_fee_capture(result,fee_prepared,
+                        contextual_accounts,validate_fixture=validate_fee_fixture)
             except (ValueError,KeyError,TypeError,RuntimeError,OSError) as exc:
+                result.pop("fee_conversion_portfolio",None)
                 result["fee_conversion_source"]={"status":"FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED",
                     "candidate_index":fee_prepared["candidate_index"],
                     "diagnostic":str(exc)[:300],"conversion_quoted":False,**SAFE}

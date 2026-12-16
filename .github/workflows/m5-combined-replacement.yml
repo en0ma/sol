@@ -43,6 +43,7 @@ jobs:
           python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 -m unittest discover -s tests -p 'test_m5_replacement*.py' -v
           python3 -m unittest discover -s tests -p 'test_m5_combined_replacement.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_fee_path_portfolio.py' -v
           python3 - <<'PY'
           import json,os
           from pathlib import Path
@@ -156,7 +157,7 @@ jobs:
           plan,readiness,primary,_=bind_plan(p/"bound")
           report=prepare(rpc,p/"source",readiness,primary,seconds=7200,workers=2,
               continuation_window=plan["window"],shared_direction_preflight=True,
-              extended_dlmm_capture=False)
+              extended_dlmm_capture=False,fee_path_portfolio=True)
           print({k:report[k] for k in ("candidate_count","source_captured","unattempted_candidates","capture_elapsed_seconds","stop_reason")})
           if report["unattempted_candidates"]:raise RuntimeError("retry source workload incomplete; retain checkpoint")
           PY

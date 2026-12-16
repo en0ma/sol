@@ -1,0 +1,27 @@
+name: M5 Same Context Fee Path Portfolio
+on:
+  push:
+    branches: ["research/m5-fee-path-portfolio-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-fee-path-portfolio.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p 'test_m5_fee*.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_four_to_six_source_capture.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_economic_campaign.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_signed_start_mint_economics.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_combined_replacement.py' -v

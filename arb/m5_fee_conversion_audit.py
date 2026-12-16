@@ -40,6 +40,21 @@ def audit_fee_source(row, fixture, *, fixture_sha256, fee_lamports, pricing_cloc
     bytes. Price with the original contextual Clock, not a new slot or signed
     terminal output. No accepted signed route is inferred from this audit.
     """
+    if fixture.get("fee_conversion_portfolio") is not None:
+        from arb.m5_fee_path_portfolio import verify_portfolio,isolated_parent
+        portfolio=fixture["fee_conversion_portfolio"]
+        envelopes=verify_portfolio(fixture,portfolio,candidate_plan=row["fee_conversion_path_candidates"])
+        outcomes=[audit_fee_source(row,isolated_parent(fixture,e),fixture_sha256=fixture_sha256,
+            fee_lamports=fee_lamports,pricing_clock=pricing_clock,quote_conversion=quote_conversion)
+            for e in envelopes]
+        if outcomes:
+            selected=next((r for r in outcomes if r["status"]=="CAPTURED_NATIVE_FEE_MODELED"),outcomes[0])
+        else:
+            selected=audit_fee_source(row,isolated_parent(fixture,fixture["fee_conversion_source"]),
+                fixture_sha256=fixture_sha256,fee_lamports=fee_lamports,
+                pricing_clock=pricing_clock,quote_conversion=quote_conversion)
+        return {**selected,"portfolio_audits":outcomes,
+            "portfolio_contextual_outcomes":portfolio["contextual_outcomes"]}
     mint = fixture["route_mints"][0]
     slot = fixture["state_accounts_observed_slot"]
     count, paths = _plan(row, mint)

@@ -364,6 +364,18 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
                 "protocol_exact_verified":False,"paid_fee_verified":False,
                 "conversion_is_guaranteed_upper_bound":False,**SAFE}
             reason="same-context supplemental WSOL conversion MODEL; no paid fee or execution guarantee"
+    if cost is None and not supplemental_only and fixture.get("fee_conversion_portfolio") is not None:
+        from arb.m5_fee_path_portfolio import verify_portfolio,isolated_parent
+        alternatives=verify_portfolio(fixture,fixture["fee_conversion_portfolio"])
+        # Preserve existing forward/supplemental precedence. Requote each
+        # additional authenticated directional path in manifest order.
+        for envelope in alternatives[1:]:
+            other,proof,why=source_native_fee_conversion(isolated_parent(fixture,envelope),
+                start_mint=start_mint,source_slot=source_slot,fee_lamports=fee_lamports,
+                observed_unix=observed_unix,supplemental_only=True,
+                allow_non_wsol_flat_pumpswap=allow_non_wsol_flat_pumpswap)
+            if other is not None:
+                return other,proof,why
     if cost is None and unavailable_legs:
         reason="source-native fee conversion runtime unavailable: "+",".join(
             str(index)+":"+kind for index,kind in sorted(set(unavailable_legs)))
