@@ -24,6 +24,10 @@ on:
         description: "Explicit native DLMM arithmetic policy; empty retains legacy behavior"
         type: string
         default: ""
+      orca_sparse_policy:
+        description: "Explicit Whirlpool sparse-range model; empty retains legacy behavior"
+        type: string
+        default: ""
     secrets:
       source_rpc:
         required: true
@@ -192,6 +196,7 @@ jobs:
     timeout-minutes: 145
     env:
       DLMM_BIN_POLICY: ${{ inputs.dlmm_bin_policy }}
+      ORCA_SPARSE_POLICY: ${{ inputs.orca_sparse_policy }}
       SURFPOOL_EXPLICITLY_OFFLINE: "1"
       SURFPOOL_DATASOURCE_RPC_URL: ""
     steps:
@@ -231,7 +236,8 @@ jobs:
           report=offline(rpc,root/"window-source",pricing_seconds=3600,signing_seconds=3600,
               primary_rows=read_json(root/"queue/three-hop-inventory.json")["routes"],
               native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,
-              isolated_signing=True,dlmm_bin_policy=os.environ["DLMM_BIN_POLICY"] or None)
+              isolated_signing=True,dlmm_bin_policy=os.environ["DLMM_BIN_POLICY"] or None,
+              orca_sparse_policy=os.environ["ORCA_SPARSE_POLICY"] or None)
           print({k:report[k] for k in ("source_captured","pricing_attempted_candidates","unattempted_pricing_candidates","positive_modeled_candidates","unattempted_positive_candidates","independently_accepted")})
           if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
               raise RuntimeError("continuation offline workload incomplete; source artifact retained")

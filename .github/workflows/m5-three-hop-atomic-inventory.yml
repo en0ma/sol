@@ -28,6 +28,8 @@ on:
       - "arb/meteora_dlmm_bin_quote.py"
       - "arb/orca_spot_quote.py"
       - "arb/orca_multitick_quote.py"
+      - "arb/orca_adaptive_fee_source.py"
+      - "arb/whirlpool_ticks.py"
       - "ci/build_meteora_damm_v2_reference.sh"
       - "tools/meteora_damm_v2_reference/**"
       - "arb/m5_isolated_recent_signed_probe.py"
@@ -672,6 +674,7 @@ jobs:
           from pathlib import Path
           from arb.m5_economic_campaign import offline
           from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
+          from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY
           root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
           original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
                                "three-hop-inventory.json").read_text())
@@ -679,7 +682,7 @@ jobs:
           report=offline("http://127.0.0.1:8899",root,pricing_seconds=1800,signing_seconds=1800,
                          primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
                          capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6",isolated_signing=True,
-                         dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY)
+                         dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY,orca_sparse_policy=SPARSE_ZERO_RANGE_POLICY)
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
           if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
@@ -1070,6 +1073,7 @@ jobs:
       capture_seconds: 7200
       max_routes: 900
       dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+      orca_sparse_policy: "WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1083,6 +1087,7 @@ jobs:
       capture_seconds: 7200
       max_routes: 900
       dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+      orca_sparse_policy: "WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1096,6 +1101,7 @@ jobs:
       capture_seconds: 7200
       max_routes: 900
       dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+      orca_sparse_policy: "WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1109,6 +1115,7 @@ jobs:
       capture_seconds: 7200
       max_routes: 900
       dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+      orca_sparse_policy: "WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
     secrets:
       source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
 
@@ -1119,3 +1126,4 @@ jobs:
     with:
       queue_artifact: m5-economic-candidate-queue
       expected_dlmm_bin_policy: "DLMM_SDK_EXACT_IN_ACCUMULATE_ZERO_OUTPUT_STEPS_V1"
+      expected_orca_sparse_policy: "WHIRLPOOL_AUTHENTICATED_ABSENT_PDA_ZERO_RANGE_V1"
