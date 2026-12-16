@@ -1,0 +1,101 @@
+name: M5 DAMM V2 Official SDK Boundary Recovery
+on:
+  push:
+    branches: ["research/m5-damm-sdk-boundaries-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - "tools/meteora_damm_v2_reference/**"
+      - ".github/workflows/m5-damm-sdk-boundaries.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned dependencies and run focused regressions
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          for test in test_m5_damm_sdk_boundaries.py test_damm_v2_native_fee_modes.py test_meteora_damm_v2.py test_m5_dlmm_consumed_input_targets.py test_m5_orca_native_steps.py test_orca_multitick_quote.py test_orca_sparse_zero_ranges.py test_m5_measured_target_recovery.py test_m5_unpriced_route_recovery.py test_m5_dlmm_order_fee.py test_m5_dlmm_depth_comparison.py test_meteora_dlmm_bitmap_path.py test_meteora_dlmm_multibin_quote.py test_meteora_dlmm_source_bin_decoder.py test_m5_economic_campaign.py test_m5_economic_continuation.py; do
+            python3 -m unittest discover -s tests -p "$test" -v || exit 1
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-results
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-independent
+          path: ${{ runner.temp }}/independent
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49775784000
+          github-token: ${{ github.token }}
+          name: retained-refresh-plan
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/latest-primary-terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reproduce 799 audited captures with official DAMM boundary targets
+        run: |
+          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
+          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
+          cp "$reference" "$reference-boundaries"
+          sha256sum "$reference-boundaries" > "$RUNNER_TEMP/boundary-build/boundary-binary.sha256"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_dlmm_depth_comparison import compare
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=compare(p,experiment="damm_boundaries")
+          (p/"damm-sdk-boundaries.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k!="rows"}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## DAMM SDK boundary recovery replay\n\n"+json.dumps(summary,indent=2)+"\n")
+          if not result["native_nonregression"] or result["signed_recovery_required"]:
+              raise RuntimeError("New recovered native models require signed controls or regression review")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: damm-sdk-boundaries
+          path: |
+            ${{ runner.temp }}/damm-sdk-boundaries.json
+            ${{ runner.temp }}/boundary-build/
+          if-no-files-found: error

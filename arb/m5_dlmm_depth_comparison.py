@@ -17,6 +17,7 @@ from arb.whirlpool_ticks import sparse_zero_range_scope
 from arb.orca_native_step_math import native_step_scope,POLICY as ORCA_STEP_POLICY
 from arb.m5_dlmm_blocker_details import route_dlmm_blockers,summarize as summarize_dlmm_blockers
 from arb.meteora_dlmm_consumed_input_targets import consumed_input_scope,POLICY as CONSUMED_POLICY,summarize as summarize_consumed
+from arb.meteora_damm_v2_sdk_boundaries import boundary_scope,POLICY as DAMM_BOUNDARY_POLICY,summarize as summarize_damm
 
 POLICY="RETAINED_FRESH_SAME_CONTEXT_DLMM_DEPTH_COMPARISON_V1"
 SOURCE_SHA="3cef97a64aa3f7f4a02e2556a8d0d2719c6740e0eeba3a8ce7bab6723f97a0c2"
@@ -58,13 +59,14 @@ def blocked_samples(plan):
 
 
 def compare(root,*,experiment="depth"):
-    if experiment not in ("depth","order_fee","measured_targets","orca_steps","consumed_input"):
+    if experiment not in ("depth","order_fee","measured_targets","orca_steps","consumed_input","damm_boundaries"):
         raise ValueError("unsupported retained research experiment")
     order_fee=experiment=="order_fee"
     measured_targets=experiment=="measured_targets"
     orca_steps=experiment=="orca_steps"
     consumed_input=experiment=="consumed_input"
-    candidate_experiment=order_fee or measured_targets or orca_steps or consumed_input
+    damm_boundaries=experiment=="damm_boundaries"
+    candidate_experiment=order_fee or measured_targets or orca_steps or consumed_input or damm_boundaries
     p=Path(root)
     source,source_hash=load(p/"source/economic-source-inventory.json")
     report,report_hash=load(p/"results/economic-offline-report.json")
@@ -106,7 +108,7 @@ def compare(root,*,experiment="depth"):
                 if (full,full_meta)!=(old["size_plan"],old.get("size_refinement")):
                     raise ValueError("fresh retry baseline does not reproduce: "+original["id"])
             details=route_dlmm_blockers(fixture,full) if orca_steps else []
-            with research_array_cap_scope(None if candidate_experiment else 8),sdk_order_fee_scope(order_fee),measured_target_recovery_scope(measured_targets),native_step_scope(orca_steps),consumed_input_scope(consumed_input):
+            with research_array_cap_scope(None if candidate_experiment else 8),sdk_order_fee_scope(order_fee),measured_target_recovery_scope(measured_targets),native_step_scope(orca_steps),consumed_input_scope(consumed_input),boundary_scope(damm_boundaries):
                 candidate_options={**options,"capacity_refinement":UNPRICED_RECOVERY_POLICY} if measured_targets else options
                 short,short_meta=economic_size_plan(fixture,grid,**candidate_options)
                 uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**candidate_options)
@@ -119,6 +121,9 @@ def compare(root,*,experiment="depth"):
         if order_fee:
             if "meteora_dlmm" not in fixture["route_venues"] and (short,short_meta)!=(full,full_meta):
                 raise ValueError("order fee experiment changed route without DLMM")
+        elif damm_boundaries:
+            if "meteora_damm_v2" not in fixture["route_venues"] and (short,short_meta)!=(full,full_meta):
+                raise ValueError("DAMM boundary experiment changed route without DAMM")
         elif consumed_input:
             if "meteora_dlmm" not in fixture["route_venues"] and (short,short_meta)!=(full,full_meta):
                 raise ValueError("consumed-input experiment changed route without DLMM")
@@ -138,6 +143,8 @@ def compare(root,*,experiment="depth"):
                      "lost_complete_amounts":lost,"changed_complete_amounts":changed,
                      "omitted_complete_amounts_repriced":omitted,
                      "eight_blockers":blocked_samples(short),"twelve_blockers":blocked_samples(full),
+                     **({"damm_boundary_legs":[l["damm_sdk_boundaries"] for v in (short_meta or {}).values()
+                         if isinstance(v,dict) for l in v.get("legs",[]) if "damm_sdk_boundaries" in l]} if damm_boundaries else {}),
                      **({"consumed_input_legs":[{"leg_index":l["leg_index"],
                          "bitmap_path_stop_reason":l["capacity"].get("bitmap_path_stop_reason"),
                          "trace":l["capacity"]["consumed_input_trace"]} for l in
@@ -169,7 +176,7 @@ def compare(root,*,experiment="depth"):
                           "baseline_complete":sum(r["hops"]==h and r["baseline"]["complete"] for r in rows),
                           "candidate_complete":sum(r["hops"]==h and r["candidate"]["complete"] for r in rows)}
                  for h in range(2,7)}
-        return {"policy":CONSUMED_POLICY if consumed_input else ORCA_STEP_POLICY if orca_steps else TARGET_POLICY if measured_targets else SDK_ORDER_FEE_POLICY,"source_sha256":source_hash,
+        return {"policy":DAMM_BOUNDARY_POLICY if damm_boundaries else CONSUMED_POLICY if consumed_input else ORCA_STEP_POLICY if orca_steps else TARGET_POLICY if measured_targets else SDK_ORDER_FEE_POLICY,"source_sha256":source_hash,
                 "report_sha256":report_hash,"audit_sha256":audit_hash,"attempted":len(rows),"unattempted":0,
                 "baseline_complete":sum(r["baseline"]["complete"] for r in rows),
                 "candidate_complete":sum(r["candidate"]["complete"] for r in rows),
@@ -182,6 +189,7 @@ def compare(root,*,experiment="depth"):
                     "local_leg_probes":sum(len((r["target_recovery"] or {}).get("local_observations",[])) for r in rows)} if measured_targets else {}),
                 **({"dlmm_blocker_summary":summarize_dlmm_blockers(rows)} if orca_steps else {}),
                 **({"consumed_input_summary":summarize_consumed(rows)} if consumed_input else {}),
+                **({"damm_boundary_summary":summarize_damm(rows)} if damm_boundaries else {}),
                 "native_nonregression":not (lost_routes or changed or lost_costed),
                 "signed_recovery_required":bool(recovered or positives),
                 "signed_recovery_verified":False,"rows":rows,"fresh_source_capture":False,

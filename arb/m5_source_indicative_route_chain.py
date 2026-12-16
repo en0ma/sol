@@ -1009,6 +1009,19 @@ def source_native_dust_refinement(fixture,samples,*,upper,native_pricing_policy=
                 # and activation remain the pinned SDK's responsibility.
                 boundary_candidates.extend(n for n in (edge-1,edge,edge//2,edge//4,edge+1)
                     if 0<n<=leg_upper)
+        if exact_boundaries and range_only and venue=="meteora_damm_v2":
+            from arb.meteora_damm_v2_sdk_boundaries import active_boundary_policy,source_targets
+            if active_boundary_policy() is not None:
+                desired=observed_downstream_output_targets(samples,leg_index=i,venues=venues,pools=pools,mints=mints)
+                measured=source_targets(fixture,i,observed=row["observed_leg_inputs"],upper=leg_upper,
+                    output_targets=desired[:12])
+                if (measured["pool"]!=pools[i] or measured["source_slot"]!=slot
+                        or measured["manifest_sha256"]!=manifest or measured["leg_index"]!=i
+                        or measured["input_mint"]!=mints[i] or measured["output_mint"]!=mints[i+1]
+                        or measured["pricing_clock"]!=clock or any(measured.get(k) is not False for k in SAFE)):
+                    raise ValueError("native DAMM SDK boundary source identity differs")
+                row["damm_sdk_boundaries"]=measured
+                boundary_candidates=measured["candidate_amounts"]+boundary_candidates
         if boundary_candidates:
             remainder=proposed_order if range_only else sorted(proposed)
             proposed_order=list(dict.fromkeys(boundary_candidates+remainder))

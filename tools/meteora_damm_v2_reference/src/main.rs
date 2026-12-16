@@ -18,13 +18,35 @@ fn quote(root:Value)->Result<Value,String>{
         return Err("invalid captured Meteora Pool account length/discriminator".into());
     }
     let pool:Pool=bytemuck::pod_read_unaligned(&raw[8..]);
-    let input=unsigned(get(&root,"amount_in")?)?;
+    let mode=root.get("quote_mode").map(|v| v.as_str().ok_or("invalid quote mode")).transpose()?.unwrap_or("exact_input");
+    let input=if mode=="exact_output" {
+        unsigned(get(&root,"amount_out")?)?
+    } else {
+        unsigned(get(&root,"amount_in")?)?
+    };
     let timestamp=unsigned(get(&root,"fork_unix_timestamp")?)?;
     let slot=unsigned(get(&root,"fork_clock_slot")?)?;
     let a_to_b=get(&root,"input_is_a")?.as_bool().ok_or("direction must be boolean")?;
     if input==0 || timestamp==0 || slot==0{return Err("signed amount/Clock missing".into());}
-    let result=get_quote(&pool,timestamp,slot,input,a_to_b,false)
-        .map_err(|e|format!("official Meteora quote rejected pool: {e}"))?;
+    let result=match mode {
+        "exact_input"=>get_quote(&pool,timestamp,slot,input,a_to_b,false),
+        "exact_output"=>rust_sdk::quote_exact_out::get_quote(&pool,timestamp,slot,input,a_to_b,false),
+        "partial_input"=>rust_sdk::quote_partial_fill_in::get_quote(&pool,timestamp,slot,input,a_to_b,false),
+        _=>return Err("unsupported Meteora quote mode".into()),
+    }.map_err(|e|format!("official Meteora quote rejected pool: {e}"))?;
+    if mode!="exact_input" {
+        return Ok(json!({"status":"OFFICIAL_METEORA_DAMM_V2_BOUNDARY_RESEARCH",
+            "quote_mode":mode,"requested_amount":input,"input_is_a":a_to_b,
+            "fork_unix_timestamp":timestamp,"fork_clock_slot":slot,
+            "amount_out":result.output_amount,"amount_left":result.amount_left,
+            "included_fee_input_amount":result.included_fee_input_amount,
+            "excluded_fee_input_amount":result.excluded_fee_input_amount,
+            "claiming_fee":result.claiming_fee,"compounding_fee":result.compounding_fee,
+            "protocol_fee":result.protocol_fee,"referral_fee":result.referral_fee,
+            "next_sqrt_price":result.next_sqrt_price.to_string(),
+            "official_repository_revision":"5398b5c7c534de014091132da37c6478cce671a8",
+            "actionable":false,"broadcast":false,"live_execution_approved":false}));
+    }
     Ok(json!({"status":"OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT",
         "amount_in":input,"amount_out":result.output_amount,
         "amount_left":result.amount_left,"included_fee_input_amount":result.included_fee_input_amount,
