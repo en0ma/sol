@@ -2799,7 +2799,20 @@ def run_archived_dlmm_control(rpc,source_directory,results_directory,audit_direc
     return run_bound_native_control(rpc,fixture,original,selected,model,prior,output,control=control)
 
 
-def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,control):
+def bound_native_control_cost_matches(selected,model,*,allow_uncosted=False):
+    """Unknown cost is permitted only for explicitly opted-in parity controls."""
+    if type(allow_uncosted) is not bool:
+        return False
+    net=selected.get("estimated_net")
+    if net is None:
+        return (allow_uncosted and selected.get("nonpositive") is None
+                and model.get("estimated_net_delta") is None
+                and model.get("estimated_message_fee_base_units") is None)
+    return (type(net) is int and model.get("estimated_net_delta")==net
+            and selected.get("nonpositive") is (net<=0))
+
+
+def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,control,allow_uncosted=False):
     """Shared isolated source-bound signed control; never uses source RPC."""
     import os
     from arb.pumpswap_local_simulation import local_rpc_only
@@ -2819,9 +2832,7 @@ def run_bound_native_control(rpc,fixture,original,selected,model,prior,output,*,
             or model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
             or model.get("output_base_units")!=selected["output"]
             or model.get("gross_delta")!=selected["gross"]
-            or type(selected.get("estimated_net")) is not int
-            or model.get("estimated_net_delta")!=selected["estimated_net"]
-            or selected["nonpositive"] is not (selected["estimated_net"]<=0)):
+            or not bound_native_control_cost_matches(selected,model,allow_uncosted=allow_uncosted)):
         raise ValueError("isolated native control binding differs")
     root=Path(output);root.mkdir(parents=True,exist_ok=False)
     _write(root/"source-model.json",model)
