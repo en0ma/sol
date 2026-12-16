@@ -11,6 +11,7 @@ on:
       - "arb/m5_economic_campaign.py"
       - "arb/m5_economic_continuation.py"
       - "arb/m5_shared_direction_preflight.py"
+      - "arb/m5_offline_candidate_fork.py"
       - ".github/workflows/m5-economic-continuation-window.yml"
       - ".github/workflows/m5-economic-queue-final-audit.yml"
       - "arb/m5_fee_conversion_paths.py"
@@ -655,26 +656,17 @@ jobs:
       - name: Price candidates before signing and independently verify selected receipts
         run: |
           test -z "$SURFPOOL_DATASOURCE_RPC_URL"
-          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/economic-offline.log" 2>&1 < /dev/null &
           python3 - <<'PY'
-          import time,json,os
+          import json,os
           from pathlib import Path
-          from arb.rpc import call
           from arb.m5_economic_campaign import offline
-          for _ in range(80):
-              try:
-                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
-                  break
-              except (ValueError,RuntimeError,OSError,KeyError):
-                  time.sleep(1)
-          else:raise SystemExit("economic offline fork unavailable")
           root=Path(os.environ["RUNNER_TEMP"])/"economic-campaign"
           original=json.loads((Path(os.environ["RUNNER_TEMP"])/"economic-primary-original"/
                                "three-hop-inventory.json").read_text())
           from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
           report=offline("http://127.0.0.1:8899",root,pricing_seconds=1800,signing_seconds=1800,
                          primary_rows=original["routes"],native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
-                         capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6")
+                         capacity_refinement="SOURCE_CLOCK_DOWNSTREAM_NATIVE_BOUNDARY_TARGETS_V6",isolated_signing=True)
           print(json.dumps({k:v for k,v in report.items()
               if k not in ("ranked_positive","pricing_rows","attempts","packet_signatures")}))
           if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
@@ -684,7 +676,7 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/economic-results"
-          cp "$RUNNER_TEMP/economic-offline.log" "$RUNNER_TEMP/economic-results/" || true
+          if test -d "$RUNNER_TEMP/economic-campaign/candidate-fork-logs"; then cp -a "$RUNNER_TEMP/economic-campaign/candidate-fork-logs" "$RUNNER_TEMP/economic-results/"; fi
           cp "$RUNNER_TEMP/economic-campaign/economic-offline-report.json" "$RUNNER_TEMP/economic-results/" || true
           find "$RUNNER_TEMP/economic-campaign" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/economic-results/" ';'
       - uses: actions/upload-artifact@v4

@@ -1,0 +1,152 @@
+name: M5 Recovery Positive Isolated Clock Replay
+on:
+  push:
+    branches: ["staging/m5-*", "perf/m5-*"]
+    paths:
+      - "arb/m5_offline_candidate_fork.py"
+      - "arb/m5_recovery_positive_replay.py"
+      - ".github/workflows/m5-recovery-positive-clock-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-source-3
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-results-3
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-3
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned offline simulator and native reference
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - name: Replay both original ranked candidates in distinct offline forks
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_recovery_positive_replay import run_recovery_clock_replay
+          root=Path(os.environ["RUNNER_TEMP"])
+          primary=json.loads((root/"primary/three-hop-inventory.json").read_bytes())["routes"]
+          report=run_recovery_clock_replay("http://127.0.0.1:8899",root/"source",root/"results",root/"evidence",
+              root/"terminal/economic-queue-terminal-coverage.json",primary,root/"replay")
+          print(json.dumps([{"id":r["global_id"],"status":r["result"]["status"]} for r in report["rows"]]))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-positive-clock-replay
+          path: ${{ runner.temp }}/replay/
+          if-no-files-found: error
+  independent-audit:
+    needs: replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-source-3
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-results-3
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-3
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/primary
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          name: recovery-positive-clock-replay
+          path: ${{ runner.temp }}/replay
+      - name: Independently reprice and audit both new signed packet pairs
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_recovery_positive_replay import audit_recovery_clock_replay
+          root=Path(os.environ["RUNNER_TEMP"])
+          primary=json.loads((root/"primary/three-hop-inventory.json").read_bytes())["routes"]
+          result=audit_recovery_clock_replay(root/"source",root/"results",root/"evidence",
+              root/"terminal/economic-queue-terminal-coverage.json",primary,root/"replay")
+          (root/"recovery-clock-replay-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in result.items() if k!="rows"}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovery-clock-replay-audit
+          path: ${{ runner.temp }}/recovery-clock-replay-audit.json
+          if-no-files-found: error

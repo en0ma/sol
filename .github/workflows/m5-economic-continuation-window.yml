@@ -215,26 +215,18 @@ jobs:
       - name: Native price and sign isolated positive models
         run: |
           test -z "$SURFPOOL_DATASOURCE_RPC_URL"
-          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/continuation-offline.log" 2>&1 < /dev/null &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
           python3 - <<'PY'
-          import os,time
+          import os
           from pathlib import Path
-          from arb.rpc import call
           from arb.m5_economic_campaign import offline
           from arb.m5_economic_continuation import read_json
           from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
           root=Path(os.environ["RUNNER_TEMP"]);rpc="http://127.0.0.1:8899"
-          for _ in range(80):
-              try:
-                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
-                  break
-              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
-          else:raise RuntimeError("continuation offline fork unavailable")
+
           report=offline(rpc,root/"window-source",pricing_seconds=3600,signing_seconds=3600,
               primary_rows=read_json(root/"queue/three-hop-inventory.json")["routes"],
-              native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY)
+              native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,
+              isolated_signing=True)
           print({k:report[k] for k in ("source_captured","pricing_attempted_candidates","unattempted_pricing_candidates","positive_modeled_candidates","unattempted_positive_candidates","independently_accepted")})
           if report["unattempted_pricing_candidates"] or report["unattempted_positive_candidates"]:
               raise RuntimeError("continuation offline workload incomplete; source artifact retained")
@@ -243,6 +235,7 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/window-results"
+          if test -d "$RUNNER_TEMP/window-source/candidate-fork-logs"; then cp -a "$RUNNER_TEMP/window-source/candidate-fork-logs" "$RUNNER_TEMP/window-results/"; fi
           cp "$RUNNER_TEMP/window-source/economic-offline-report.json" "$RUNNER_TEMP/window-results/" || true
           find "$RUNNER_TEMP/window-source" -maxdepth 1 -name 'receipt-EC-*.json' -type f -exec cp '{}' "$RUNNER_TEMP/window-results/" ';'
       - uses: actions/upload-artifact@v4

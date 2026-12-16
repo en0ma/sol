@@ -71,6 +71,7 @@ jobs:
             test_m5_primary_source_identity.py \
             test_m5_economic_campaign.py \
             test_m5_economic_continuation.py \
+            test_m5_offline_candidate_fork.py \
             test_m5_historical_recovery.py \
             test_m5_signed_prefix_failure.py \
             test_next_ten_pair_fixture_export.py \
