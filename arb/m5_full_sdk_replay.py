@@ -18,14 +18,28 @@ COUNTS=((222,164,154),(872,647,598),(856,630,589),(863,613,583),(320,237,229))
 INITIAL_HASHES=("fedbadf41aabfbc6831d614b3e97140a96a7465db38830ab6f86862c001ee539",
     "b39afaa6cc033c448467e31120aff30147fd55d50be418d852f72f6a7dd9cbaa")
 SIGNED_RECOVERED={"EC-01705","EC-03047","EC-03219","EC-03234"}
+LATEST_PRIMARY_COUNTS=((334,238,220),(830,622,590),(823,636,605),(816,608,588),(162,116,115))
+LATEST_PRIMARY_INITIAL_HASHES=("8bbdb6cd876cbb592eb47f8ce02d970d6f8ea6a5c4bcf724a36f3b5dae20e66d",
+    "046674aa88b8884c1136f8c73840c4d05e2834e3538431eb6e88f1ee96f81164")
 
 
-def bind_window(source_dir,evidence_dir,terminal_path,window):
-    if type(window) is not int or not 0<=window<len(COUNTS):
+def bind_window(source_dir,evidence_dir,terminal_path,window,*,latest_primary=False):
+    if type(latest_primary) is not bool:
+        raise ValueError("explicit retained campaign identity required")
+    expected_counts=LATEST_PRIMARY_COUNTS if latest_primary else COUNTS
+    if type(window) is not int or not 0<=window<len(expected_counts):
         raise ValueError("invalid full retained window")
     terminal,terminal_hash=load(terminal_path)
-    if (terminal_hash!=TERMINAL_SHA or terminal["coverage_complete"] is not True
-            or terminal["candidate_count"]!=3254 or terminal["source_captured"]!=3133
+    if latest_primary:
+        from arb.m5_retained_refresh import require_completed_primary,FRESH_PRIMARY_TERMINAL_SHA
+        require_completed_primary(terminal_path)
+        expected_terminal=FRESH_PRIMARY_TERMINAL_SHA
+        candidate_count,capture_count=3235,2965
+    else:
+        expected_terminal=TERMINAL_SHA
+        candidate_count,capture_count=3254,3133
+    if (terminal_hash!=expected_terminal or terminal["coverage_complete"] is not True
+            or terminal["candidate_count"]!=candidate_count or terminal["source_captured"]!=capture_count
             or any(terminal[k] for k in ("unattempted_candidates","unattempted_pricing_candidates",
                 "unattempted_positive_candidates"))):
         raise ValueError("full retained terminal identity differs")
@@ -38,7 +52,8 @@ def bind_window(source_dir,evidence_dir,terminal_path,window):
                   checkpoint["independent_audit_sha256"])
         offset=checkpoint["planned_start"]
     else:
-        expected=(terminal["parent_source_inventory_sha256"],*INITIAL_HASHES)
+        initial_hashes=LATEST_PRIMARY_INITIAL_HASHES if latest_primary else INITIAL_HASHES
+        expected=(terminal["parent_source_inventory_sha256"],*initial_hashes)
         offset=0
     if (source_hash,report_hash,audit_hash)!=expected:
         raise ValueError("full retained window evidence digest differs")
@@ -53,7 +68,7 @@ def bind_window(source_dir,evidence_dir,terminal_path,window):
     counts=pricing_coverage(captured,report["pricing_rows"])
     if (any(report.get(k)!=v for k,v in counts.items())
             or counts["unattempted_pricing_candidates"]
-            or (len(captured),counts["priced_candidates"],counts["costed_candidates"])!=COUNTS[window]
+            or (len(captured),counts["priced_candidates"],counts["costed_candidates"])!=expected_counts[window]
             or audit["captured_fixtures_rechecked"]!=len(captured)
             or rank_positive(report["pricing_rows"])!=report["ranked_positive"]):
         raise ValueError("full retained original attempt population differs")
