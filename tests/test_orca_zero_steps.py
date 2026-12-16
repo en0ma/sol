@@ -36,5 +36,22 @@ class OrcaZeroStepTests(unittest.TestCase):
                 quote_multitick(state,"A",1000,ticks,max_crossings=1)
 
 
+    def test_replay_ranking_row_retains_source_and_refinement_identity(self):
+        from unittest.mock import patch
+        from arb.m5_orca_step_replay import rankable_replay_row
+        from arb.m5_economic_campaign import SAFE,rank_positive
+        from tests.test_m5_economic_campaign import row
+        source=row("EC-00001","A",5)
+        plan=source.pop("size_plan")
+        source.pop("net_profit_verified")
+        result=rankable_replay_row(source,None,plan,None)
+        self.assertEqual(rank_positive([result])[0]["modeled_net"],5)
+        with patch("arb.m5_orca_step_replay.rank_positive") as rank:
+            result=rankable_replay_row(source,{"source":"grid"},plan,{"source":"refinement"})
+            self.assertEqual(result["size_grid"],{"source":"grid"})
+            self.assertEqual(result["size_refinement"],{"source":"refinement"})
+            rank.assert_called_once_with([result])
+
+
 if __name__=="__main__":
     unittest.main()

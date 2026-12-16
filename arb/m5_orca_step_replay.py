@@ -7,6 +7,15 @@ from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
 from arb.orca_multitick_quote import orca_zero_step_scope,ORCA_ZERO_STEP_POLICY
 
 
+def rankable_replay_row(original,grid,plan,metadata):
+    row={**original,"size_grid":grid,"size_plan":plan,"net_profit_verified":False,**SAFE}
+    if metadata is not None:
+        row["size_refinement"]=metadata
+    # Fail on the first inconsistent route, not after the entire window.
+    rank_positive([row])
+    return row
+
+
 def replay(source_dir,evidence_dir,terminal_path,*,window):
     captured,report,offset,digests=bind_window(source_dir,evidence_dir,terminal_path,window)
     originals={r["id"]:r for r in captured}
@@ -39,8 +48,8 @@ def replay(source_dir,evidence_dir,terminal_path,*,window):
             "new_complete_samples":[s for s in complete(candidate) if s["amount"] not in
                 {x["amount"] for x in complete(baseline)}],**SAFE}
         rows.append(row)
-        for collection,plan in ((baseline_rows,baseline),(experiment_rows,candidate)):
-            collection.append({**original,"size_plan":plan})
+        baseline_rows.append(rankable_replay_row(original,grid,baseline,meta))
+        experiment_rows.append(rankable_replay_row(original,grid,candidate,new_meta))
     def ranks(priced):
         return [{**r,"id":"EC-%05d"%(offset+int(r["id"][3:]))} for r in rank_positive(priced)]
     return {"status":"WHIRLPOOL_RETAINED_STEP_COMPARISON","window":window,
@@ -79,6 +88,8 @@ def cumulative(windows):
         "changed_complete_sample_routes":changed,"baseline_positive":baseline_positive,
         "experiment_positive":experiment_positive,"new_positive_routes":sorted(
             {r["id"] for r in experiment_positive}-{r["id"] for r in baseline_positive}),
-        "native_nonregression":not (lost or lost_costed or changed),
+        "positive_rank_unchanged":baseline_positive==experiment_positive,
+        "lost_positive_routes":sorted({r["id"] for r in baseline_positive}-{r["id"] for r in experiment_positive}),
+        "native_nonregression":not (lost or lost_costed or changed) and baseline_positive==experiment_positive,
         "signed_recovery_verified":False,"original_queue_coverage_modified":False,
         "net_profit_verified":False,**SAFE}
