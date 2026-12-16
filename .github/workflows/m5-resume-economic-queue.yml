@@ -1,0 +1,96 @@
+name: M5 Resume Economic Candidate Queue
+on:
+  push:
+    branches: ["resume/m5-economic-queue-49576845841"]
+  workflow_dispatch:
+    inputs:
+      baseline_run:
+        description: "Original successful primary workflow run ID"
+        required: true
+        type: string
+        default: "49576845841"
+      window:
+        description: "Next continuation window number (previous + 1)"
+        required: true
+        type: number
+        default: 1
+      previous_window:
+        description: "Last independently accepted continuation window (0 for initial prefix)"
+        required: true
+        type: number
+        default: 0
+      previous_run:
+        description: "Run ID containing prior continuation progress; blank only for window 0"
+        type: string
+        default: ""
+      capture_seconds:
+        type: number
+        default: 7200
+      max_routes:
+        type: number
+        default: 900
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: m5-three-hop-inventory-feat/surfpool-ci-validation
+  cancel-in-progress: false
+jobs:
+  resume:
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: ${{ inputs.window || 1 }}
+      previous_window: ${{ inputs.previous_window || 0 }}
+      baseline_run: ${{ inputs.baseline_run || '49576845841' }}
+      previous_run: ${{ inputs.previous_run || '' }}
+      capture_seconds: ${{ inputs.capture_seconds || 7200 }}
+      max_routes: ${{ inputs.max_routes || 900 }}
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-2:
+    needs: resume
+    if: ${{ github.event_name == 'push' && needs.resume.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 2
+      previous_window: 1
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-3:
+    needs: resume-2
+    if: ${{ github.event_name == 'push' && needs.resume-2.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 3
+      previous_window: 2
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  resume-4:
+    needs: resume-3
+    if: ${{ github.event_name == 'push' && needs.resume-3.outputs.remaining != '0' }}
+    uses: ./.github/workflows/m5-economic-continuation-window.yml
+    with:
+      window: 4
+      previous_window: 3
+      baseline_run: "49576845841"
+      capture_seconds: 7200
+      max_routes: 900
+    secrets:
+      source_rpc: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+
+  terminal-coverage:
+    needs: [resume, resume-2, resume-3, resume-4]
+    if: ${{ always() && github.event_name == 'push' }}
+    uses: ./.github/workflows/m5-economic-queue-final-audit.yml
+    with:
+      baseline_run: "49576845841"
+      queue_artifact: m5-economic-continuation-inputs-1

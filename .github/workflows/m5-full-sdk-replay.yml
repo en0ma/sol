@@ -1,0 +1,134 @@
+name: M5 Full 3133 Captured Native SDK Nonregression
+on:
+  push:
+    branches: ["perf/m5-unpriced-recovery-*"]
+    paths:
+      - "arb/m5_full_sdk_replay.py"
+      - ".github/workflows/m5-full-sdk-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    name: Native replay window ${{ matrix.window }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - window: 0
+            run: 49576845841
+            source: m5-economic-source-fixtures
+          - window: 1
+            run: 49647340786
+            source: m5-economic-continuation-source-1
+          - window: 2
+            run: 49647340786
+            source: m5-economic-continuation-source-2
+          - window: 3
+            run: 49647340786
+            source: m5-economic-continuation-source-3
+          - window: 4
+            run: 49647340786
+            source: m5-economic-continuation-source-4
+    env:
+      WINDOW: ${{ matrix.window }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          name: ${{ matrix.source }}
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        if: matrix.window != 0
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-${{ matrix.window }}
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        if: matrix.window == 0
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Reprice all retained native routes and compare original complete samples
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest tests.test_m5_full_sdk_replay
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_full_sdk_replay import replay_full
+          root=Path(os.environ["RUNNER_TEMP"])
+          result=replay_full(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]))
+          (root/"full-replay.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({"window":result["window"],"attempted":len(result["rows"]),"complete":sum(r["sdk"]["complete"] for r in result["rows"])}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-sdk-replay-window-${{ matrix.window }}
+          path: ${{ runner.temp }}/full-replay.json
+          if-no-files-found: error
+  cumulative:
+    needs: replay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: full-sdk-replay-window-*
+          path: ${{ runner.temp }}/windows
+      - name: Require full coverage and preserve nonregression evidence
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_full_sdk_replay import cumulative
+          root=Path(os.environ["RUNNER_TEMP"])
+          windows=[json.loads((root/"windows"/f"full-sdk-replay-window-{i}"/"full-replay.json").read_bytes()) for i in range(5)]
+          result=cumulative(windows)
+          (root/"full-sdk-cumulative.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Full 3,133-route retained SDK nonregression\n\n"+json.dumps(result,indent=2)+"\n")
+          if not result["native_nonregression"] or result["new_positive_routes"]:
+              raise RuntimeError("SDK promotion gate blocked by native regression or new unattempted positive models")
+          if len(result["signed_recovered_controls_covered"])!=4:
+              raise RuntimeError("SDK signed recovery controls not preserved")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-sdk-cumulative
+          path: ${{ runner.temp }}/full-sdk-cumulative.json
+          if-no-files-found: error

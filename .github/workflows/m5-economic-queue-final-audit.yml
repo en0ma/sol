@@ -1,0 +1,107 @@
+name: M5 Economic Queue Terminal Coverage Audit
+on:
+  workflow_call:
+    inputs:
+      baseline_run:
+        type: string
+        default: ""
+      queue_artifact:
+        type: string
+        required: true
+      expected_dlmm_bin_policy:
+        type: string
+        default: ""
+      expected_orca_sparse_policy:
+        type: string
+        default: ""
+permissions:
+  contents: read
+  actions: read
+jobs:
+  terminal-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_DLMM_BIN_POLICY: ${{ inputs.expected_dlmm_bin_policy }}
+      EXPECTED_ORCA_SPARSE_POLICY: ${{ inputs.expected_orca_sparse_policy }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.queue_artifact }}
+          path: ${{ runner.temp }}/queue
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/base-results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/base-audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.baseline_run || github.run_id }}
+          github-token: ${{ github.token }}
+          name: m5-three-hop-original-inventory
+          path: ${{ runner.temp }}/base-primary
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m5-economic-continuation-evidence-*
+          path: ${{ runner.temp }}/windows
+        continue-on-error: true
+      - name: Rebuild complete economic candidate coverage and fail closed on remaining debt
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_economic_continuation import rebuild_terminal_queue_coverage,read_json
+          from arb.m5_economic_campaign import _write
+          root=Path(os.environ["RUNNER_TEMP"])
+          primary=read_json(root/"base-primary/three-hop-inventory.json")["routes"]
+          if primary!=read_json(root/"queue/three-hop-inventory.json")["routes"]:
+              raise ValueError("terminal primary exclusion identity differs")
+          report=rebuild_terminal_queue_coverage(root/"queue/economic-source-inventory.json",
+              root/"base-results/economic-offline-report.json",root/"base-audit/economic-independent-audit.json",
+              primary,root/"windows",expected_dlmm_bin_policy=os.environ["EXPECTED_DLMM_BIN_POLICY"] or None,
+              expected_orca_sparse_policy=os.environ["EXPECTED_ORCA_SPARSE_POLICY"] or None)
+          _write(root/"economic-queue-terminal-coverage.json",report)
+          summary={k:v for k,v in report.items() if k not in ("packet_signatures","capture_failure_counts",
+              "pricing_blocked_sample_counts","positive_candidates_by_start_mint","windows")}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as stream:
+              stream.write("## Cumulative economic campaign — current run\n\n")
+              stream.write("Coverage status: **"+report["status"]+"**\n\n")
+              stream.write("| Metric | Count |\n|---|---:|\n")
+              for label,key in (("Sampled candidates","candidate_count"),("Source attempts","attempted_candidates"),
+                  ("Captured","source_captured"),("Capture blocked","source_capture_blocked"),
+                  ("Pricing attempts","pricing_attempted"),("Complete native models","complete_model"),
+                  ("Costed models","costed_model"),("Positive models","positive_model"),
+                  ("Signed attempts","signed_attempted"),("Independently accepted","independently_accepted"),
+                  ("Unattempted source","unattempted_candidates"),("Unattempted pricing","unattempted_pricing_candidates"),
+                  ("Unattempted positive signing","unattempted_positive_candidates")):
+                  stream.write(f"| {label} | {report[key]:,} |\n")
+              stream.write(f"| Captured without complete native model | {report['source_captured']-report['complete_model']:,} |\n")
+              stream.write("\n### Coverage by hops\n\n| Hops | Candidates | Attempted | Captured | Complete | Costed | Unpriced | Unattempted |\n|---|---:|---:|---:|---:|---:|---:|---:|\n")
+              for hop,counts in sorted(report["coverage_by_hops"].items(),key=lambda item:int(item[0])):
+                  stream.write("| "+hop+" | "+" | ".join(str(counts[k]) for k in ("candidates","attempted","captured","complete_model","costed_model","unpriced","unattempted"))+" |\n")
+              stream.write("\n### Continuation windows\n\n| Window | Start offset | Stop offset | Remaining |\n|---|---:|---:|---:|\n")
+              for w in report["windows"]:
+                  stream.write(f"| {w['window']} | {w['planned_start']} | {w['actual_stop']} | {w['remaining']} |\n")
+              stream.write("\nHistorical baseline: [completed queue 49647340786](https://github.com/en0ma/sol/actions/runs/49647340786). Current results are distinct from that baseline. Sampled coverage is not exhaustive graph coverage or proof of live profitability.\n")
+              stream.write("\n### Machine-readable audit\n\n```json\n"+json.dumps(summary,indent=2)+"\n```\n")
+          if not report["coverage_complete"]:
+              raise RuntimeError("economic candidate queue remains incomplete: "+str(report["unattempted_candidates"]))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/economic-queue-terminal-coverage.json
+          if-no-files-found: error

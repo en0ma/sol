@@ -1,0 +1,183 @@
+name: M5 Retained Dec15 Positive Replay
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - "arb/m5_retained_positive_replay.py"
+      - "arb/source_snapshot_manifest.py"
+      - "arb/fixture_quote_execution_pipeline.py"
+      - "arb/m5_economic_campaign.py"
+      - "arb/m5_fee_conversion_paths.py"
+      - ".github/workflows/m5-retained-dec15-positive-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  isolated-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install original pinned SDK and instruction dependencies
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Profile the actual retained manifest and full candidate population
+        run: |
+          python3 - <<'PY'
+          import json,os,time
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify,verified_manifest_scope
+          from arb.m5_economic_campaign import diverse_capture_order
+          from arb.m5_retained_positive_replay import read_pinned_json,DEC15_DIGESTS
+          root=Path(os.environ["RUNNER_TEMP"])
+          source=root/"source"
+          inventory=read_pinned_json(source/"economic-source-inventory.json",
+                                     DEC15_DIGESTS["economic-source-inventory.json"])
+          fixture=read_pinned_json(source/"economic-source-00137.json",
+              "816bc04589fc9e1f23c417a94a2f039f7a9194922129d6171a344b65abfe9f58")
+          start=time.perf_counter()
+          for _ in range(100):assert verify(fixture)
+          full=time.perf_counter()-start
+          start=time.perf_counter()
+          with verified_manifest_scope(fixture):
+              for _ in range(100):assert verify(fixture)
+          scoped=time.perf_counter()-start
+          candidates=inventory["candidate_routes"]
+          start=time.perf_counter()
+          ordered=diverse_capture_order(candidates,[])
+          ordering=time.perf_counter()-start
+          assert len(ordered)==len(candidates)==3266
+          assert {r["id"] for r in ordered}=={r["id"] for r in candidates}
+          assert ordered==diverse_capture_order(candidates[::-1],[])
+          result={"status":"RETAINED_CPU_PROFILE_ONLY","manifest_verifications":100,
+                  "full_hash_seconds":full,"scoped_seconds":scoped,
+                  "candidate_count":len(candidates),"ordering_seconds":ordering,
+                  "profile_primary_start_preference":[],"fresh_source_capture":False,
+                  "net_profit_verified":False,"actionable":False,"broadcast":False,
+                  "live_execution_approved":False}
+          (root/"retained-cpu-profile.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-dec15-cpu-profile
+          path: ${{ runner.temp }}/retained-cpu-profile.json
+          if-no-files-found: error
+      - name: Start isolated fork and replay original accepted control
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time,os,json
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_retained_positive_replay import run_retained_positive_replay
+          rpc="http://127.0.0.1:8899"
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise SystemExit("offline simulator unavailable")
+          root=Path(os.environ["RUNNER_TEMP"])
+          result=run_retained_positive_replay(rpc,root/"source",root/"prior",root/"audit",root/"replay")
+          print(json.dumps({k:result.get(k) for k in ("status","control","source_terminal_matches","new_packets")}))
+          assert result["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED"
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retained-dec15-signed-replay
+          path: ${{ runner.temp }}/replay/
+          if-no-files-found: error
+  independent-replay-audit:
+    needs: isolated-replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49496468555
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install original pinned SDK and instruction dependencies
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: retained-dec15-signed-replay
+          path: ${{ runner.temp }}/replay
+      - name: Independently recheck both pairs of packets and source economics
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_retained_positive_replay import audit_retained_positive_replay
+          root=Path(os.environ["RUNNER_TEMP"])
+          result=audit_retained_positive_replay(root/"source",root/"prior",root/"audit",root/"replay")
+          assert result["distinct_audited_packets"]==4
+          assert result["selected"]["estimated_net"]==7018
+          (root/"retained-dec15-replay-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:result[k] for k in ("status","distinct_audited_packets","selected")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-dec15-replay-audit
+          path: ${{ runner.temp }}/retained-dec15-replay-audit.json
+          if-no-files-found: error

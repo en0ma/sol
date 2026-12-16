@@ -1,0 +1,223 @@
+name: M5 Primary 331 Native Range Refinement
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - ".github/workflows/m5-primary-331-native-range.yml"
+      - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/m5_source_indicative_route_chain.py"
+      - "arb/m5_economic_campaign.py"
+      - "arb/m5_signed_start_mint_economics.py"
+      - "arb/next_ten_pair_fixture_export.py"
+      - "arb/next_ten_signed_atomic_offline.py"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  select-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Reprice original blocked native samples
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import archived_dlmm_capacity_plan
+          root=Path(os.environ["RUNNER_TEMP"])
+          plan=archived_dlmm_capacity_plan(root/"source",root/"prior",root/"audit",baseline_run=46540030543,extended_range=True)
+          assert plan["original_blocked_samples"]==509 and plan["original_blocked_routes"]==77
+          assert plan["original_blocked_samples_by_venue"]=={"meteora_dlmm":372,"meteora_damm_v2":60,"orca":52,"raydium_clmm":25}
+          (root/"experimental-plan.json").write_text(json.dumps(plan,indent=2)+"\n")
+          matrix=[s["control"] for s in plan["selected"]]
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("matrix="+json.dumps(matrix)+"\ncount="+str(len(matrix))+"\n")
+          print(json.dumps({k:v for k,v in plan.items() if k not in ("pricing_rows","recovered","original_packets")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-range-plan
+          path: ${{ runner.temp }}/experimental-plan.json
+          if-no-files-found: error
+  isolated-controls:
+    needs: select-controls
+    if: needs.select-controls.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        control: ${{ fromJSON(needs.select-controls.outputs.matrix) }}
+    env:
+      CONTROL: ${{ matrix.control }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-range-plan
+          path: ${{ runner.temp }}/plan
+      - name: Start explicitly disconnected simulator
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          nohup "$HOME/.local/bin/surfpool" start --ci --offline --no-deploy > "$RUNNER_TEMP/offline.log" 2>&1 < /dev/null &
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise SystemExit("offline simulator unavailable")
+          PY
+      - name: Sign and simulate at original retained Clock, including rollback
+        run: |
+          test -z "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import run_archived_dlmm_control
+          root=Path(os.environ["RUNNER_TEMP"])
+          plan=json.loads((root/"plan/experimental-plan.json").read_bytes())
+          result=run_archived_dlmm_control("http://127.0.0.1:8899",root/"source",root/"prior",root/"audit",plan,root/"control",control=os.environ["CONTROL"])
+          print(json.dumps({k:result.get(k) for k in ("status","control","source_terminal_matches","new_packets")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-range-control-${{ matrix.control }}
+          path: ${{ runner.temp }}/control/
+          if-no-files-found: error
+  independent-audit:
+    needs: [select-controls, isolated-controls]
+    if: always() && needs.select-controls.result == 'success' && (needs.isolated-controls.result == 'success' || needs.isolated-controls.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-source-fixtures
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-separate-economic-campaign
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-economic-independent-audit
+          path: ${{ runner.temp }}/audit
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46540030543
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-range-plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@v4
+        if: needs.select-controls.outputs.count != '0'
+        with:
+          pattern: native-range-control-*
+          path: ${{ runner.temp }}/controls
+          merge-multiple: false
+      - name: Recompute plan and independently audit retained packets
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release "$RUNNER_TEMP/controls"
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_archived_dlmm_controls
+          root=Path(os.environ["RUNNER_TEMP"])
+          plan=json.loads((root/"plan/experimental-plan.json").read_bytes())
+          controls=root/"controls"
+          for p in controls.iterdir():
+              if p.is_dir() and p.name.startswith("native-range-control-"):
+                  p.rename(p.with_name(p.name.removeprefix("native-range-control-")))
+          result=audit_archived_dlmm_controls(root/"source",root/"prior",root/"audit",plan,controls)
+          (root/"experimental-independent-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in result.items() if k not in ("rows","new_packets")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-range-independent-audit
+          path: ${{ runner.temp }}/experimental-independent-audit.json
+          if-no-files-found: error

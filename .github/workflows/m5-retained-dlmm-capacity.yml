@@ -1,0 +1,94 @@
+name: M5 Retained DLMM Directional Capacity Regression
+on:
+  push:
+    branches: ["staging/m5-*"]
+    paths:
+      - "arb/meteora_dlmm_bin_quote.py"
+      - "arb/meteora_dlmm_source_bin_decoder.py"
+      - "arb/m5_three_hop_atomic_inventory.py"
+      - "arb/m5_economic_campaign.py"
+      - ".github/workflows/m5-retained-dlmm-capacity.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original-account-capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - name: Download original December 9 source inventory
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48395337034
+          name: m5-three-hop-source-fixtures
+          path: ${{ runner.temp }}/retained-source
+      - name: Recompute six original DLMM capacity observations
+        env:
+          SOURCE: ${{ runner.temp }}/retained-source/triangles
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          from arb.source_snapshot_manifest import verify
+          from arb.m5_three_hop_atomic_inventory import (
+              source_dlmm_direction_hint,source_cliff_hints,audit_source_dlmm_capacity_hints,
+              DLMM_EMPTY_HINT,DLMM_FEE_ZERO_HINT,DLMM_CAPACITY_HINT_POLICY)
+          from arb.m5_economic_campaign import primary_fragile_capacity_directions
+          root=Path(os.environ["SOURCE"])
+          raw=(root/"three-hop-inventory.json").read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=="d07bd42bdeda667cdaeb44a64a6462e69313f280cf8c0c54958cfc0f7b693124"
+          expected={
+              "3H-116":("84fee869536748446be0ee7e09b9f2234b6395ed267d2da88f2a96ab964c8785",DLMM_FEE_ZERO_HINT),
+              "3H-43":("1ea83ef286f42ba6d289d01d065aef63c11034c3248ce5af0809e44f4bba8eee",DLMM_EMPTY_HINT),
+              "3H-98":("15ffd11372861365310f76f059016a0b58a453c3544d67c9dbc8befbb127ef6c",DLMM_EMPTY_HINT),
+              "3H-139":("1691f6135496d6926d491f9d19bd8617f5ca60a7086020d721aadad2aa19939f",DLMM_EMPTY_HINT),
+              "3H-55":("4845445894241b034478f01bbc6810af277297e4fa41b538b3b691891e4eb1c4",DLMM_EMPTY_HINT),
+              "3H-247":("9a0ede0c018e404357e6896258aa76f47a7e19b6620d50ddf39907be6967b681",DLMM_EMPTY_HINT)}
+          rows={r["id"]:r for r in json.loads(raw)["routes"]}
+          report=[]; audited_rows=[]
+          for rid,(digest,status) in expected.items():
+              row=rows[rid]
+              source=(root/row["fixture"]).read_bytes()
+              assert hashlib.sha256(source).hexdigest()==digest==row["source_fixture_sha256"]
+              fixture=json.loads(source)
+              verify(fixture)
+              hint=source_dlmm_direction_hint(fixture,0)
+              assert hint is not None and hint["status"]==status,(rid,hint)
+              assert hint["pool"]==row["pools"][0]
+              assert hint["input_mint"]==row["mints"][0]
+              assert hint["source_slot"]==fixture["state_accounts_observed_slot"]
+              assert hint["manifest_sha256"]==fixture["state_account_manifest_sha256"]
+              if rid=="3H-116":
+                  assert hint["gross_output_capacity"]=="1" and hint["net_output_ceiling"]=="0"
+                  assert hint["output_fee_at_gross_capacity"]=="1"
+                  assert hint["funded_bin_ceilings"]==[{"bin_id":-467,"gross_output":1,
+                      "effective_fee_rate":100000,"output_fee":1,"net_output_ceiling":0}]
+              else:
+                  assert hint["gross_output_capacity"]=="0"
+              hints,errors=source_cliff_hints(fixture)
+              current={**row,"source_cliff_hints":hints,"source_cliff_hint_errors":errors,
+                       "source_dlmm_capacity_policy":DLMM_CAPACITY_HINT_POLICY}
+              audited=audit_source_dlmm_capacity_hints(current,fixture)
+              assert hint in audited["direction_hints"]
+              audited_rows.append(current)
+              report.append({"id":rid,"fixture_sha256":digest,"hint":hint,
+                             "audit":audited})
+          directions=primary_fragile_capacity_directions(audited_rows)
+          assert all(("meteora_dlmm",r["pools"][0],r["mints"][0]) in directions
+                     for r in audited_rows)
+          out={"status":"RETAINED_DLMM_CAPACITY_RECOMPUTED","source_run":48395337034,
+               "source_fixtures":len(report),"rows":report,"fresh_source_capture":False,
+               "signed_simulation_verified":False,"net_profit_verified":False,
+               "actionable":False,"broadcast":False,"live_execution_approved":False}
+          Path("retained-dlmm-capacity.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps({"status":out["status"],"source_fixtures":len(report)}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retained-dlmm-capacity-regression
+          path: retained-dlmm-capacity.json
+          if-no-files-found: error

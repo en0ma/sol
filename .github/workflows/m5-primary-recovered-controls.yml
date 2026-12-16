@@ -1,0 +1,197 @@
+name: M5 Latest Primary Recovered Signed Controls
+on:
+  push:
+    branches: ["perf/m5-primary-promoted-controls-*"]
+    paths:
+      - "arb/m5_primary_recovered_controls.py"
+      - "arb/m5_economic_campaign.py"
+      - "tests/test_m5_primary_recovered_controls.py"
+      - ".github/workflows/m5-primary-recovered-controls.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  signed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-source-1
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-1
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49780396798
+          github-token: ${{ github.token }}
+          pattern: primary-promoted-replay-window-*
+          path: ${{ runner.temp }}/windows
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49780396798
+          github-token: ${{ github.token }}
+          name: primary-promoted-cumulative
+          path: ${{ runner.temp }}/cumulative
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/historical
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49717045095
+          github-token: ${{ github.token }}
+          pattern: sdk-recovered-audit-*
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49747688211
+          github-token: ${{ github.token }}
+          pattern: sparse-recovered-audit-*
+          path: ${{ runner.temp }}/prior
+      - name: Install pinned native reference and dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_primary_recovered_controls.py -v
+      - name: Independently bind and sign both recovered controls in isolated forks
+        run: |
+          bash ci/install_surfpool.sh
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from arb.m5_primary_recovered_controls import run
+          p=Path(os.environ["RUNNER_TEMP"])
+          run(p,p/"controls")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: primary-recovered-signed
+          path: ${{ runner.temp }}/controls/
+          if-no-files-found: error
+  independent:
+    needs: signed
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-source-1
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-continuation-evidence-1
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49712922465
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49780396798
+          github-token: ${{ github.token }}
+          pattern: primary-promoted-replay-window-*
+          path: ${{ runner.temp }}/windows
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49780396798
+          github-token: ${{ github.token }}
+          name: primary-promoted-cumulative
+          path: ${{ runner.temp }}/cumulative
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49647340786
+          github-token: ${{ github.token }}
+          name: m5-economic-queue-terminal-coverage
+          path: ${{ runner.temp }}/historical
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49717045095
+          github-token: ${{ github.token }}
+          pattern: sdk-recovered-audit-*
+          path: ${{ runner.temp }}/prior
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49747688211
+          github-token: ${{ github.token }}
+          pattern: sparse-recovered-audit-*
+          path: ${{ runner.temp }}/prior
+      - name: Install pinned native reference and dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_primary_recovered_controls.py -v
+      - uses: actions/download-artifact@v4
+        with:
+          name: primary-recovered-signed
+          path: ${{ runner.temp }}/controls
+      - name: Independently reprice and audit signed native parity and rollback
+        run: |
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_primary_recovered_controls import audit
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=audit(p,p/"controls")
+          (p/"primary-recovered-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k not in ("rows","historical_replay")}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Latest primary recovered control audit\n\n"+json.dumps(summary,indent=2)+"\n")
+          if not result["native_recovery_gate"]:
+              raise RuntimeError("Recovered routes require further native or signed review")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: primary-recovered-independent
+          path: ${{ runner.temp }}/primary-recovered-audit.json
+          if-no-files-found: error

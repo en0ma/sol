@@ -1,0 +1,190 @@
+"""A continuous scanner cannot upgrade topology to profitability or execution."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from arb.continuous_source_scanner import scan_once,run,shadow_freshness,shadow_current_candidates
+from arb.m5_seven_venue_route_scan import ORDER
+
+SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
+RPC="http://127.0.0.1:8899"
+
+
+def fixture():
+    pools={
+        "orca":[("p-ab","A","B"),("p-ca","C","A")],
+        "raydium_cpmm":[("p-bc","B","C")],
+    }
+    source={venue:[] for venue in ORDER}
+    for venue,rows in pools.items():
+        source[venue]=[{"venue":venue,"pool":address,"mints":[a,b],
+                        "authenticated":True,"slot":100,**SAFE}
+                       for address,a,b in rows]
+    return {"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+            "authenticated_pools":source,**SAFE}
+
+
+def graph(*starts):
+    return {"status":"SOURCE_AUTHENTICATED_ROUTE_DISCOVERY_ONLY",
+            "routes":[{"hops":3,"start_mint":mint} for mint in starts],
+            "cycle_coverage_by_hops":{"3":{"truncated":False}},**SAFE}
+
+
+class ContinuousReadOnlyScannerTests(unittest.TestCase):
+    def test_topology_not_profitability_or_signed_execution(self):
+        with patch("arb.continuous_source_scanner.local_rpc_only"):
+            report=scan_once(RPC,{"pools":[]},
+                source_probe=lambda *_args,**_kw:fixture(),
+                route_builder=lambda *_args,**_kw:graph("A","B"),
+                target_unique_starts=200)
+        self.assertEqual(report["source_topology_unique_start_mints"],3)
+        self.assertEqual(report["selected_graph_unique_start_mints"],2)
+        self.assertFalse(report["target_met_on_topology"])
+        self.assertIsNone(report["profitable_routes"])
+        self.assertIsNone(report["signed_rollback_verified_start_mints"])
+        self.assertEqual(report["quoted_routes"],0)
+        self.assertFalse(report["actionable"])
+        self.assertFalse(report["broadcast"])
+
+    def test_unverified_pool_and_non_topology_graph_start_fail_closed(self):
+        with patch("arb.continuous_source_scanner.local_rpc_only"):
+            with self.assertRaisesRegex(ValueError,"graph start"):
+                scan_once(RPC,{"pools":[]},
+                    source_probe=lambda *_args,**_kw:fixture(),
+                    route_builder=lambda *_args,**_kw:graph("Z"))
+            malformed=fixture()
+            malformed["authenticated_pools"]["orca"][0]["authenticated"]=False
+            with self.assertRaisesRegex(ValueError,"untrusted source"):
+                scan_once(RPC,{"pools":[]},
+                    source_probe=lambda *_args,**_kw:malformed,
+                    route_builder=lambda *_args,**_kw:graph("A"))
+
+    def test_failure_is_recorded_without_replaying_previous_success(self):
+        calls=[]
+        outcomes=[
+            {"status":"READ_ONLY_COVERAGE_SCAN_NOT_PROFITABILITY_VERIFIED",
+             "source_topology_unique_start_mints":3,**SAFE},
+            ValueError("source fork unavailable")
+        ]
+        def scan(*_args,**_kwargs):
+            item=outcomes.pop(0)
+            if isinstance(item,Exception):
+                raise item
+            return item
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("arb.continuous_source_scanner.local_rpc_only"):
+                run(RPC,{"pools":[]},directory,max_scans=2,
+                    interval_seconds=1,sleeper=calls.append,scan=scan)
+            history=[json.loads(x) for x in
+                     (Path(directory)/"history.jsonl").read_text().splitlines()]
+            latest=json.loads((Path(directory)/"latest.json").read_text())
+        self.assertEqual(len(history),2)
+        self.assertEqual(calls,[1])
+        self.assertEqual(latest["status"],"SOURCE_SCAN_FAILED")
+        self.assertNotIn("source_topology_unique_start_mints",latest)
+        self.assertIsNone(latest["profitable_routes"])
+        self.assertFalse(latest["actionable"])
+
+    def test_bad_schedule_rejected(self):
+        with patch("arb.continuous_source_scanner.local_rpc_only"):
+            with self.assertRaisesRegex(ValueError,"schedule"):
+                run(RPC,{"pools":[]},"unused",interval_seconds=0,max_scans=1)
+
+
+
+class ShadowFreshnessTests(unittest.TestCase):
+    def test_publication_slot_excludes_previously_fresh_models(self):
+        ranked=[{"id":"a"},{"id":"b"}]
+        observations=[{"id":"a","freshness":shadow_freshness(100,101,103,8),**SAFE},
+            {"id":"b","freshness":shadow_freshness(108,108,110,8),**SAFE}]
+        self.assertEqual(shadow_current_candidates(ranked,observations,110,8),[ranked[1]])
+        self.assertFalse(observations[0]["freshness"]["same_bank_attested"])
+        with self.assertRaisesRegex(ValueError,"slot evidence"):
+            shadow_current_candidates(ranked,observations,109,8)
+        observations[0]["freshness"]["within_slot_lag_budget"]=False
+        with self.assertRaisesRegex(ValueError,"slot evidence"):
+            shadow_current_candidates(ranked,observations,110,8)
+
+    def test_rejects_invalid_or_regressing_clock(self):
+        for values in ((101,100,101,8),(100,103,102,8),(100,101,102,-1),(True,101,102,8)):
+            with self.subTest(values=values),self.assertRaises(ValueError):
+                shadow_freshness(*values)
+
+    def test_shadow_mode_does_not_use_fixed_pool_cap(self):
+        source=fixture()
+        source["source_pool_count_limit"]=None
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":"source",
+                "SURFPOOL_EXPLICITLY_OFFLINE":""}),patch(
+                "arb.continuous_source_scanner.local_rpc_only"),patch(
+                "arb.continuous_source_scanner.shadow_economic_scan",return_value={"status":"shadow"}) as shadow:
+            def probe(*args,**kwargs):
+                self.assertIsNone(kwargs["maximum_per_venue"])
+                self.assertTrue(kwargs["batch_pool_headers"])
+                self.assertTrue(kwargs["allow_contextual_timestamp_dlmm"])
+                return source
+            self.assertEqual(scan_once(RPC,{"pools":[]},source_probe=probe,shadow_directory="unused"),
+                {"status":"shadow"})
+            shadow.assert_called_once()
+        with patch.dict("os.environ",{"SURFPOOL_DATASOURCE_RPC_URL":"",
+                "SURFPOOL_EXPLICITLY_OFFLINE":"1"}),patch("arb.continuous_source_scanner.local_rpc_only"):
+            with self.assertRaisesRegex(ValueError,"source-backed"):
+                scan_once(RPC,{"pools":[]},source_probe=lambda *a,**k:source,shadow_directory="unused")
+
+
+class ShadowPriorityFeeTests(unittest.TestCase):
+    def test_wrapped_sol_priority_scenario_reprices_integer_lamports(self):
+        from arb.m5_signed_start_mint_economics import modeled_priority_fee_sensitivity,WSOL
+        from arb.blockzilla_size_plan import MESSAGE_FEE_SCENARIO
+        source={"route_mints":[WSOL,"B",WSOL],"state_accounts_observed_slot":42,
+            "state_account_manifest_sha256":"a"*64,**SAFE}
+        clock={"clock":{"slot":42,"unix_timestamp":100},"source_slot":42,**SAFE}
+        gross=10000+MESSAGE_FEE_SCENARIO
+        sample={"amount":100000,"output":100000+gross,"gross":gross,
+            "estimated_message_fee":MESSAGE_FEE_SCENARIO,"estimated_net":10000,
+            "status":"PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY","net_profit_verified":False,**SAFE}
+        with patch("arb.source_snapshot_manifest.verify"),patch(
+                "arb.next_ten_fork_pool_probe.contextual_pricing_clock",return_value=clock):
+            result=modeled_priority_fee_sensitivity(source,sample=sample,pricing_clock=clock)
+            self.assertEqual(result["scenarios"][0]["modeled_net"],10000)
+            self.assertEqual(result["scenarios"][3]["hypothetical_priority_fee_lamports"],40000)
+            self.assertEqual(result["scenarios"][3]["modeled_net"],-30000)
+            self.assertFalse(result["live_fee_quote_verified"])
+            self.assertIsNone(result["observed_compute_units"])
+            with self.assertRaisesRegex(ValueError,"invalid positive"):
+                modeled_priority_fee_sensitivity(source,sample={**sample,"estimated_net":10001},
+                    pricing_clock=clock)
+
+
+class ShadowRotationTests(unittest.TestCase):
+    def test_rotation_retains_full_manifest_and_wraps(self):
+        from arb.m5_economic_campaign import rotate_shadow_candidates,candidate_manifest
+        rows=[]
+        for i in range(3):
+            legs=[{"venue":"orca","pool":f"p{i}","input":"A","output":"B"},
+                {"venue":"raydium_cpmm","pool":f"q{i}","input":"B","output":"A"}]
+            rows.append({"hops":2,"start_mint":"A","legs":legs,**SAFE})
+        rotated,proof=rotate_shadow_candidates(rows,4)
+        self.assertEqual(rotated,rows[1:]+rows[:1])
+        self.assertEqual(proof["normalized_offset"],1)
+        self.assertEqual(proof["canonical_candidate_inventory_sha256"],candidate_manifest(rows)[1])
+        self.assertEqual(rotate_shadow_candidates([],4)[0],[])
+        with self.assertRaises(ValueError):
+            rotate_shadow_candidates(rows,-1)
+
+    def test_continuous_rotation_advances_by_actual_attempts(self):
+        offsets=[]
+        def scan(*args,**kwargs):
+            offset=kwargs["shadow_rotation_offset"]
+            offsets.append(offset)
+            if len(offsets)==2:
+                raise ValueError("source unavailable")
+            return {"capture_attempts":2,"capture_rotation":{"requested_offset":offset},**SAFE}
+        with tempfile.TemporaryDirectory() as root,patch("arb.continuous_source_scanner.local_rpc_only"):
+            run(RPC,{"pools":[]},root,max_scans=3,candidate_budget=3,shadow=True,
+                interval_seconds=1,sleeper=lambda _:None,scan=scan)
+        self.assertEqual(offsets,[0,2,2])
+
+
+if __name__=="__main__":
+    unittest.main()
