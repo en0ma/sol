@@ -1,9 +1,11 @@
-name: M5 Whirlpool Retained Native Step Recovery
+name: M5 Retained Whirlpool and DLMM Order Step Recovery
 on:
   push:
     branches: ["perf/m5-orca-zero-step-*"]
     paths:
       - "arb/m5_orca_step_replay.py"
+      - "arb/meteora_dlmm_bin_quote.py"
+      - "arb/orca_multitick_quote.py"
       - ".github/workflows/m5-orca-step-replay.yml"
   workflow_dispatch:
 permissions:
@@ -84,20 +86,23 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m pip install --disable-pip-version-check solders==0.26.0
-          python3 -m unittest tests.test_orca_zero_steps
+          python3 -m unittest tests.test_orca_zero_steps tests.test_dlmm_order_dust
           python3 - <<'PY'
           import os,json
           from pathlib import Path
           from arb.m5_orca_step_replay import replay
           root=Path(os.environ["RUNNER_TEMP"])
-          result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]))
-          (root/"orca-step-replay.json").write_text(json.dumps(result,indent=2)+"\n")
-          print(json.dumps({"window":result["window"],"attempted":len(result["rows"]),"complete":sum(r["experiment"]["complete"] for r in result["rows"])}))
+          for experiment in ("orca","dlmm_order"):
+              result=replay(root/"source",root/"evidence",root/"terminal/economic-queue-terminal-coverage.json",window=int(os.environ["WINDOW"]),experiment=experiment)
+              (root/(experiment+"-step-replay.json")).write_text(json.dumps(result,indent=2)+"\n")
+              print(json.dumps({"experiment":experiment,"window":result["window"],"attempted":len(result["rows"]),"complete":sum(r["experiment"]["complete"] for r in result["rows"])}))
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: orca-step-replay-window-${{ matrix.window }}
-          path: ${{ runner.temp }}/orca-step-replay.json
+          path: |
+            ${{ runner.temp }}/orca-step-replay.json
+            ${{ runner.temp }}/dlmm_order-step-replay.json
           if-no-files-found: error
   cumulative:
     needs: replay
@@ -115,14 +120,16 @@ jobs:
           from pathlib import Path
           from arb.m5_orca_step_replay import cumulative
           root=Path(os.environ["RUNNER_TEMP"])
-          windows=[json.loads((root/"windows"/f"orca-step-replay-window-{i}"/"orca-step-replay.json").read_bytes()) for i in range(5)]
-          result=cumulative(windows)
-          (root/"orca-step-cumulative.json").write_text(json.dumps(result,indent=2)+"\n")
-          print(json.dumps(result))
+          outcomes={}
+          for experiment in ("orca","dlmm_order"):
+              windows=[json.loads((root/"windows"/f"orca-step-replay-window-{i}"/(experiment+"-step-replay.json")).read_bytes()) for i in range(5)]
+              outcomes[experiment]=cumulative(windows,experiment=experiment)
+          (root/"orca-step-cumulative.json").write_text(json.dumps(outcomes,indent=2)+"\n")
+          print(json.dumps(outcomes))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
-              f.write("## Whirlpool retained native step recovery\n\n"+json.dumps(result,indent=2)+"\n")
-          if not result["native_nonregression"] or result["new_positive_routes"]:
-              raise RuntimeError("Whirlpool experiment blocked by native regression or new unattempted positive models")
+              f.write("## Separate retained step experiments against promoted baseline\n\n"+json.dumps(outcomes,indent=2)+"\n")
+          if any(not r["native_nonregression"] or r["new_positive_routes"] for r in outcomes.values()):
+              raise RuntimeError("Step experiment blocked by native regression or changed positive models")
           PY
       - uses: actions/upload-artifact@v4
         if: always()

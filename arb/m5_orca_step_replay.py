@@ -3,7 +3,7 @@ from pathlib import Path
 from arb.m5_economic_campaign import SAFE,_fixture,source_size_grid,economic_size_plan,downstream_boundary_policy,rank_positive
 from arb.m5_full_sdk_replay import bind_window,compare_complete_amounts,metrics,COUNTS
 from arb.m5_retained_unpriced_recovery import complete
-from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope,sdk_zero_net_order_fee_scope,SDK_ZERO_NET_ORDER_FEE_POLICY
 from arb.orca_multitick_quote import orca_zero_step_scope,ORCA_ZERO_STEP_POLICY
 
 
@@ -16,7 +16,10 @@ def rankable_replay_row(original,grid,plan,metadata):
     return row
 
 
-def replay(source_dir,evidence_dir,terminal_path,*,window):
+def replay(source_dir,evidence_dir,terminal_path,*,window,experiment="orca"):
+    if experiment not in ("orca","dlmm_order"):
+        raise ValueError("unknown retained step experiment")
+    policy=ORCA_ZERO_STEP_POLICY if experiment=="orca" else SDK_ZERO_NET_ORDER_FEE_POLICY
     captured,report,offset,digests=bind_window(source_dir,evidence_dir,terminal_path,window)
     originals={r["id"]:r for r in captured}
     rows=[];baseline_rows=[];experiment_rows=[]
@@ -29,9 +32,9 @@ def replay(source_dir,evidence_dir,terminal_path,*,window):
         if grid!=old["size_grid"]:
             raise ValueError("Whirlpool retained grid identity differs")
         with sdk_zero_output_step_scope():
-            with orca_zero_step_scope(False):
+            with orca_zero_step_scope(False),sdk_zero_net_order_fee_scope(False):
                 baseline,meta=economic_size_plan(fixture,grid,**options)
-            with orca_zero_step_scope():
+            with orca_zero_step_scope(experiment=="orca"),sdk_zero_net_order_fee_scope(experiment=="dlmm_order"):
                 candidate,new_meta=economic_size_plan(fixture,grid,**options)
                 uncached,uncached_meta=economic_size_plan(fixture,grid,memoize_native_quotes=False,**options)
                 lost,changed,omitted=compare_complete_amounts(fixture,baseline,candidate,
@@ -53,18 +56,21 @@ def replay(source_dir,evidence_dir,terminal_path,*,window):
     def ranks(priced):
         return [{**r,"id":"EC-%05d"%(offset+int(r["id"][3:]))} for r in rank_positive(priced)]
     return {"status":"WHIRLPOOL_RETAINED_STEP_COMPARISON","window":window,
-        "orca_step_policy":ORCA_ZERO_STEP_POLICY,"source_inventory_sha256":digests[0],
+        "experiment":experiment,"step_policy":policy,"source_inventory_sha256":digests[0],
         "offline_report_sha256":digests[1],"independent_audit_sha256":digests[2],
         "rows":rows,"baseline_positive":ranks(baseline_rows),"experiment_positive":ranks(experiment_rows),
         "net_profit_verified":False,**SAFE}
 
 
-def cumulative(windows):
+def cumulative(windows,*,experiment="orca"):
+    if experiment not in ("orca","dlmm_order"):
+        raise ValueError("unknown retained step experiment")
+    policy=ORCA_ZERO_STEP_POLICY if experiment=="orca" else SDK_ZERO_NET_ORDER_FEE_POLICY
     if [w["window"] for w in windows]!=list(range(5)):
         raise ValueError("Whirlpool retained window sequence differs")
     rows=[r for w in windows for r in w["rows"]]
     if len(rows)!=3133 or len({r["id"] for r in rows})!=3133 or any(
-            len(w["rows"])!=COUNTS[i][0] or w["orca_step_policy"]!=ORCA_ZERO_STEP_POLICY
+            len(w["rows"])!=COUNTS[i][0] or w["step_policy"]!=policy or w["experiment"]!=experiment
             or any(w.get(k) is not False for k in (*SAFE,"net_profit_verified"))
             for i,w in enumerate(windows)):
         raise ValueError("Whirlpool retained population differs")
@@ -79,7 +85,7 @@ def cumulative(windows):
     if (baseline_count,baseline_costed,len(baseline_positive))!=(2295,2157,4):
         raise ValueError("promoted DLMM baseline did not reproduce")
     return {"status":"WHIRLPOOL_RETAINED_STEP_COMPARISON_CUMULATIVE",
-        "orca_step_policy":ORCA_ZERO_STEP_POLICY,"attempted":len(rows),"unattempted":0,
+        "experiment":experiment,"step_policy":policy,"attempted":len(rows),"unattempted":0,
         "baseline_complete":baseline_count,"baseline_costed":baseline_costed,
         "experiment_complete":sum(r["experiment"]["complete"] for r in rows),
         "experiment_costed":sum(r["experiment"]["costed"] for r in rows),
