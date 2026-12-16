@@ -1,4 +1,4 @@
-name: M5 Three Hop Atomic Build And Surfpool Simulation Inventory
+name: M5 Primary Atomic Inventory and Cumulative Economic Campaign
 on:
   pull_request:
     paths:
@@ -14,6 +14,7 @@ on:
       - "arb/m5_offline_candidate_fork.py"
       - ".github/workflows/m5-economic-continuation-window.yml"
       - ".github/workflows/m5-economic-queue-final-audit.yml"
+      - "docs/M5_CUMULATIVE_CAMPAIGN.md"
       - "arb/m5_fee_conversion_paths.py"
       - "arb/m5_fee_conversion_source.py"
       - "arb/m5_fee_conversion_audit.py"
@@ -69,6 +70,15 @@ concurrency:
   group: m5-three-hop-inventory-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: false
 jobs:
+  retained-cumulative-campaign:
+    name: Last audited cumulative campaign (historical baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Display retained baseline and evidence links (not fresh results)
+        run: cat docs/M5_CUMULATIVE_CAMPAIGN.md >> "$GITHUB_STEP_SUMMARY"
+
   primary-native-sdk:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
