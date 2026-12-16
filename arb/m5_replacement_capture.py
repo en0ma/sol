@@ -102,19 +102,29 @@ def load_prior(root):
 
 def audit_capture(root):
     p=Path(root)
-    plan,_,primary,selected=bind_plan(p)
-    prior,prior_hashes=load_prior(p)
+    return audit_bound_capture(p,bind_plan(p),plan_sha=PLAN_SHA,terminal_policy=TERMINAL_POLICY)
+
+
+def audit_bound_capture(root,binding,*,plan_sha,terminal_policy,prior_loader=load_prior):
+    """Common independently rechecked acceptance gate for a pinned route manifest."""
+    p=Path(root)
+    plan,_,primary,selected=binding
+    count=len(plan["window"]["candidate_routes"])
+    queue_sha=plan["window"]["window_candidate_inventory_sha256"]
+    if canonical_digest(plan)!=plan_sha or len(selected)!=count:
+        raise ValueError("replacement bound plan changed")
+    prior,prior_hashes=prior_loader(p)
     source,source_hash=load(p/"source/economic-source-inventory.json")
     report,report_hash=load(p/"results/economic-offline-report.json")
     independent,audit_hash=load(p/"results/economic-independent-audit.json")
     validate_candidate_manifest(source,primary)
-    if (source["continuation_window"]!=plan["window"] or source["candidate_count"]!=COUNT
-            or source["candidate_inventory_sha256"]!=QUEUE_SHA or len(source["routes"])!=COUNT
+    if (source["continuation_window"]!=plan["window"] or source["candidate_count"]!=count
+            or source["candidate_inventory_sha256"]!=queue_sha or len(source["routes"])!=count
             or source["unattempted_candidates"]!=0):
         raise ValueError("replacement source workload incomplete or differs")
     rows,packets=audited_attempt_rows(source,report,independent,
         global_rows=plan["window"]["candidate_routes"],source_sha256=source_hash,report_sha256=report_hash)
-    counts=progress_counts(rows,COUNT)
+    counts=progress_counts(rows,count)
     if any(counts[k] for k in ("unattempted_candidates","unattempted_pricing_candidates","unattempted_positive_candidates")):
         raise ValueError("replacement workload incomplete")
     if packets&prior:
@@ -124,9 +134,11 @@ def audit_capture(root):
         if r["status"]=="SOURCE_CAPTURED" and (
                 r["source_slot"]<=parent["source_slot"] or r["fixture_sha256"]==parent["fixture_sha256"]):
             raise ValueError("replacement source context not newer than retained parent")
-        r.update(parent_retry_id=parent["retry_id"],parent_original_id=parent["original_id"])
-    return {"policy":TERMINAL_POLICY,"candidate_count":COUNT,
-        "candidate_inventory_sha256":QUEUE_SHA,"plan_sha256":PLAN_SHA,
+        r.update(parent_retry_id=parent["retry_id"],parent_original_id=parent["original_id"],
+            **({"replacement_stage":parent["stage"],"stage_local_id":parent["stage_local_id"]}
+               if "stage" in parent else {}))
+    return {"policy":terminal_policy,"candidate_count":count,
+        "candidate_inventory_sha256":queue_sha,"plan_sha256":plan_sha,
         "source_sha256":source_hash,"report_sha256":report_hash,"audit_sha256":audit_hash,
         "prior_evidence":prior_hashes,"prior_distinct_packets":len(prior),
         "distinct_new_packets":len(packets),"rows":rows,**counts,
