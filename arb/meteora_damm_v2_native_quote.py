@@ -4,11 +4,37 @@ Python marshals authenticated source Pool bytes and fork Clock only. It does
 NOT implement swap math, dynamic fees, curves or a second pricing engine.
 """
 import base64,json,subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from arb.meteora_damm_v2 import PROGRAM,decode
 DEFAULT_BINARY="tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference"
+DAMM_PARTIAL_TARGET_POLICY="DAMM_OFFICIAL_PARTIAL_FILL_EXACT_RECHECK_TARGET_V1"
+_partial_capacity_targets=ContextVar("damm_partial_capacity_targets",default=False)
+
+
+def active_damm_partial_target_policy():
+    return DAMM_PARTIAL_TARGET_POLICY if _partial_capacity_targets.get() else None
+
+
+@contextmanager
+def damm_partial_target_scope(enabled=True):
+    if type(enabled) is not bool:
+        raise ValueError("explicit DAMM partial target policy required")
+    token=_partial_capacity_targets.set(enabled)
+    try:
+        yield
+    finally:
+        _partial_capacity_targets.reset(token)
 
 def quote_pool_account(account,*,mint_in,amount_in,fork_unix_timestamp,
                        fork_clock_slot,binary=DEFAULT_BINARY):
+    return _quote_pool_account(account,mint_in=mint_in,amount_in=amount_in,
+        fork_unix_timestamp=fork_unix_timestamp,fork_clock_slot=fork_clock_slot,binary=binary,
+        partial_capacity_probe=False)
+
+
+def _quote_pool_account(account,*,mint_in,amount_in,fork_unix_timestamp,
+                       fork_clock_slot,binary=DEFAULT_BINARY,partial_capacity_probe=False):
     if (not isinstance(account,dict) or account.get("owner")!=PROGRAM or
             account.get("executable") is not False):
         raise ValueError("authenticated Meteora pool owner required")
@@ -26,6 +52,8 @@ def quote_pool_account(account,*,mint_in,amount_in,fork_unix_timestamp,
              "input_is_a":mint_in==state["token_a_mint"],
              "fork_unix_timestamp":fork_unix_timestamp,
              "fork_clock_slot":fork_clock_slot}
+    if partial_capacity_probe:
+        request["partial_capacity_probe"]=True
     try:
         result=subprocess.run([binary],input=json.dumps(request),text=True,
                               capture_output=True,timeout=60,check=False)
@@ -34,15 +62,26 @@ def quote_pool_account(account,*,mint_in,amount_in,fork_unix_timestamp,
     if result.returncode:
         raise ValueError("official Meteora SDK rejected source pool: "+result.stderr[-250:])
     reply=json.loads(result.stdout)
-    if (not isinstance(reply,dict) or reply.get("status")!="OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT"
+    expected_status=("OFFICIAL_METEORA_DAMM_V2_PARTIAL_CAPACITY_PROBE" if partial_capacity_probe
+                     else "OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT")
+    if (not isinstance(reply,dict) or reply.get("status")!=expected_status
             or reply.get("official_repository_revision")!="5398b5c7c534de014091132da37c6478cce671a8"
             or type(reply.get("amount_in")) is not int or reply["amount_in"]!=amount_in
-            or type(reply.get("amount_left")) is not int or reply["amount_left"]!=0
+            or type(reply.get("amount_left")) is not int or not 0<=reply["amount_left"]<=amount_in
+            or (not partial_capacity_probe and reply["amount_left"]!=0)
             or any(reply.get(k) is not False for k in ("actionable","broadcast","live_execution_approved"))):
         raise ValueError("official Meteora SDK result incomplete or inconsistent")
     amount=reply.get("amount_out")
     if type(amount)is not int or not 0<amount<2**64:
         raise ValueError("official Meteora SDK returned invalid amount")
+    if partial_capacity_probe:
+        used=reply.get("included_fee_input_amount");net=reply.get("excluded_fee_input_amount")
+        if (type(used) is not int or type(net) is not int or not 0<net<=used<=amount_in
+                or (reply["amount_left"]==0 and used!=amount_in)
+                or (reply["amount_left"]>0 and used>=amount_in)):
+            raise ValueError("official partial-fill input accounting invalid")
+        return {**reply,"partial_capacity_only":True,"eligible_for_route_quote":False,
+            "net_profit_verified":False,"actionable":False,"broadcast":False,"live_execution_approved":False}
     return {**reply,"native_pricing_engine":"OFFICIAL_METEORA_RUST_SDK",
             "native_pricing_single_implementation":True,
             "actionable":False,"broadcast":False,"live_execution_approved":False}
@@ -148,3 +187,33 @@ def source_range_size_plan(fixture,*,amount_in):
         "input_mint":mint,"input_base_units":amount_in,"pricing_clock":clock,
         "samples":samples,"candidate_amounts":candidates[:3],
         "protocol_exact_verified":False,**safe}
+
+
+def partial_capacity_exact_targets(account,*,mint_in,amount_in,fork_unix_timestamp,fork_clock_slot,
+                                   binary=DEFAULT_BINARY):
+    """Use official partial input solely to locate candidate FULL-fill sizes.
+
+    The SDK amount_left is fee-excluded for input-fee pools; never subtract
+    it from gross requested input. Recheck each proposed consumed input with
+    the exact-input entrypoint, never forward a partial output into a route.
+    """
+    options=dict(mint_in=mint_in,fork_unix_timestamp=fork_unix_timestamp,
+        fork_clock_slot=fork_clock_slot,binary=binary)
+    partial=_quote_pool_account(account,amount_in=amount_in,partial_capacity_probe=True,**options)
+    used=partial["included_fee_input_amount"]
+    candidates=[];measurements=[]
+    for candidate in dict.fromkeys((used,used-1,used//2)):
+        if not 0<candidate<=amount_in:
+            continue
+        try:
+            exact=quote_pool_account(account,amount_in=candidate,**options)
+        except ValueError:
+            measurements.append({"input":candidate,"status":"EXACT_INPUT_BLOCKED","output":None})
+        else:
+            candidates.append(candidate)
+            measurements.append({"input":candidate,"status":"EXACT_INPUT_MODEL_ONLY","output":exact["amount_out"]})
+    return {"policy":DAMM_PARTIAL_TARGET_POLICY,"requested_input":amount_in,
+        "partial_gross_consumed":used,"partial_fee_excluded_remaining":partial["amount_left"],
+        "partial_output_not_route_quote":partial["amount_out"],"exact_rechecks":measurements,
+        "candidate_amounts":candidates,"net_profit_verified":False,
+        "actionable":False,"broadcast":False,"live_execution_approved":False}

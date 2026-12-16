@@ -23,9 +23,15 @@ fn quote(root:Value)->Result<Value,String>{
     let slot=unsigned(get(&root,"fork_clock_slot")?)?;
     let a_to_b=get(&root,"input_is_a")?.as_bool().ok_or("direction must be boolean")?;
     if input==0 || timestamp==0 || slot==0{return Err("signed amount/Clock missing".into());}
-    let result=get_quote(&pool,timestamp,slot,input,a_to_b,false)
+    let partial=match root.get("partial_capacity_probe") {
+        None=>false,
+        Some(v)=>v.as_bool().ok_or("partial_capacity_probe must be boolean")?,
+    };
+    let result=if partial {
+        rust_sdk::quote_partial_fill_in::get_quote(&pool,timestamp,slot,input,a_to_b,false)
+    } else {get_quote(&pool,timestamp,slot,input,a_to_b,false)}
         .map_err(|e|format!("official Meteora quote rejected pool: {e}"))?;
-    Ok(json!({"status":"OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT",
+    Ok(json!({"status":if partial {"OFFICIAL_METEORA_DAMM_V2_PARTIAL_CAPACITY_PROBE"} else {"OFFICIAL_METEORA_DAMM_V2_EXACT_INPUT"},
         "amount_in":input,"amount_out":result.output_amount,
         "amount_left":result.amount_left,"included_fee_input_amount":result.included_fee_input_amount,
         "excluded_fee_input_amount":result.excluded_fee_input_amount,
