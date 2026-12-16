@@ -1201,10 +1201,15 @@ def validate_candidate_manifest(source, primary_rows=None):
     return canonical
 
 
-def pricing_coverage(captured,rows):
+def pricing_coverage(captured,rows,*,require_complete=False):
     """Count actual complete and costed models, not just attempted calls."""
     if len(rows)>len(captured) or [r["id"] for r in rows]!=[r["id"] for r in captured[:len(rows)]]:
         raise ValueError("economic pricing attempt coverage mismatch")
+    if type(require_complete) is not bool:
+        raise ValueError("explicit economic pricing coverage policy required")
+    if require_complete and len(rows)!=len(captured):
+        raise ValueError("economic pricing coverage incomplete: "
+                         f"{len(captured)-len(rows)} captured candidates unattempted")
     counts={str(h):{"captured":0,"attempted":0,"complete":0,"costed":0,
                     "positive":0,"samples":0,"complete_samples":0,"costed_samples":0}
             for h in range(2,7)}
@@ -3326,6 +3331,8 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
         if len(rows)!=len(captured):
             raise RuntimeError("historical economic replay pricing coverage incomplete")
     _write(root/"economic-offline-report.json",report)
+    # Retain partial evidence, but do not rank a partial population for signing.
+    pricing_coverage(captured,rows,require_complete=True)
     deadline = time.monotonic()+signing_seconds
     from arb.atomic_graph_coordinator import SignedPrefixFailure
     seen = set(); rejected_signatures=set(); prefix_signatures=set(); program_cache = {}
@@ -3413,7 +3420,7 @@ def offline(rpc, directory, *, pricing_seconds=900, signing_seconds=900, primary
 
 
 def audit_economic_campaign(directory, *, primary_rows, results_directory=None,audit_seconds=1800,
-                            historical_baseline=False):
+                            historical_baseline=False,require_complete_pricing=False):
     """Independent artifact recheck; no signer, network or simulator is used.
 
     Authenticate retained source identities, independently recompute every
@@ -3471,7 +3478,7 @@ def audit_economic_campaign(directory, *, primary_rows, results_directory=None,a
         raise ValueError("historical economic replay pricing coverage incomplete")
     def load_fixture(row):
         return _fixture(root,row,historical=True) if historical is not None else _fixture(root,row)
-    coverage=pricing_coverage(captured,rows)
+    coverage=pricing_coverage(captured,rows,require_complete=require_complete_pricing)
     if any(report.get(k)!=v for k,v in coverage.items()):
         raise ValueError("economic persisted pricing coverage differs")
     deadline=time.monotonic()+audit_seconds

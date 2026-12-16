@@ -715,7 +715,7 @@ jobs:
           root=Path(os.environ["RUNNER_TEMP"])
           original=json.loads((root/"economic-primary-original"/"three-hop-inventory.json").read_text())
           report=audit_economic_campaign(root/"economic-campaign",primary_rows=original["routes"],
-              results_directory=root/"economic-results",audit_seconds=1800)
+              results_directory=root/"economic-results",audit_seconds=1800,require_complete_pricing=True)
           print(json.dumps({k:v for k,v in report.items() if k not in ("accepted","packet_signatures")}))
           PY
       - uses: actions/upload-artifact@v4

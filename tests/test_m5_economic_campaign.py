@@ -484,6 +484,14 @@ class EconomicCampaignTests(unittest.TestCase):
             report["unpriced_candidates"],report["unattempted_pricing_candidates"]),(2,1,2,1))
         self.assertEqual(report["pricing_coverage_by_hops"]["2"]["positive"],1)
         with self.assertRaises(ValueError):pricing_coverage(captured,[blocked])
+        with self.assertRaisesRegex(ValueError,"1 captured candidates unattempted"):
+            pricing_coverage(captured,[priced,blocked],require_complete=True)
+        final_blocked={**blocked,"id":"c","hops":6}
+        full=pricing_coverage(captured,[priced,blocked,final_blocked],require_complete=True)
+        self.assertEqual(full["unattempted_pricing_candidates"],0)
+        self.assertEqual(full["attempted_without_complete_model"],2)
+        with self.assertRaises(ValueError):
+            pricing_coverage(captured,[priced,blocked,final_blocked],require_complete="true")
 
     def test_explicit_graph_anchor_order(self):
         from arb.opportunity_graph import cycles
