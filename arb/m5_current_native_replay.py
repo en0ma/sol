@@ -26,15 +26,15 @@ from arb.meteora_damm_v2_sdk_boundaries import boundary_scope
 from arb.m5_offline_candidate_fork import fresh_candidate_fork,POLICY as FORK_POLICY
 from arb.m5_dlmm_depth_comparison import blocked_samples
 
-POLICY="CURRENT_PRIMARY_COMPOSED_NATIVE_RECOVERY_V1"
-CONTROL="CURRENT_PRIMARY_COMPOSED_SIGNED_CONTROL_V1"
+POLICY="CURRENT_PRIMARY_SIZING_ONLY_RECOVERY_V1"
+CONTROL="CURRENT_PRIMARY_SIZING_ONLY_SIGNED_CONTROL_V1"
 
 
 @contextmanager
 def scopes(candidate):
     if type(candidate) is not bool:
         raise ValueError("explicit native policy required")
-    with sdk_zero_output_step_scope(),sparse_zero_range_scope(),sdk_order_fee_scope(candidate),native_step_scope(candidate),consumed_input_scope(candidate),measured_target_recovery_scope(candidate),boundary_scope(candidate):
+    with sdk_zero_output_step_scope(),sparse_zero_range_scope(),sdk_order_fee_scope(False),native_step_scope(False),consumed_input_scope(False),measured_target_recovery_scope(False),boundary_scope(False):
         yield
 
 

@@ -1,7 +1,7 @@
-name: M5 Current Primary Composed Native Recovery
+name: M5 Current Primary Sizing Only Recovery
 on:
   push:
-    branches: ["research/m5-current-window-native-*"]
+    branches: ["research/m5-current-sizing-only-*"]
     paths:
       - "arb/**"
       - "tests/**"
@@ -43,9 +43,7 @@ jobs:
       - name: Install pinned native reference and candidate boundary binary
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
-          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
-          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
-          cp "$reference" "$reference-boundaries"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
@@ -103,9 +101,7 @@ jobs:
       - name: Install pinned native reference and candidate boundary binary
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
-          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
-          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
-          cp "$reference" "$reference-boundaries"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
@@ -160,9 +156,7 @@ jobs:
       - name: Install pinned native reference and candidate boundary binary
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
-          bash ci/build_meteora_damm_v2_reference.sh "$RUNNER_TEMP/boundary-build" "$RUNNER_TEMP/sdk/Cargo.lock"
-          reference=tools/meteora_damm_v2_reference/target/release/sol-meteora-damm-v2-official-reference
-          cp "$reference" "$reference-boundaries"
+          mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
