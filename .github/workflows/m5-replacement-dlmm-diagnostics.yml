@@ -1,0 +1,52 @@
+name: M5 Replacement DLMM Blocker Attribution
+on:
+  push:
+    branches: ["research/m5-replacement-dlmm-diagnostics-*"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          github-token: ${{ github.token }}
+          artifact-ids: 17080136530
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          github-token: ${{ github.token }}
+          artifact-ids: 17079647347
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          github-token: ${{ github.token }}
+          artifact-ids: 17079788617
+          path: ${{ runner.temp }}/independent
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49576845841
+          github-token: ${{ github.token }}
+          name: m5-primary-native-sdk
+          path: ${{ runner.temp }}/sdk
+      - run: |
+          python3 -m pip install solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m arb.m5_replacement_dlmm_diagnostics "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: replacement-dlmm-diagnostics-replay
+          path: ${{ runner.temp }}/replacement-sizing.json
+          if-no-files-found: error
