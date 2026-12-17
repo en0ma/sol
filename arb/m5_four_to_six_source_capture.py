@@ -356,7 +356,11 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         raise ValueError("single-slot missing required source accounts: "+
                          json.dumps({"total":len(missing),"first":detail},
                                     separators=(",",":")))
-    if any(value is not None and not isinstance(value,dict) for value in values):
+    portfolio_active = (isinstance(fee_prepared,dict)
+                        and fee_prepared.get("portfolio_policy") is not None)
+    if any(value is not None and not isinstance(value,dict)
+           and (address in route_addresses or not portfolio_active)
+           for address,value in zip(addresses,values)):
         raise ValueError("single-slot multi-hop source account data invalid")
     contextual_accounts={address:value for address,value in zip(addresses,values) if value is not None}
     accounts={key:contextual_accounts[key] for key in route_addresses if key in contextual_accounts}

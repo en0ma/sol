@@ -196,5 +196,36 @@ class ContextualReadTests(unittest.TestCase):
             self.assertEqual(prepared,self.prepared)
 
 
+class PortfolioIsolationTests(unittest.TestCase):
+    def test_malformed_optional_path_does_not_discard_valid_alternative(self):
+        from arb.m5_fee_path_portfolio import prepare_portfolio, bind_portfolio, verify_portfolio
+        from arb.m5_fee_conversion_source import read_contextual_accounts
+        base=["signed-pool","A"]
+        sample=plan([leg("p",WSOL,"A")],[leg("q",WSOL,"A")])
+        prepared=prepare_portfolio(sample,"A",base,load_leg=load_leg,
+            optional_addresses=lambda l:["optional-"+l["pool"]])
+        values={k:{"test":k} for k in prepared["combined_addresses"]}
+        values["optional-p"]="malformed"
+        parent={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
+            "route_mints":["A","B","A"],"state_accounts_observed_slot":42,
+            "state_account_count":len(base),"state_account_addresses":base,
+            "accounts":{k:values[k] for k in base},
+            "state_account_manifest_sha256":digest(values,base,42),**SAFE}
+        calls=[]
+        def rpc(keys):
+            calls.append(keys)
+            return {"context":{"slot":42},"value":[values[k] for k in keys]}
+        keys,response,selected=read_contextual_accounts(base,prepared,read_accounts=rpc)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(selected,prepared)
+        envelope,portfolio=bind_portfolio(parent,selected,
+            dict(zip(keys,response["value"])),validate_fixture=lambda f:None)
+        parent.update(fee_conversion_source=envelope,fee_conversion_portfolio=portfolio)
+        self.assertEqual(envelope["candidate_index"],1)
+        self.assertEqual([r["status"] for r in portfolio["contextual_outcomes"]],
+            ["FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED","FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED"])
+        self.assertEqual(verify_portfolio(parent,portfolio,candidate_plan=sample),[envelope])
+        self.assertNotIn("optional-p",envelope["fixture"]["accounts"])
+
 if __name__ == "__main__":
     unittest.main()

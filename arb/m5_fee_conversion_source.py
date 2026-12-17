@@ -107,6 +107,9 @@ def bind_fee_capture(parent, prepared, contextual_accounts, *, validate_fixture)
     keys = prepared["required_addresses"]
     if any(not isinstance(contextual_accounts.get(k), dict) for k in keys):
         raise ValueError("fee-only required contextual account missing")
+    if any(k in contextual_accounts and not isinstance(contextual_accounts[k], dict)
+           for k in prepared["optional_addresses"]):
+        raise ValueError("fee-only optional contextual account malformed")
     keys = [*keys, *(k for k in prepared["optional_addresses"] if k in contextual_accounts)]
     accounts = {k: contextual_accounts[k] for k in keys}
     for k in parent["state_account_addresses"]:
@@ -238,6 +241,13 @@ def read_contextual_accounts(route_addresses, prepared, *, read_accounts):
         malformed = [key for key, value in zip(requested, response["value"])
                      if key not in route_addresses and value is not None
                      and not isinstance(value, dict)]
+        if malformed and prepared.get("portfolio_policy") is not None:
+            # Retain the response for per-path partitioning. A malformed value
+            # is not equivalent to an absent optional PDA.
+            from arb.m5_fee_path_portfolio import POLICY
+            if prepared["portfolio_policy"] != POLICY:
+                raise ValueError("unknown fee portfolio policy")
+            return requested, response, prepared
         if malformed:
             prepared = {"status": "FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED",
                         "candidate_index": prepared["candidate_index"],

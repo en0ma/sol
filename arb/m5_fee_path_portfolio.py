@@ -62,6 +62,15 @@ def bind_portfolio(parent,prepared,contextual_accounts,*,validate_fixture):
     admitted=[r["candidate_index"] for r in attempts if r["status"]=="ADMITTED"]
     if admitted!=[p["candidate_index"] for p in paths] or len(admitted)!=len(set(admitted)):
         raise ValueError("fee portfolio preflight partition differs")
+    # Authenticate the exact shared parent before attempting any optional
+    # path. A malformed parent cannot be isolated as a fee-only failure.
+    from arb.source_snapshot_manifest import verify
+    verify(parent)
+    if not set(contextual_accounts) <= set(union):
+        raise ValueError("unrequested portfolio contextual account")
+    if any(contextual_accounts.get(k)!=parent["accounts"][k]
+           for k in parent["state_account_addresses"]):
+        raise ValueError("portfolio parent differs from contextual read")
     rows=[];captured=[]
     for path in paths:
         index=path["candidate_index"]
