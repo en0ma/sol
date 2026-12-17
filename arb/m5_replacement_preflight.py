@@ -141,7 +141,7 @@ def bind_active_terminal(terminal,initial,historical):
 def authorize(root,terminal_path):
     p=Path(root);pre=require_preflight(p)
     terminal,digest=load(terminal_path)
-    packets=bind_active_terminal(terminal,initial_partition(p),historical_partition(p))
+    packets=authorized_packets(p,terminal,digest)
     return {"policy":POLICY,"preflight_sha256":canonical_digest(pre),
         "active_primary_terminal_sha256":digest,"prior_distinct_packets":len(packets),
         "prior_packet_partition_sha256":canonical_digest(sorted(packets)),
@@ -155,8 +155,23 @@ def load_prior(root):
     record,_=load(p/"capture-authorization.json")
     if record!=gate:
         raise ValueError("replacement capture authorization does not reproduce")
-    value,_=load(terminal)
-    packets=bind_active_terminal(value,initial_partition(p),historical_partition(p))
+    value,digest=load(terminal)
+    packets=authorized_packets(p,value,digest)
     return packets,{"capture_authorization_sha256":canonical_digest(gate),
         "active_primary_terminal_sha256":gate["active_primary_terminal_sha256"],
         "prior_packet_partition_sha256":gate["prior_packet_partition_sha256"]}
+
+def authorized_packets(root,terminal,digest):
+    """Pin successful retry artifact, excluding the earlier incomplete terminal."""
+    if digest!="1aff369cba99e196bf5b9e4f12aa4aef83715c182bd77e5d771237dd499f2b26":
+        raise ValueError("successful primary terminal digest differs")
+    packets=bind_active_terminal(terminal,initial_partition(root),historical_partition(root))
+    audit,raw=load(Path(root)/"current-recovery/current-native-audit.json")
+    if (raw!="40f01ff533149739315744f021b9965ae26b6fdef5b2d3073b084552adbb4f71"
+            or audit.get("signed_recovery_verified") is not True
+            or audit.get("accepted_ids")!=["EC-00088"]
+            or audit.get("attempted")!=1 or audit.get("independently_accepted")!=1
+            or len(audit["new_packets"])!=2):
+        raise ValueError("current signed recovery audit differs")
+    safe(audit)
+    return add_disjoint(packets,audit["new_packets"],label="current signed recovery")

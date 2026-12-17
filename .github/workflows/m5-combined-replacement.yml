@@ -170,12 +170,18 @@ jobs:
         with:
           name: combined-replacement-bound-plan
           path: ${{ runner.temp }}/bound
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           run-id: 49845862508
           github-token: ${{ github.token }}
-          name: m5-economic-queue-terminal-coverage
+          artifact-ids: 17075229605
           path: ${{ runner.temp }}/active
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49878578938
+          github-token: ${{ github.token }}
+          name: current-native-independent
+          path: ${{ runner.temp }}/bound/current-recovery
       - name: Verify completed source campaign before opening RPC
         env:
           GH_TOKEN: ${{ github.token }}
@@ -343,12 +349,18 @@ jobs:
           github-token: ${{ github.token }}
           name: m5-primary-native-sdk
           path: ${{ runner.temp }}/sdk
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           run-id: 49845862508
           github-token: ${{ github.token }}
-          name: m5-economic-queue-terminal-coverage
+          artifact-ids: 17075229605
           path: ${{ runner.temp }}/active
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49878578938
+          github-token: ${{ github.token }}
+          name: current-native-independent
+          path: ${{ runner.temp }}/bound/current-recovery
       - uses: actions/download-artifact@v4
         with:
           name: combined-replacement-capture-authorization
