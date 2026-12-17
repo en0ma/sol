@@ -169,6 +169,7 @@ def summarize_fee_audits(rows, *, original_rows, verified_ids):
             _validate_conversion(r)
         elif r.get("modeled_fee") is not None or r.get("conversion") is not None:
             raise ValueError("unmodeled supplemental fee audit contains cost")
+        validate_portfolio_audit(r,paths)
         counts[status] += 1
         if r["id"] in verified:
             accepted_counts[status] += 1
@@ -179,3 +180,49 @@ def summarize_fee_audits(rows, *, original_rows, verified_ids):
         "modeled_fee_accepted_routes":accepted_counts["CAPTURED_NATIVE_FEE_MODELED"],
         "paid_fee_verified":False,"net_profit_verified":False,
         "routes":sorted(rows,key=lambda r:r["id"]),**SAFE}
+
+def validate_portfolio_audit(row,paths):
+    """Validate nested independent path results before aggregating route costs."""
+    if "portfolio_audits" not in row and "portfolio_contextual_outcomes" not in row:
+        return
+    audits=row.get("portfolio_audits")
+    outcomes=row.get("portfolio_contextual_outcomes")
+    if not isinstance(audits,list) or not isinstance(outcomes,list) or not 1<=len(outcomes)<=3:
+        raise ValueError("invalid nested portfolio audit population")
+    indices=[]
+    successful=[]
+    for outcome in outcomes:
+        i=outcome.get("candidate_index")
+        if (type(i) is not int or not 0<=i<len(paths) or i in indices
+                or any(outcome.get(k) is not False for k in SAFE)):
+            raise ValueError("invalid portfolio contextual outcome identity")
+        indices.append(i)
+        if outcome.get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED":
+            successful.append(outcome)
+        elif outcome.get("status")!="FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED":
+            raise ValueError("invalid portfolio contextual outcome status")
+    if len(audits)!=len(successful):
+        raise ValueError("nested portfolio audit coverage differs")
+    for nested,outcome in zip(audits,successful):
+        i=outcome["candidate_index"]
+        if (nested.get("candidate_index")!=i or nested.get("path")!=paths[i]
+                or nested.get("fee_manifest_sha256")!=outcome.get("fee_manifest_sha256")
+                or any(nested.get(k)!=row.get(k) for k in ("id","fixture_sha256","start_mint",
+                    "source_slot","candidate_count","fee_lamports","net_profit_verified"))
+                or any(nested.get(k) is not False for k in SAFE)
+                or nested.get("status") not in ("CAPTURED_NATIVE_FEE_MODELED",
+                    "CAPTURED_NATIVE_QUOTE_BLOCKED","CAPTURED_CLOCK_UNAVAILABLE")
+                or any(not isinstance(nested.get(k),str) or len(nested[k])!=64
+                    for k in ("fee_manifest_sha256","combined_manifest_sha256"))
+                or "portfolio_audits" in nested or "portfolio_contextual_outcomes" in nested):
+            raise ValueError("nested portfolio audit identity differs")
+        if nested["status"]=="CAPTURED_NATIVE_FEE_MODELED":
+            _validate_conversion(nested)
+        elif nested.get("modeled_fee") is not None or nested.get("conversion") is not None:
+            raise ValueError("blocked nested portfolio audit contains price")
+    if audits:
+        selected=next((r for r in audits if r["status"]=="CAPTURED_NATIVE_FEE_MODELED"),audits[0])
+        if {k:v for k,v in row.items() if k not in ("portfolio_audits","portfolio_contextual_outcomes")}!=selected:
+            raise ValueError("portfolio selected audit differs")
+    elif row.get("status")!="FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED":
+        raise ValueError("empty portfolio audit selected a captured path")

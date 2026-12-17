@@ -1,0 +1,13 @@
+name: M5 Portfolio Integrity
+on:
+  push:
+    branches: ["research/m5-portfolio-integrity-*"]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m pip install solders==0.26.0
+          python3 -m unittest discover -s tests -p 'test_m5_fee*.py' -v
+          python3 -m unittest discover -s tests -p 'test_m5_signed_start_mint_economics.py' -v

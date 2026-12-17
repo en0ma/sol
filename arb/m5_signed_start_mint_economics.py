@@ -231,6 +231,10 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
             any(fixture.get(k)is not False for k in SAFE) or
             fixture.get("route_mints",[None])[0]!=start_mint):
         raise ValueError("fee conversion source manifest or starting mint mismatch")
+    alternatives=[]
+    if fixture.get("fee_conversion_portfolio") is not None:
+        from arb.m5_fee_path_portfolio import verify_portfolio
+        alternatives=verify_portfolio(fixture,fixture["fee_conversion_portfolio"])
     rows=extract_pool_states(fixture)
     mints=fixture.get("route_mints")
     if not isinstance(mints,list) or len(mints)!=len(rows)+1:
@@ -365,8 +369,7 @@ def source_native_fee_conversion(fixture,*,start_mint,source_slot,fee_lamports,o
                 "conversion_is_guaranteed_upper_bound":False,**SAFE}
             reason="same-context supplemental WSOL conversion MODEL; no paid fee or execution guarantee"
     if cost is None and not supplemental_only and fixture.get("fee_conversion_portfolio") is not None:
-        from arb.m5_fee_path_portfolio import verify_portfolio,isolated_parent
-        alternatives=verify_portfolio(fixture,fixture["fee_conversion_portfolio"])
+        from arb.m5_fee_path_portfolio import isolated_parent
         # Preserve existing forward/supplemental precedence. Requote each
         # additional authenticated directional path in manifest order.
         for envelope in alternatives[1:]:
