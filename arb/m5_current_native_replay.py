@@ -77,19 +77,26 @@ def select_controls(rows,old_rank,new_rank):
 
 def replay(root):
     p=Path(root);captured,report,prior=bind(p)
+    return replay_population(p/"source",captured,report,prior,composed=True,policy=POLICY)
+
+
+def replay_population(source_dir,captured,report,prior,*,composed,policy):
+    source_dir=Path(source_dir)
+    if type(composed) is not bool or not captured:
+        raise ValueError("explicit replay population and native policy required")
     options={"optimize_positive":True,"native_pricing_policy":report["native_pricing_policy"]}
     rows=[];baseline_rows=[];candidate_rows=[]
     for original,old in zip(captured,report["pricing_rows"]):
         if any(old.get(k)!=v for k,v in original.items()):
             raise ValueError("current replay original identity differs")
-        f=_fixture(p/"source",original);grid=source_size_grid(f)
+        f=_fixture(source_dir,original);grid=source_size_grid(f)
         if grid!=old["size_grid"]:
             raise ValueError("current replay original size grid differs")
         with scopes(False):
             baseline,meta=economic_size_plan(f,grid,capacity_refinement=report["capacity_refinement_policy"],**options)
         if (baseline,meta)!=(old["size_plan"],old.get("size_refinement")):
             raise ValueError("current primary baseline differs: "+original["id"])
-        with scopes(True):
+        with scopes(composed):
             candidate,cmeta=economic_size_plan(f,grid,capacity_refinement=UNPRICED_RECOVERY_POLICY,**options)
             uncached,umeta=economic_size_plan(f,grid,capacity_refinement=UNPRICED_RECOVERY_POLICY,
                 memoize_native_quotes=False,**options)
@@ -106,7 +113,7 @@ def replay(root):
             "baseline_blockers":blocked_samples(baseline),"candidate_blockers":blocked_samples(candidate),
             "new_complete_samples":[s for s in complete(candidate) if old_amounts.get(s["amount"])!=s],
             **SAFE})
-    if len(rows)!=307 or len({r["id"] for r in rows})!=307:
+    if len(rows)!=len(captured) or len({r["id"] for r in rows})!=len(captured):
         raise ValueError("current replay incomplete")
     old_rank=rank_positive(baseline_rows);new_rank=rank_positive(candidate_rows)
     if old_rank!=report["ranked_positive"]:
@@ -119,7 +126,7 @@ def replay(root):
     preserved=all(new_by_id.get(r["id"])==r for r in old_rank)
     gate=not(lost or lost_cost or changed) and preserved
     controls=select_controls(rows,old_rank,new_rank) if gate else []
-    return {"policy":POLICY,"attempted":len(rows),"unattempted":0,
+    return {"policy":policy,"attempted":len(rows),"unattempted":0,
         "baseline_complete":sum(r["baseline"]["complete"] for r in rows),
         "candidate_complete":sum(r["candidate"]["complete"] for r in rows),
         "baseline_costed":sum(r["baseline"]["costed"] for r in rows),
@@ -136,20 +143,24 @@ def replay(root):
 
 
 def controls(root,archived):
-    p=Path(root);rebuilt=replay(p)
+    p=Path(root);captured,report,prior=bind(p)
+    return controls_population(p/"source",captured,report,prior,archived,composed=True,policy=POLICY)
+
+
+def controls_population(source_dir,captured,report,prior,archived,*,composed,policy):
+    rebuilt=replay_population(source_dir,captured,report,prior,composed=composed,policy=policy)
     if rebuilt!=archived or not rebuilt["native_nonregression"]:
         raise ValueError("composed replay does not reproduce or native regression")
-    captured,report,prior=bind(p)
     originals={r["id"]:r for r in captured}
     result=[]
     for row in rebuilt["selected_controls"]:
-        original=originals[row["id"]];f=_fixture(p/"source",original);s=row["sample"]
+        original=originals[row["id"]];f=_fixture(Path(source_dir),original);s=row["sample"]
         net=s["estimated_net"]
         selected={k:original[k] for k in ("id","source_slot","manifest_sha256","fixture_sha256","start_mint","hops")}
         selected.update(control=CONTROL,amount=s["amount"],output=s["output"],gross=s["gross"],
             estimated_net=net,nonpositive=None if net is None else net<=0,
             campaign_native_pricing_policy=report["native_pricing_policy"],net_profit_verified=False,**SAFE)
-        with scopes(True):
+        with scopes(composed):
             model=campaign_contextual_economic_model(f,amount_in=s["amount"],native_pricing_policy=report["native_pricing_policy"])
         if (model["status"]!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY" or model["output_base_units"]!=s["output"]
                 or model["gross_delta"]!=s["gross"] or not bound_native_control_cost_matches(selected,model,allow_uncosted=True)):
@@ -160,11 +171,15 @@ def controls(root,archived):
 
 def run(root,archived,output,rpc="http://127.0.0.1:8899"):
     selected,prior=controls(root,archived)
+    return run_population(selected,prior,output,rpc,composed=True)
+
+
+def run_population(selected,prior,output,rpc,*,composed):
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     rows=[];seen=set(prior)
     for original,f,control,model in selected:
         with fresh_candidate_fork(rpc,original["id"],output/"fork-logs") as lifecycle:
-            with scopes(True):
+            with scopes(composed):
                 result=run_bound_native_control(rpc,f,original,control,model,seen,output/original["id"],
                     control=CONTROL,allow_uncosted=True)
         seen=add_disjoint(seen,result["new_packets"],label=original["id"])
@@ -175,7 +190,12 @@ def run(root,archived,output,rpc="http://127.0.0.1:8899"):
 
 
 def audit(root,archived,output):
-    selected,prior=controls(root,archived);output=Path(output)
+    selected,prior=controls(root,archived)
+    return audit_population(selected,prior,output,composed=True)
+
+
+def audit_population(selected,prior,output,*,composed):
+    output=Path(output)
     report,_=load(output/"report.json")
     if report["control"]!=CONTROL or len(report["rows"])!=len(selected) or any(report.get(k) is not False for k in (*SAFE,"net_profit_verified")):
         raise ValueError("composed control population differs")
@@ -199,7 +219,7 @@ def audit(root,archived,output):
             raw=receipt.read_bytes()
             if hashlib.sha256(raw).hexdigest()!=result["receipt_sha256"]:
                 raise ValueError("composed receipt digest differs")
-            with scopes(True):
+            with scopes(composed):
                 rebuilt=reconcile_archived_dlmm_receipt(f,original,control,model,json.loads(raw),seen)
             if any(result.get(k)!=v for k,v in rebuilt.items()):
                 raise ValueError("composed independent receipt differs")
@@ -215,3 +235,4 @@ def audit(root,archived,output):
         "accepted_ids":accepted,"new_packets":sorted(seen-prior),
         "signed_recovery_verified":bool(selected) and len(accepted)==len(selected),
         "rows":rows,"original_queue_coverage_modified":False,"net_profit_verified":False,**SAFE}
+

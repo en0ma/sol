@@ -1,0 +1,223 @@
+name: M5 Full Retained Sizing Only Replay
+on:
+  push:
+    branches: ["research/m5-full-sizing-*"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-full-sizing-replay.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - partition: "0"
+            source_run: 49845862508
+            source_id: 17033992578
+            evidence_id: 17033119563
+          - partition: "1"
+            source_run: 49845862508
+            source_id: 17042425141
+            evidence_id: 17040853797
+          - partition: "2"
+            source_run: 49845862508
+            source_id: 17048445795
+            evidence_id: 17070347195
+          - partition: "3"
+            source_run: 49845862508
+            source_id: 17073623397
+            evidence_id: 17075200894
+          - partition: "4"
+            source_run: 49845862508
+            source_id: 17075802916
+            evidence_id: 17075494816
+          - partition: replacement
+            source_run: 49967516033
+            source_id: 17080136530
+            evidence_id: 17079788617
+    env:
+      PARTITION: ${{ matrix.partition }}
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: ${{ matrix.source_run }}
+          artifact-ids: ${{ matrix.source_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: ${{ matrix.source_run }}
+          artifact-ids: ${{ matrix.evidence_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v5
+        if: matrix.partition == '0'
+        with:
+          run-id: 49845862508
+          artifact-ids: 17034472841
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/evidence
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17075229605
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17079788617
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/replacement
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          name: combined-replacement-bound-plan
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49878578938
+          artifact-ids: 17037858811
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49893409840
+          artifact-ids: 17044855066
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/attribution
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native reference and run focused regressions
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 -m unittest discover -s tests -p test_m5_current_native_replay.py -v
+          python3 -m unittest discover -s tests -p test_m5_full_sizing_replay.py -v
+      - name: Reprice all original contextual fixtures using sizing only
+        id: replay
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_full_sizing_replay import replay
+          p=Path(os.environ["RUNNER_TEMP"]);r=replay(p,os.environ["PARTITION"])
+          (p/"sizing-replay.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in r.items() if k not in ("rows","selected_controls")}))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("controls="+str(len(r["selected_controls"]))+"\n")
+          if not r["native_nonregression"]:
+              raise RuntimeError("native regression or original rank changed")
+          PY
+      - name: Install offline simulator when controls exist
+        if: steps.replay.outputs.controls != '0'
+        run: bash ci/install_surfpool.sh
+      - name: Isolated signed controls
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_full_sizing_replay import run
+          p=Path(os.environ["RUNNER_TEMP"])
+          run(p,os.environ["PARTITION"],json.loads((p/"sizing-replay.json").read_bytes()),p/"controls")
+          PY
+      - name: Independent source and signed receipt reconciliation
+        run: |
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_full_sizing_replay import audit
+          p=Path(os.environ["RUNNER_TEMP"])
+          a=audit(p,os.environ["PARTITION"],json.loads((p/"sizing-replay.json").read_bytes()),p/"controls")
+          (p/"sizing-audit.json").write_text(json.dumps(a,indent=2)+"\n")
+          print(json.dumps(a))
+          if a["selected"]!=a["independently_accepted"]:
+              raise RuntimeError("signed controls failed independent verification")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sizing-window-${{ matrix.partition }}
+          path: |
+            ${{ runner.temp }}/sizing-replay.json
+            ${{ runner.temp }}/sizing-audit.json
+            ${{ runner.temp }}/controls/
+          if-no-files-found: error
+  cumulative:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17075229605
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17079788617
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/replacement
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49877690736
+          name: combined-replacement-bound-plan
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49878578938
+          artifact-ids: 17037858811
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49893409840
+          artifact-ids: 17044855066
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/attribution
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sizing-window-*
+          path: ${{ runner.temp }}/windows
+      - name: Reconcile cumulative source, economics and packet partitions
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from arb.m5_full_sizing_replay import reconcile,PARTITIONS
+          p=Path(os.environ["RUNNER_TEMP"])
+          results={i:tuple(json.loads((p/"windows"/f"sizing-window-{i}"/name).read_bytes())
+                            for name in ("sizing-replay.json","sizing-audit.json")) for i in PARTITIONS}
+          r=reconcile(p,results)
+          (p/"sizing-cumulative.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Full retained sizing-only replay\n\n"+json.dumps(r,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sizing-cumulative
+          path: ${{ runner.temp }}/sizing-cumulative.json
+          if-no-files-found: error
