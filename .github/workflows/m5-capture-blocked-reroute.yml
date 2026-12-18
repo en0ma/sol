@@ -73,6 +73,7 @@ jobs:
         run: |
           python3 -m pip install --disable-pip-version-check solders==0.26.0
           python3 -m unittest discover -s tests -p test_m5_capture_blocked_reroute.py -v
+          python3 -m unittest discover -s tests -p test_m5_source_activation_gate.py -v
           python3 - <<'PY2'
           import json,os
           from pathlib import Path
@@ -112,7 +113,7 @@ jobs:
     needs: plan
     if: (github.event_name == 'workflow_dispatch' && inputs.run_fresh) || (github.event_name == 'push' && startsWith(github.ref_name, 'research/m5-capture-blocked-active-'))
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 150
     env:
       SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
       SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
@@ -134,21 +135,9 @@ jobs:
           def get(path):
               with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/{path}",headers=headers),timeout=30) as response:
                   return json.load(response)
-          for run,sha in ((49845862508,"97a6881c1481e2ec551d217104112fb3e136881c"),
-                          (49967516033,"1e9f4768e881e29f03c77d5e094c4d61c6e77fd9"),
-                          (50242640820,"4da6a20d99769a7aad0f9940f1a41195fac8f49e")):
-              r=get(f"runs/{run}")
-              if r["head_sha"]!=sha or r["status"]!="completed" or r["conclusion"]!="success":
-                  raise RuntimeError("prior campaign incomplete: "+str(run))
-          for status in ("queued","in_progress","pending","waiting","requested"):
-              r=get(f"runs?status={status}&per_page=100")
-              if r["total_count"]>100:
-                  raise RuntimeError("cannot verify active source workloads")
-              for run in r["workflow_runs"]:
-                  if run["id"]!=int(os.environ["GITHUB_RUN_ID"]) and any(s in run["name"] for s in
-                      ("Primary Atomic Inventory","Fresh Context Retry","Fresh Source Validation","Resume Economic Candidate Queue",
-                       "Replacement Fresh Context","Capture Blocked Direction Alternatives")):
-                      raise RuntimeError("another source workload active: "+str(run["id"]))
+          from arb.m5_source_activation_gate import require_completed_campaigns,require_no_source_overlap
+          require_completed_campaigns(get,max_wait_seconds=1800,poll_seconds=30,report=print)
+          require_no_source_overlap(get,int(os.environ["GITHUB_RUN_ID"]))
           PY2
       - uses: actions/download-artifact@v4
         with:
@@ -191,6 +180,20 @@ jobs:
           name: capture-blocked-authorization
           path: ${{ runner.temp }}/capture-authorization.json
           if-no-files-found: error
+      - name: Recheck source workload exclusivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY2'
+          import json,os,urllib.request
+          from arb.m5_source_activation_gate import require_no_source_overlap
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def get(path):
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/{path}",headers=headers),timeout=30) as response:
+                  return json.load(response)
+          require_no_source_overlap(get,int(os.environ["GITHUB_RUN_ID"]))
+          PY2
       - name: Fresh contextual source capture only
         env:
           SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
@@ -255,6 +258,10 @@ jobs:
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - uses: actions/download-artifact@v4
+        with:
+          name: capture-blocked-authorization
+          path: ${{ runner.temp }}
       - name: Quote and sign isolated positives only
         run: |
           bash ci/install_surfpool.sh
@@ -262,15 +269,10 @@ jobs:
           import os
           from pathlib import Path
           from arb.m5_economic_campaign import offline
-          from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY,DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY
-          from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
-          from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY
-          from arb.m5_capture_blocked_reroute import bound
+          from arb.m5_capture_blocked_reroute import bound,authorized_offline_policy
           p=Path(os.environ["RUNNER_TEMP"]);_,_,primary=bound(p)
           r=offline("http://127.0.0.1:8899",p/"source",pricing_seconds=3000,signing_seconds=3000,
-              primary_rows=primary,native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,
-              capacity_refinement=DOWNSTREAM_BOUNDARY_REFINEMENT_POLICY,isolated_signing=True,
-              dlmm_bin_policy=SDK_ZERO_OUTPUT_STEP_POLICY,orca_sparse_policy=SPARSE_ZERO_RANGE_POLICY)
+              primary_rows=primary,isolated_signing=True,**authorized_offline_policy(p))
           if r["unattempted_pricing_candidates"] or r["unattempted_positive_candidates"]:
               raise RuntimeError("offline workload incomplete")
           PY2

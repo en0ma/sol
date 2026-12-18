@@ -264,13 +264,42 @@ def sizing_prior(root):
     return prior,{"sizing_cumulative_sha256":digest,"prior_packet_partition_sha256":canonical_digest(sorted(prior))}
 
 
+def activated_pricing_policy():
+    """Only the sizing scope independently evaluated by the completed prior run."""
+    from arb.m5_economic_campaign import UNPRICED_RECOVERY_POLICY
+    from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
+    from arb.meteora_dlmm_bin_quote import SDK_ZERO_OUTPUT_STEP_POLICY
+    from arb.whirlpool_ticks import SPARSE_ZERO_RANGE_POLICY
+    return {"capacity_refinement_policy":UNPRICED_RECOVERY_POLICY,
+            "native_pricing_policy":FRESH_PUMP_FLAT_NATIVE_POLICY,
+            "dlmm_bin_policy":SDK_ZERO_OUTPUT_STEP_POLICY,
+            "orca_sparse_policy":SPARSE_ZERO_RANGE_POLICY}
+
+
 def authorize(root):
     plan,_,_=bound(root)
     prior,evidence=sizing_prior(root)
     return {"policy":POLICY,"plan_sha256":canonical_digest(plan),
             "candidate_inventory_sha256":plan["candidate_inventory_sha256"],
             "prior_distinct_packets":len(prior),**evidence,
+            "pricing_policy":activated_pricing_policy(),
             "fresh_source_capture_authorized":True,"net_profit_verified":False,**SAFE}
+
+
+def authorized_offline_policy(root):
+    """The source gate's policy must match the exact research implementation."""
+    p=Path(root)
+    plan,_,_=bound(p)
+    gate,_=load(p/"capture-authorization.json")
+    safe(gate)
+    if (gate.get("fresh_source_capture_authorized") is not True
+            or gate.get("plan_sha256")!=canonical_digest(plan)
+            or gate.get("candidate_inventory_sha256")!=plan["candidate_inventory_sha256"]
+            or gate.get("pricing_policy")!=activated_pricing_policy()):
+        raise ValueError("capture authorization policy differs")
+    options=dict(gate["pricing_policy"])
+    options["capacity_refinement"]=options.pop("capacity_refinement_policy")
+    return options
 
 
 def terminal_capture(root):
@@ -284,6 +313,9 @@ def terminal_capture(root):
     source,source_hash=load(p/"source/economic-source-inventory.json")
     report,report_hash=load(p/"results/economic-offline-report.json")
     independent,audit_hash=load(p/"results/economic-independent-audit.json")
+    for record in (report,independent):
+        if any(record.get(k)!=v for k,v in gate["pricing_policy"].items()):
+            raise ValueError("independent fresh sizing policy differs from authorization")
     validate_candidate_manifest(source,primary)
     candidates=plan["window"]["candidate_routes"]
     if (source["continuation_window"]!=plan["window"] or source["candidate_routes"]!=candidates
