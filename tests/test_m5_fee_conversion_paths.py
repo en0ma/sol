@@ -135,3 +135,14 @@ class ExactFeeTopologySamplingTests(unittest.TestCase):
         self.assertEqual(result["candidate_count"],200000)
         self.assertEqual(len(result["paths"]),3)
         self.assertTrue(result["candidate_sample_truncated"])
+
+    def test_terminal_diversity_survives_many_shared_prefixes(self):
+        pools = [pool(f"entry{i}", WSOL, "H") for i in range(24)]
+        pools.extend(pool(f"exit{i}", "H", "A", "meteora_dlmm") for i in range(4))
+        options = dict(limit=3, diverse=True, terminal_diverse=True)
+        result = FeeConversionIndex(pools).candidates("A", [], **options)
+        self.assertEqual(result["candidate_count"], 96)
+        self.assertEqual(result["candidate_terminal_direction_count"], 4)
+        exits = {path["legs"][-1]["pool"] for path in result["paths"]}
+        self.assertEqual(len(exits), 3)
+        self.assertEqual(result, FeeConversionIndex(pools[::-1]).candidates("A", [], **options))

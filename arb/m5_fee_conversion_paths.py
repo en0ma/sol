@@ -10,6 +10,8 @@ WSOL = "So11111111111111111111111111111111111111112"
 VENUES = frozenset(("orca", "raydium_cpmm", "raydium_clmm", "raydium_amm_v4",
                     "meteora_dlmm", "meteora_damm_v2", "pumpswap"))
 SAFE = {"actionable": False, "broadcast": False, "live_execution_approved": False}
+LEGACY_DIVERSITY_POLICY = "DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1"
+TERMINAL_DIVERSITY_POLICY = "TERMINAL_ENTRY_DIRECTION_DIVERSITY_V2"
 
 
 class FeeConversionIndex:
@@ -38,11 +40,12 @@ class FeeConversionIndex:
         self._wsol_hubs = tuple(sorted(b for a, b in self._pairs if a == WSOL))
         self.pool_count = len(identities)
 
-    def candidates(self, start_mint, route_legs, *, limit=3, diverse=False):
+    def candidates(self, start_mint, route_legs, *, limit=3, diverse=False, terminal_diverse=False):
         """Rank a bounded sample, retaining full direct/two-hop candidate counts."""
         if (not isinstance(start_mint, str) or not start_mint
                 or type(limit) is not int or not 1 <= limit <= 16
-                or not isinstance(route_legs, list) or type(diverse) is not bool):
+                or not isinstance(route_legs, list) or type(diverse) is not bool
+                or type(terminal_diverse) is not bool or (terminal_diverse and not diverse)):
             raise ValueError("invalid fee conversion candidate request")
         reused = set()
         for leg in route_legs:
@@ -64,6 +67,36 @@ class FeeConversionIndex:
         route_pools={edge[1] for edge in reused}
         external=None
         two_leg=None
+        terminal_best={}
+        entry_best={}
+
+        def keep_best(index,key,path):
+            old=index.get(key)
+            if old is None or rank(path)<rank(old):
+                index[key]=path
+
+        def select_diverse(best):
+            # The representatives cover each reachable terminal and entry
+            # direction without materializing the complete Cartesian product.
+            options=set(best)|set(terminal_best.values())|set(entry_best.values())
+            if not best:
+                return []
+            selected=[best[0]]
+            options.discard(best[0])
+            endings={best[0][-1]};entries={best[0][0]}
+            venues={best[0][-1][0]}
+            hubs={best[0][0][3]}
+            used_pools={e[1] for e in best[0]}
+            while len(selected)<limit and options:
+                def diversity_rank(path):
+                    return (int(path[-1] in endings),int(path[0] in entries),
+                        int(path[-1][0] in venues),int(path[0][3] in hubs),
+                        sum(e[1] in used_pools for e in path),rank(path))
+                chosen=min(options,key=diversity_rank)
+                selected.append(chosen);options.remove(chosen)
+                endings.add(chosen[-1]);entries.add(chosen[0]);venues.add(chosen[-1][0])
+                hubs.add(chosen[0][3]);used_pools.update(e[1] for e in chosen)
+            return selected
 
         def scan():
             nonlocal external,two_leg
@@ -71,6 +104,10 @@ class FeeConversionIndex:
                 return
             direct=self._pairs.get((WSOL,start_mint),())
             counts["direct"]=len(direct)
+            if terminal_diverse:
+                for edge in direct:
+                    keep_best(terminal_best,edge,(edge,))
+                    keep_best(entry_best,edge,(edge,))
             # For direct edges and each distinct intermediate hub, only
             # the first k per-side edges can participate in a global top-k
             # path. A worse edge has k strictly better substitutions with
@@ -93,6 +130,14 @@ class FeeConversionIndex:
                 counts["two_leg"]+=len(left)*len(right)
                 first=nsmallest(limit,left,key=edge_rank)
                 last=nsmallest(limit,right,key=edge_rank)
+                if terminal_diverse:
+                    # Each terminal edge needs just the best possible entry;
+                    # each entry needs just the best possible terminal edge.
+                    # This is exact under the separable rank above.
+                    for b in right:
+                        keep_best(terminal_best,b,(first[0],b))
+                    for a in left:
+                        keep_best(entry_best,a,(a,last[0]))
                 for a in first:
                     for b in last:
                         if a[1]==b[1]:
@@ -114,7 +159,9 @@ class FeeConversionIndex:
                         if path is not None and (external is None or rank(path)<rank(external)):
                             external=path
         best=nsmallest(limit,scan(),key=rank)
-        if diverse and best:
+        if terminal_diverse:
+            best=select_diverse(best)
+        elif diverse and best:
             selected=[best[0]]
             for candidate in (external,two_leg,*best):
                 if len(selected)==limit:
@@ -129,7 +176,13 @@ class FeeConversionIndex:
                 "two_leg_candidate_count": counts["two_leg"],
                 "candidate_count": count, "candidate_sample_limit": limit,
                 "candidate_sample_truncated": count > len(best),
-                **({"sample_policy":"DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1"} if diverse else {}),
+                **({"sample_policy":TERMINAL_DIVERSITY_POLICY,
+                    "candidate_terminal_direction_count":len(terminal_best),
+                    "candidate_entry_direction_count":len(entry_best),
+                    "sample_terminal_direction_count":len({p[-1] for p in best}),
+                    "sample_entry_direction_count":len({p[0] for p in best})}
+                   if terminal_diverse else
+                   {"sample_policy":LEGACY_DIVERSITY_POLICY} if diverse else {}),
                 "paths": [{"legs": [dict(zip(("venue", "pool", "input", "output"), edge))
                                      for edge in path],
                            "reused_route_directions": sum(edge in reused for edge in path)}

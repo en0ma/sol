@@ -1265,7 +1265,8 @@ def pricing_coverage(captured,rows):
 
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
-            shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False):
+            shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False,
+            fee_terminal_diversity=False):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1280,6 +1281,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         raise ValueError("extended DLMM capture requires explicit retry window and worker-local cache")
     if type(fee_path_portfolio) is not bool or (fee_path_portfolio and continuation_window is None):
         raise ValueError("fee portfolio requires an explicit research capture window")
+    if type(fee_terminal_diversity) is not bool or (fee_terminal_diversity and not fee_path_portfolio):
+        raise ValueError("terminal fee diversity requires explicit contextual fee portfolio")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1344,6 +1347,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         from arb.m5_fee_path_portfolio import POLICY
         graph["fee_path_portfolio"]=True
         report["fee_path_portfolio_policy"]=POLICY
+    if fee_terminal_diversity:
+        from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY
+        report["fee_topology_sample_policy"]=TERMINAL_DIVERSITY_POLICY
     if extended_dlmm_capture:
         from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_POLICY
         report["dlmm_extended_capture_policy"]=EXTENDED_BITMAP_POLICY
@@ -1406,7 +1412,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             worker_program_sizes.sizes={}
         route=routes[i]
         with index_lock:
-            route["fee_conversion_path_candidates"]=index.candidates(route["start_mint"],route["legs"],diverse=True)
+            route["fee_conversion_path_candidates"]=index.candidates(route["start_mint"],route["legs"],diverse=True,
+                **({"limit":16,"terminal_diverse":True} if fee_terminal_diversity else {}))
         return capture_one(i,cache,worker_program_sizes.sizes)
     checkpoint=0
     journal=root/"economic-source-attempts.jsonl"
@@ -1452,7 +1459,8 @@ def audit_economic_fee_topology(row,fixture):
     plan=row.get("fee_conversion_path_candidates")
     if not isinstance(plan,dict):
         raise ValueError("economic original fee topology missing")
-    if plan.get("sample_policy")!="DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1":
+    from arb.m5_fee_conversion_paths import LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY
+    if plan.get("sample_policy") not in (LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY):
         raise ValueError("economic original fee topology policy differs")
     paths=plan.get("paths")
     if (not isinstance(paths,list) or any(not isinstance(p,dict) for p in paths)
@@ -1465,6 +1473,15 @@ def audit_economic_fee_topology(row,fixture):
             or len(paths)!=min(plan["candidate_sample_limit"],plan["candidate_count"])
             or plan.get("candidate_sample_truncated") is not (plan["candidate_count"]>len(paths))):
         raise ValueError("economic original fee topology sample coverage differs")
+    if plan["sample_policy"]==TERMINAL_DIVERSITY_POLICY:
+        keys=[identity(p["legs"]) for p in paths]
+        if (len(keys)!=len(set(keys)) or any(not k for k in keys) or
+                plan.get("sample_terminal_direction_count")!=len({k[-1] for k in keys}) or
+                plan.get("sample_entry_direction_count")!=len({k[0] for k in keys}) or
+                any(type(plan.get(k)) is not int for k in ("candidate_terminal_direction_count","candidate_entry_direction_count")) or
+                not plan["sample_terminal_direction_count"]<=plan["candidate_terminal_direction_count"]<=plan["candidate_count"] or
+                not plan["sample_entry_direction_count"]<=plan["candidate_entry_direction_count"]<=plan["candidate_count"]):
+            raise ValueError("economic terminal-diverse fee topology metadata differs")
     # The old topology-only audit passed None unconditionally, incorrectly
     # labeling every captured path as Clock unavailable. Recompute from the
     # retained sysvar, including the existing explicit one-slot-ahead model.
