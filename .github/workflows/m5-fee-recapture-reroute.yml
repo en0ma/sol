@@ -1,0 +1,370 @@
+name: M5 Fee Recapture
+on:
+  push:
+    branches: ["research/m5-terminal-fee-diversity"]
+    paths:
+      - "arb/**"
+      - "tests/**"
+      - ".github/workflows/m5-fee-recapture-reroute.yml"
+  workflow_dispatch:
+    inputs:
+      run_fresh:
+        description: "Run fresh read-only source capture after completed sizing acceptance"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17077720922
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17075229605
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/terminal
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17079788617
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/replacement
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17077370805
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/progress
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17040853797
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/window1
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17070347195
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/window2
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17075200894
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/window3
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17075494816
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/window4
+      - name: Reopen pinned terminal and select novel alternatives
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 -m unittest discover -s tests -p test_m5_fee_conversion_paths.py -v
+          python3 -m unittest discover -s tests -p test_m5_source_activation_gate.py -v
+          python3 - <<'PY2'
+          import json,os
+          from pathlib import Path
+          from arb.m5_fee_recapture import build
+          p=Path(os.environ["RUNNER_TEMP"])
+          plan=build(p)
+          (p/"fee-recapture-plan.json").write_text(json.dumps(plan,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in plan.items() if k not in ("attempts","searches","window")}))
+          PY2
+      - name: Independent plan reconstruction
+        run: |
+          python3 - <<'PY2'
+          import json,os
+          from pathlib import Path
+          from arb.m5_fee_recapture import audit
+          p=Path(os.environ["RUNNER_TEMP"])
+          result=audit(p,json.loads((p/"fee-recapture-plan.json").read_bytes()))
+          (p/"fee-recapture-plan-audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result))
+          PY2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fee-recapture-bound-plan
+          path: |
+            ${{ runner.temp }}/bound/
+            ${{ runner.temp }}/terminal/
+            ${{ runner.temp }}/replacement/
+            ${{ runner.temp }}/progress/
+            ${{ runner.temp }}/window1/
+            ${{ runner.temp }}/window2/
+            ${{ runner.temp }}/window3/
+            ${{ runner.temp }}/window4/
+            ${{ runner.temp }}/fee-recapture-plan.json
+            ${{ runner.temp }}/fee-recapture-plan-audit.json
+          if-no-files-found: error
+  fresh:
+    needs: plan
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_fresh) || (github.event_name == 'push' && github.ref_name == 'research/m5-terminal-fee-diversity')
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-fee-recapture-pacing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-bound-plan
+          path: ${{ runner.temp }}
+      - name: Verify prior workflow completion and no other source workload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY2'
+          import json,os,urllib.request
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def get(path):
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/{path}",headers=headers),timeout=30) as response:
+                  return json.load(response)
+          from arb.m5_source_activation_gate import require_completed_campaigns,require_no_source_overlap
+          require_completed_campaigns(get,max_wait_seconds=1800,poll_seconds=30,report=print)
+          require_no_source_overlap(get,int(os.environ["GITHUB_RUN_ID"]))
+          PY2
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 50242640820
+          github-token: ${{ github.token }}
+          pattern: sizing-window-*
+          path: ${{ runner.temp }}/sizing-windows
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 50242640820
+          github-token: ${{ github.token }}
+          name: sizing-cumulative
+          path: ${{ runner.temp }}/sizing-cumulative
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49878578938
+          artifact-ids: 17037858811
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49893409840
+          artifact-ids: 17044855066
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/attribution
+      - name: Authorize fresh source against independently accepted packet partitions
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          python3 - <<'PY2'
+          import os,json
+          from pathlib import Path
+          from arb.m5_fee_recapture import authorize
+          p=Path(os.environ["RUNNER_TEMP"])
+          gate=authorize(p)
+          (p/"capture-authorization.json").write_text(json.dumps(gate,indent=2)+"\n")
+          print(json.dumps(gate))
+          PY2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fee-recapture-authorization
+          path: ${{ runner.temp }}/capture-authorization.json
+          if-no-files-found: error
+      - name: Recheck source workload exclusivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY2'
+          import json,os,urllib.request
+          from arb.m5_source_activation_gate import require_no_source_overlap
+          headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"}
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def get(path):
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/{path}",headers=headers),timeout=30) as response:
+                  return json.load(response)
+          require_no_source_overlap(get,int(os.environ["GITHUB_RUN_ID"]))
+          PY2
+      - name: Fresh contextual source capture only
+        env:
+          SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+        run: |
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          bash ci/install_surfpool.sh
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/source.log" 2>&1 < /dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY2'
+          import os,time
+          from pathlib import Path
+          from arb.rpc import call
+          from arb.m5_economic_campaign import prepare
+          from arb.m5_fee_recapture import bound
+          p=Path(os.environ["RUNNER_TEMP"]);rpc="http://127.0.0.1:8899"
+          for _ in range(80):
+              try:
+                  assert call(rpc,"getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("fresh source fork unavailable")
+          plan,readiness,primary=bound(p)
+          r=prepare(rpc,p/"source",readiness,primary,seconds=4500,workers=2,
+              continuation_window=plan["window"],shared_direction_preflight=True,
+              extended_dlmm_capture=False,fee_path_portfolio=True,fee_terminal_diversity=True)
+          print({k:r[k] for k in ("candidate_count","source_captured","unattempted_candidates","capture_elapsed_seconds","stop_reason")})
+          if r["unattempted_candidates"]:raise RuntimeError("source workload incomplete")
+          PY2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fee-recapture-source
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+  offline:
+    needs: fresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-bound-plan
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-authorization
+          path: ${{ runner.temp }}
+      - name: Quote and sign isolated positives only
+        run: |
+          bash ci/install_surfpool.sh
+          python3 - <<'PY2'
+          import os
+          from pathlib import Path
+          from arb.m5_economic_campaign import offline
+          from arb.m5_fee_recapture import bound,authorized_offline_policy
+          p=Path(os.environ["RUNNER_TEMP"]);_,_,primary=bound(p)
+          r=offline("http://127.0.0.1:8899",p/"source",pricing_seconds=3000,signing_seconds=3000,
+              primary_rows=primary,isolated_signing=True,**authorized_offline_policy(p))
+          if r["unattempted_pricing_candidates"] or r["unattempted_positive_candidates"]:
+              raise RuntimeError("offline workload incomplete")
+          PY2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fee-recapture-results
+          path: |
+            ${{ runner.temp }}/source/economic-offline-report.json
+            ${{ runner.temp }}/source/receipt-EC-*.json
+            ${{ runner.temp }}/source/candidate-fork-logs/
+          if-no-files-found: error
+  independent:
+    needs: offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-bound-plan
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-authorization
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v4
+        with:
+          name: fee-recapture-results
+          path: ${{ runner.temp }}/results
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 50242640820
+          github-token: ${{ github.token }}
+          pattern: sizing-window-*
+          path: ${{ runner.temp }}/sizing-windows
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 50242640820
+          github-token: ${{ github.token }}
+          name: sizing-cumulative
+          path: ${{ runner.temp }}/sizing-cumulative
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49878578938
+          artifact-ids: 17037858811
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49893409840
+          artifact-ids: 17044855066
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/attribution
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Install pinned native SDK
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+      - name: Independently audit source-native outputs, signed CPI/SPL and rollback
+        run: |
+          python3 - <<'PY2'
+          import os,json
+          from pathlib import Path
+          from arb.m5_economic_campaign import audit_economic_campaign
+          from arb.m5_fee_recapture import bound,terminal_capture
+          p=Path(os.environ["RUNNER_TEMP"]);_,_,primary=bound(p)
+          audit_economic_campaign(p/"source",primary_rows=primary,results_directory=p/"results",audit_seconds=3600)
+          result=terminal_capture(p)
+          (p/"results/fee-recapture-terminal.json").write_text(json.dumps(result,indent=2)+"\n")
+          summary={k:v for k,v in result.items() if k!="rows"}
+          print(json.dumps(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Capture-blocked alternatives terminal coverage\n\n"+json.dumps(summary,indent=2)+"\n")
+          PY2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fee-recapture-independent
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
