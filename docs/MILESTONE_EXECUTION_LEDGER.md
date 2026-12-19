@@ -1,5 +1,51 @@
 # Milestone execution ledger — build on completed engines
 
+## Terminal fee-path paging integration — 2026-12-19
+
+Exact-SHA parent `5555693375e98fd6c3edfa33b8011321ec30e832`, run
+50423404968, passed regression, fresh capture, isolated replay, and independent
+audit. Actual artifacts establish 18/18 target captures across six epochs at
+slots 483215000–483215847: 82 complete native samples, 18 costed samples,
+zero positive net models, and zero signing attempts. EC-01069 and EC-01982
+have cost conversions and best modeled nets -774981 and -312943 raw starting
+mint units. EC-02711 remains uncosted. These are repeated observations of three
+existing targets; they do not expand the original campaign's discovered routes.
+
+The widest remaining acceptance gap in this targeted refresh is converting
+fees for EC-02711. Retained native replay fails the captured conversion paths
+on actual liquidity/window or SDK quote boundaries. Its hint inventory has
+25 reachable terminal directions and 491 direct/two-leg path combinations.
+The previous 16-path sample omitted nine terminal directions. No fee formula
+change is justified by these observations.
+
+Implemented `TERMINAL_DIRECTION_REPRESENTATIVE_PAGES_V1` in the existing fee
+index. It preserves the previous first page, selects a representative for each
+reachable terminal direction, and exposes bounded pages with reproducible
+coverage metadata. It does not enumerate or claim coverage of every Cartesian
+path combination. The campaign and scanner carry each page through existing
+contextual capture and venue-native amount-aware economics. The epoch auditor
+rebuilds the selection from bound discovery hints before native audit or isolated
+signing. Every contextual read retains the 100-account limit and at most three
+admitted fee paths. No quotes are combined across source slots.
+
+Native pricing is advanced by making previously omitted conversion directions
+available to the existing adapters. Multihop economics accepts the shorter final
+page and checks its source-policy binding. Signed verification is advanced by
+requiring selection reproduction at the existing simulation entry point; new
+signed CPI/SPL/rollback acceptance remains unverified until actual eligible
+candidates and receipts exist. The workflow attempts three fresh EC-02711 epochs
+on page 1 with rotating three-path priorities, followed by isolated and independent
+audits. Fresh outcomes are pending exact-SHA artifact inspection.
+
+Local checks: 643 core regression tests and 162 focused workflow tests passed,
+including retained native quote replay and actual inventory selection. Synthetic
+lifecycle/selection cases are not on-chain execution evidence. Eligible changed
+production source lines are 40 / 41 / 26 for the three implementation slices
+(sampler / campaign-scanner / epoch binding). This is an incomplete batch against
+the mandatory three-milestone 3x1000-line scope, without padding. Seven-venue
+protocol parity, fresh four-to-six-hop acceptance, and new signed acceptance
+remain open. All safety flags remain false.
+
 ## Refresh integration batch — 2026-12-19
 
 Follow-up implementation adds a target manifest through the existing topology

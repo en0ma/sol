@@ -40,11 +40,18 @@ jobs:
           artifact-ids: 17036483966
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bound
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17033388036
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/page-hints
       - name: Check regression and retained native evidence
         env:
           M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
           M5_REFRESH_BOUND: ${{ runner.temp }}/bound
           M5_REFRESH_EXPECTED: ${{ runner.temp }}/retained-report/economic-offline-report.json
+          M5_FEE_PAGE_HINTS: ${{ runner.temp }}/page-hints
         run: |
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
@@ -108,11 +115,11 @@ jobs:
               except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
           else:raise RuntimeError("source fork unavailable")
           PY
-          for iteration in 0 1 2 3 4 5; do
+          for iteration in 0 1 2; do
             python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" \
               --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
               --targets "$RUNNER_TEMP/hints/economic-source-inventory.json" \
-              --candidate-id EC-01069 --candidate-id EC-01982 --candidate-id EC-02711
+              --candidate-id EC-02711 --fee-terminal-page 1
           done
           python3 -m arb.m5_refresh_epoch audit-series --directory "$RUNNER_TEMP/epochs"
       - name: Stop source fork
@@ -200,10 +207,15 @@ jobs:
               audit(folder)
               audit_simulation(folder)
               summaries.append(report(folder))
-          if len(summaries)!=6:raise RuntimeError("six completed target refresh epochs required")
+          if len(summaries)!=3:raise RuntimeError("three completed terminal-page refresh epochs required")
           series=audit_series(root)
-          if not any(t["distinct_captured_fee_paths"]>3 for t in series["targets"]):
-              raise RuntimeError("fresh fee-path rotation beyond the first three paths was not established")
+          if len(series["targets"])!=1 or series["targets"][0]["source_candidate_id"]!="EC-02711":
+              raise RuntimeError("terminal-page experiment must retain the original target identity")
+          if series["targets"][0]["distinct_captured_fee_paths"]!=9:
+              raise RuntimeError("all nine remaining fee-path representatives must be freshly captured")
+          for summary in summaries:
+              if summary["fee_terminal_page"]!=1:
+                  raise RuntimeError("independent terminal page policy differs")
           save(root/"refresh-independent.json",{"epochs":summaries,"target_series":series})
           print(json.dumps(summaries))
           PY

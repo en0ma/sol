@@ -73,6 +73,9 @@ def validate_config(config):
             or any(type(config[k]) is not int or config[k] < 0
                    for k in ("route_offset", "fee_batch_offset"))):
         raise ValueError("invalid refresh epoch configuration")
+    page=config.get("fee_terminal_page")
+    if page is not None and (type(page) is not int or page<0):
+        raise ValueError("invalid refresh fee terminal page")
 
 
 def evidence(root, state):
@@ -82,7 +85,7 @@ def evidence(root, state):
     validate_config(state["config"])
     if artifacts(Path(root) / "source") != state["source_artifacts"]:
         raise ValueError("epoch source artifacts changed")
-    _, readiness_hash = load(Path(root) / "readiness.json")
+    readiness, readiness_hash = load(Path(root) / "readiness.json")
     if readiness_hash != state["readiness_sha256"]:
         raise ValueError("epoch discovery hints changed")
     report, _ = load(Path(root) / "source/shadow-economic-report.json")
@@ -93,6 +96,19 @@ def evidence(root, state):
     elif report.get("refresh_targets") is not None:
         raise ValueError("epoch targets lack input binding")
     config = state["config"]
+    if config.get("fee_terminal_page")!=report.get("fee_terminal_page"):
+        raise ValueError("epoch terminal page differs from capture policy")
+    if config.get("fee_terminal_page") is not None:
+        from arb.m5_fee_conversion_paths import FeeConversionIndex
+        pools=[dict(venue=venue,address=p["pool"],mints=p["mints"],verified=True)
+               for venue,records in readiness["authenticated_pools"].items() for p in records]
+        index=FeeConversionIndex(pools)
+        source,_=load(Path(root)/"source/economic-source-inventory.json")
+        for row in source["routes"]:
+            expected=index.candidates(row["start_mint"],row["legs"],limit=16,diverse=True,
+                terminal_diverse=True,terminal_page=config["fee_terminal_page"])
+            if row["fee_conversion_path_candidates"]!=expected:
+                raise ValueError("epoch terminal page does not reproduce from discovery hints")
     if (report.get("native_quote_policy") != VALIDATED_NATIVE_POLICY
             or report.get("fee_portfolio_batch_offset") != config["fee_batch_offset"]
             or report["capture_rotation"]["requested_offset"] != config["route_offset"]
@@ -106,13 +122,15 @@ def evidence(root, state):
 
 def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
             pricing_seconds=120, max_slot_lag=16, max_age_seconds=60,
-            route_offset=0, fee_batch_offset=0,target_routes=None):
+            route_offset=0, fee_batch_offset=0,target_routes=None,fee_terminal_page=None):
     from arb.m5_economic_campaign import refresh_target_manifest
     targets=refresh_target_manifest(target_routes) if target_routes is not None else None
     config = dict(capture_limit=capture_limit, capture_seconds=capture_seconds,
                   pricing_seconds=pricing_seconds, max_slot_lag=max_slot_lag,
                   max_age_seconds=max_age_seconds, route_offset=route_offset,
                   fee_batch_offset=fee_batch_offset)
+    if fee_terminal_page is not None:
+        config["fee_terminal_page"]=fee_terminal_page
     validate_config(config)
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=False)
@@ -131,6 +149,7 @@ def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
                 pricing_seconds=pricing_seconds, max_slot_lag=max_slot_lag,
                 target_unique_starts=1, rotation_offset=route_offset,
                 native_quote_policy=VALIDATED_NATIVE_POLICY, fee_batch_offset=fee_batch_offset,
+                **({"fee_terminal_page":fee_terminal_page} if fee_terminal_page is not None else {}),
                 **({"refresh_targets":targets} if targets is not None else {}))
             state.update(status="CAPTURED", completed_unix=int(time.time()),
                          readiness_sha256=load(root / "readiness.json")[1],
@@ -243,6 +262,7 @@ def audit_series(directory):
                     path_count+=len(envelopes)
             observations.append({"epoch_id":state["epoch_id"],"evidence_folder":folder.name,
                 "fee_batch_offset":state["config"]["fee_batch_offset"],
+                "fee_terminal_page":state["config"].get("fee_terminal_page"),
                 "capture_attempts":source["candidate_count"]-source["unattempted_candidates"],
                 "source_captured":len(captured),"captured_fee_paths":path_count,
                 "source_slots":[r["source_slot"] for r in captured],
@@ -303,6 +323,7 @@ def report(directory, *, current_slot=None, now_unix=None):
         recorded_model_candidates=observed["ranked_positive_message_fee_model"],
         native_quote_policy=VALIDATED_NATIVE_POLICY,
         fee_batch_offset=state["config"]["fee_batch_offset"],
+        fee_terminal_page=state["config"].get("fee_terminal_page"),
         next_route_offset=state["next_route_offset"],
         next_fee_batch_offset=state["next_fee_batch_offset"],
         target_candidate_ids=observed.get("refresh_targets",{}).get("source_candidate_ids",[]),
@@ -411,6 +432,7 @@ def main():
     parser.add_argument("--max-age-seconds", type=int, default=60)
     parser.add_argument("--route-offset", type=int)
     parser.add_argument("--fee-batch-offset", type=int)
+    parser.add_argument("--fee-terminal-page", type=int,help="bounded page of terminal-diverse fee paths")
     parser.add_argument("--current-slot", type=int)
     args = parser.parse_args()
     if args.command in ("capture", "refresh"):
@@ -418,7 +440,8 @@ def main():
             parser.error("capture requires --readiness")
         runner = capture if args.command == "capture" else refresh
         offsets = {k: v for k, v in (("route_offset", args.route_offset),
-                    ("fee_batch_offset", args.fee_batch_offset)) if v is not None}
+                    ("fee_batch_offset", args.fee_batch_offset),
+                    ("fee_terminal_page",args.fee_terminal_page)) if v is not None}
         if args.candidate_ids and args.targets is None:
             parser.error("--candidate-id requires --targets")
         if args.targets is not None:

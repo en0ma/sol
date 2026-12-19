@@ -1,5 +1,42 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Fee-path representative pages — 2026-12-19
+
+Targeted refresh now accepts `--fee-terminal-page <nonnegative index>`. The
+existing fee index first selects a deterministic schedule covering every reachable
+terminal direction. Each page contains at most 16 representative paths. Page 0
+preserves the previous terminal-diverse sample; later pages cover omitted terminal
+directions. Page indices wrap through that schedule. If fewer than 16 terminal
+directions exist, the first page retains additional entry alternatives where
+available. This covers terminal representatives, not all path combinations.
+
+The original pool inventory stays unrestricted. The page limit bounds the workload
+inside one refresh epoch; the existing fee-batch cursor rotates three admitted
+paths per contextual read. Every epoch retains its own route/fee account bytes and
+Clock. The independent epoch audit reconstructs the page from the immutable hint
+inventory and route directions before reusing the existing native audit and signed
+simulation runner. Page metadata and source/report policy mismatches fail closed.
+
+The preceding six-epoch run 50423404968 costed two of the three selected original
+targets, with negative modeled nets, and left EC-02711 uncosted. That target has
+25 reachable terminal directions in the retained hints; its remaining nine form
+page 1. The new three-epoch workflow requires their genuine contextual capture
+and independently recomputed native outcomes. It does not assume conversion or
+profitability will succeed. No new quote formula or execution acceptance is claimed.
+
+```sh
+python3 -m arb.m5_refresh_epoch refresh --directory terminal-page-session \
+  --readiness full-authenticated-pool-inventory.json \
+  --targets economic-source-inventory.json --candidate-id EC-02711 \
+  --fee-terminal-page 1
+python3 -m arb.m5_refresh_epoch audit-series --directory terminal-page-session
+```
+
+Repeat the same page option for each refresh in this session. Current-candidate
+publication still requires an independent audit, current slot, and wall-time
+freshness. Later isolated replay cannot restore freshness. This integration is
+below the required three-milestone source-line target; M5 remains incomplete.
+
 ## Refresh epoch integration — 2026-12-19
 
 Targeted refresh sessions now accept `--targets <source-inventory.json>` and
