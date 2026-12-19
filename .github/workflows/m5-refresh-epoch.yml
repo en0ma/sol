@@ -49,7 +49,7 @@ jobs:
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
-          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_retained.py; do
+          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py; do
             python3 -m unittest discover -s tests -p "$pattern" -v
           done
   fresh:
@@ -94,7 +94,7 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
           bash ci/install_surfpool.sh
-      - name: Start source fork and refresh twice
+      - name: Start source fork and refresh selected non-WSOL routes
         run: |
           nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/source.log" 2>&1 < /dev/null &
           echo $! > "$RUNNER_TEMP/source.pid"
@@ -108,8 +108,13 @@ jobs:
               except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
           else:raise RuntimeError("source fork unavailable")
           PY
-          python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json"
-          python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json"
+          for iteration in 0 1 2 3 4 5; do
+            python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" \
+              --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
+              --targets "$RUNNER_TEMP/hints/economic-source-inventory.json" \
+              --candidate-id EC-01069 --candidate-id EC-01982 --candidate-id EC-02711
+          done
+          python3 -m arb.m5_refresh_epoch audit-series --directory "$RUNNER_TEMP/epochs"
       - name: Stop source fork
         if: always()
         run: |
@@ -188,15 +193,18 @@ jobs:
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_refresh_epoch import audit,audit_simulation,report,save
+          from arb.m5_refresh_epoch import audit,audit_simulation,audit_series,report,save
           root=Path(os.environ["RUNNER_TEMP"])/"epochs"
           summaries=[]
           for folder in sorted(root.glob("epoch-*")):
               audit(folder)
               audit_simulation(folder)
               summaries.append(report(folder))
-          if len(summaries)!=2:raise RuntimeError("two completed refresh epochs required")
-          save(root/"refresh-independent.json",{"epochs":summaries})
+          if len(summaries)!=6:raise RuntimeError("six completed target refresh epochs required")
+          series=audit_series(root)
+          if not any(t["distinct_captured_fee_paths"]>3 for t in series["targets"]):
+              raise RuntimeError("fresh fee-path rotation beyond the first three paths was not established")
+          save(root/"refresh-independent.json",{"epochs":summaries,"target_series":series})
           print(json.dumps(summaries))
           PY
       - uses: actions/upload-artifact@v4

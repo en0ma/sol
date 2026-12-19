@@ -2,6 +2,30 @@
 
 ## Refresh epoch integration — 2026-12-19
 
+Targeted refresh sessions now accept `--targets <source-inventory.json>` and
+repeated `--candidate-id` options. The existing canonical route manifest and
+pool-topology checks validate the selected cycles. Their complete route set
+is rebound to each fresh source inventory. Changing a session's target set
+requires a new session directory. Selected targets bypass graph resampling,
+while route and fee cursors remain explicit and independently checked.
+
+`audit-series` recomputes each epoch, rejects repeated target captures whose
+source slots fail to advance, and counts distinct fee path identities from
+the actual contextual envelopes. It preserves per-epoch economics and records
+failed source attempts. A series never pools quotes or account bytes across
+source slots. The six-epoch CI run revisits EC-01069, EC-01982, and EC-02711
+and requires captured fee-path coverage beyond the first three candidates.
+Fresh cost conversion and new signed acceptance depend on the resulting
+evidence. This integration remains below the three-milestone source-line target.
+
+```sh
+python3 -m arb.m5_refresh_epoch refresh --directory targeted-session \
+  --readiness full-authenticated-pool-inventory.json \
+  --targets economic-source-inventory.json \
+  --candidate-id EC-01069 --candidate-id EC-01982 --candidate-id EC-02711
+python3 -m arb.m5_refresh_epoch audit-series --directory targeted-session
+```
+
 The refresh entry point uses the existing continuous scanner's inline source
 capture and native economic evaluation. `arb.m5_refresh_epoch` adds exclusive
 operation locks, atomic epoch journals, restart-safe session cursors, exact

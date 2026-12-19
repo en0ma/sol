@@ -27,6 +27,9 @@ def mocked_capture(rpc, readiness, directory, **options):
         slot_observations=[dict(id=candidate["id"],
             freshness=shadow_freshness(100,101,102,options["max_slot_lag"]), **SAFE)], **SAFE)
     epoch.save(root/"shadow-economic-report.json", result)
+    if options.get("refresh_targets") is not None:
+        result["refresh_targets"]=options["refresh_targets"]
+        epoch.save(root/"shadow-economic-report.json",result)
     epoch.save(root/"economic-source-inventory.json", {"routes":[], **SAFE})
     return result
 
@@ -109,6 +112,18 @@ class RefreshEpochTests(unittest.TestCase):
             self.assertIsNotNone(active_sparse_zero_range_policy())
         self.assertIsNone(active_dlmm_bin_policy())
         self.assertIsNone(active_sparse_zero_range_policy())
+
+    def test_selected_targets_are_bound_to_the_epoch_and_retained_across_restart(self):
+        from test_m5_refresh_targets import targets
+        from arb.m5_economic_campaign import refresh_target_manifest
+        epoch.capture("http://127.0.0.1:8899",self.root,{},target_routes=targets())
+        self.assertEqual(self.capture.call_args.kwargs["refresh_targets"],refresh_target_manifest(targets()))
+        epoch.audit(self.root)
+        self.assertEqual(epoch.report(self.root,now_unix=1001)["target_candidate_ids"],
+                         ["EC-01069","EC-01070","EC-01071"])
+        (self.root/"targets.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError,"selected targets changed"):
+            epoch.report(self.root,now_unix=1001)
 
     def test_simulation_failure_preserves_source_and_retries_in_a_new_attempt(self):
         self.begin()

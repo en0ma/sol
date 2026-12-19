@@ -2,6 +2,27 @@
 
 ## Refresh integration batch — 2026-12-19
 
+Follow-up implementation adds a target manifest through the existing topology
+guard, campaign capture, scanner, epoch evidence, and independent native audit.
+It preserves original candidate IDs while keeping local capture IDs canonical.
+The session rejects target changes before opening source capture. The series
+audit recounts admitted fee paths from verified contextual envelopes and
+checks increasing source slots for repeated directed routes. No quote formula
+is replaced. New signed attempts still use the existing isolated campaign
+runner and receipt auditor.
+
+The previous exact-SHA b2b998a run 50421255551 passed all four jobs and 147
+regressions. Two fresh bounded epochs attempted six routes, captured five at
+slots 483209916–483210064, and retained 49 complete/costed samples with zero
+positive net models or signing attempts. All sampled starts were WSOL, which
+left fresh non-WSOL fee rotation unverified. The follow-up workflow targets
+the three original uncosted gross-positive candidates over six epochs and
+requires actual distinct captured fee paths beyond the original three.
+Those outcomes remain pending until exact-SHA artifacts are inspected. Unit
+capture tests use mocked source replies, while retained quote replay uses
+the pinned SDK and actual fixtures. This remains an incomplete batch against
+the mandatory 3x1000 source-line scope.
+
 Existing entry points were rechecked before implementation. The continuous
 scanner already captures and prices source routes inline, audits slot lag,
 rotates candidate sampling, and supports retained signed controls. The small
