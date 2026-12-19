@@ -1,0 +1,206 @@
+name: M5 Refresh Epoch Integration
+on:
+  push:
+    branches: ["research/m5-refresh-epoch-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: m5-refresh-epoch
+  cancel-in-progress: false
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --disable-pip-version-check solders==0.26.0
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 50302321869
+          artifact-ids: 17229890531
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/retained-source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 50302321869
+          artifact-ids: 17229298618
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/retained-report
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49877690736
+          artifact-ids: 17036483966
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bound
+      - name: Check regression and retained native evidence
+        env:
+          M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
+          M5_REFRESH_BOUND: ${{ runner.temp }}/bound
+          M5_REFRESH_EXPECTED: ${{ runner.temp }}/retained-report/economic-offline-report.json
+        run: |
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_retained.py; do
+            python3 -m unittest discover -s tests -p "$pattern" -v
+          done
+  fresh:
+    needs: regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SOLANA_RPC_MIN_INTERVAL_SECONDS: "0.5"
+      SOLANA_RPC_ALCHEMY_FREE_TIER: "1"
+      SOLANA_RPC_PACING_FILE: /tmp/m5-epoch-pacing
+      SURFPOOL_DATASOURCE_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17033388036
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/hints
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Verify other source campaigns and install runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json,os,urllib.request
+          from arb.m5_source_activation_gate import require_no_source_overlap
+          def get(path):
+              url="https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/"+path
+              req=urllib.request.Request(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(req,timeout=30) as response:return json.load(response)
+          require_no_source_overlap(get,int(os.environ["GITHUB_RUN_ID"]))
+          PY
+          test -n "$SURFPOOL_DATASOURCE_RPC_URL"
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+      - name: Start source fork and refresh twice
+        run: |
+          nohup "$HOME/.local/bin/surfpool" start --ci --rpc-url "$SURFPOOL_DATASOURCE_RPC_URL" --no-deploy > "$RUNNER_TEMP/source.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/source.pid"
+          python3 - <<'PY'
+          import time
+          from arb.rpc import call
+          for _ in range(80):
+              try:
+                  assert call("http://127.0.0.1:8899","getLatestBlockhash")["value"]["blockhash"]
+                  break
+              except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
+          else:raise RuntimeError("source fork unavailable")
+          PY
+          python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json"
+          python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json"
+      - name: Stop source fork
+        if: always()
+        run: |
+          if test -f "$RUNNER_TEMP/source.pid"; then kill "$(cat "$RUNNER_TEMP/source.pid")" || true; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-epoch-source
+          path: ${{ runner.temp }}/epochs/
+          if-no-files-found: error
+  isolated:
+    needs: fresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SURFPOOL_EXPLICITLY_OFFLINE: "1"
+      SURFPOOL_DATASOURCE_RPC_URL: ""
+      SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: refresh-epoch-source
+          path: ${{ runner.temp }}/epochs
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Recheck source and simulate costed positive candidates
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          bash ci/install_surfpool.sh
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_refresh_epoch import audit,simulate
+          root=Path(os.environ["RUNNER_TEMP"])/"epochs"
+          for folder in sorted(root.glob("epoch-*")):
+              audit(folder)
+              result=simulate("http://127.0.0.1:8899",folder,pricing_seconds=600,signing_seconds=600)
+              print(json.dumps({k:result[k] for k in ("status","signed_attempts","independently_accepted")}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refresh-epoch-isolated
+          path: ${{ runner.temp }}/epochs/
+          if-no-files-found: error
+  independent:
+    needs: isolated
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: refresh-epoch-isolated
+          path: ${{ runner.temp }}/epochs
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17023905142
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sdk
+      - name: Independently reopen every epoch and signed audit
+        run: |
+          python3 -m pip install --disable-pip-version-check solders==0.26.0
+          mkdir -p tools/meteora_damm_v2_reference/target/release
+          install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
+          sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
+          python3 - <<'PY'
+          import os,json
+          from pathlib import Path
+          from arb.m5_refresh_epoch import audit,audit_simulation,report,save
+          root=Path(os.environ["RUNNER_TEMP"])/"epochs"
+          summaries=[]
+          for folder in sorted(root.glob("epoch-*")):
+              audit(folder)
+              audit_simulation(folder)
+              summaries.append(report(folder))
+          if len(summaries)!=2:raise RuntimeError("two completed refresh epochs required")
+          save(root/"refresh-independent.json",{"epochs":summaries})
+          print(json.dumps(summaries))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: refresh-epoch-independent
+          path: ${{ runner.temp }}/epochs/refresh-independent.json
+          if-no-files-found: error

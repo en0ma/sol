@@ -18,6 +18,7 @@ SOURCE_NAMES = (
     "Primary Atomic Inventory", "Fresh Context Retry", "Fresh Source Validation",
     "Resume Economic Candidate Queue", "Replacement Fresh Context",
     "Capture Blocked Direction Alternatives", "Source Bridge Scout",
+    "Fee Recapture", "Read Only Native Economic Shadow", "Refresh Epoch Integration",
 )
 
 
@@ -74,3 +75,4 @@ def require_no_source_overlap(get, current_run):
                 raise RuntimeError("active workflow identity differs")
             if run["id"]!=current_run and any(name in run["name"] for name in SOURCE_NAMES):
                 raise RuntimeError("another source workload active: "+str(run["id"]))
+

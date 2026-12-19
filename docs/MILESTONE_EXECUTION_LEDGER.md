@@ -1,5 +1,35 @@
 # Milestone execution ledger — build on completed engines
 
+## Refresh integration batch — 2026-12-19
+
+Existing entry points were rechecked before implementation. The continuous
+scanner already captures and prices source routes inline, audits slot lag,
+rotates candidate sampling, and supports retained signed controls. The small
+generic market-state registry and dependency-injected pipeline are not the
+active campaign refresh path. The earlier local epoch draft had no callers
+and miscounted blocked captures. It is superseded by the integrated scanner
+entry point, with separate immutable epochs and simulation attempt folders.
+
+- Native pricing advanced through reuse of the signed-validated DLMM and
+  Whirlpool policies plus validated unpriced-route sizing. No new venue
+  formula is claimed. Local real-artifact replay reproduced all 14 complete
+  samples from three fee-recapture fixtures at slots 483016361, 483016363,
+  and 483016431, with zero costed samples and zero positive net models.
+- Multihop refresh advanced through the existing 2–6-hop capture engine,
+  durable session cursors, independently captured fee-priority rotations,
+  atomic state updates, expiry checks, and audit-gated publication.
+- Signed verification is wired through the existing isolated campaign runner
+  and a separately invokable receipt audit. Local retained replay completed
+  the independent economic audit with zero eligible signing attempts.
+  New signed CPI/SPL/rollback acceptance is unverified pending fresh CI.
+
+Lifecycle tests use mocked capture for failure/retry/lock and freshness cases.
+The retained regression uses actual captured fixtures and the pinned Meteora
+SDK binary, rather than mock quote results. Scope is below the mandatory
+three-milestone 3x1000 production-line target. M5 remains incomplete. The
+research branch's exact-SHA workflow and source artifacts determine empirical
+acceptance. Existing primary campaign counts remain historical and unchanged.
+
 **Updated:** 2026-10-25  
 **Owner:** engineering / subsequent coding agents  
 **Status:** authoritative checklist for next PR changes. Read before proposing implementation.  
@@ -662,19 +692,3 @@ Primary 49712922465 at 6dc470e all 35 jobs passed, terminal job 153327188539 art
 
 836-route fresh recapture 49775784000 at e3a0bc7: plan job 153345911948 and source-gate step passed, fresh contextual capture 153346123364 in progress; core 49775783928 passed. No new source outcome claimed. Separate offline replay applies only the two promoted signed-validated native pricing policies to all 2965 latest primary captures from 49712922465, preserving 3235-candidate terminal proof 16985900079, including 745 originally unpriced captures. Bind initial report/audit SHA256 and all four continuation terminal window digests, exact source journal, route ID, slot, manifest and size grid. Reproduce original V6 economics, compare cached/uncached models and every old complete amount (including omitted adaptive sizes), preserve 7 original positive ranks. New recovered candidates retain exact source identity and sample amounts for subsequent independent signed verification; no automatic increase of original terminal signed counts. No fresh RPC usage in this replay. Source recapture and latest primary remain distinct. Implementation scope below required three-milestone threshold.
 
-
-## 2026-12-16 — Directional liquidity exhaustion and separate alternate topology queue
-
-Exact retained context: 49775784000 audited 836/836 source attempts, 799 captures, 43 complete native and 39 costed, zero positives or unattempted. DLMM depth, SDK order-fee, V8 and Whirlpool step experiments 49796377875, 49799175064, 49809320939, 49842986929 yielded zero new complete routes; do not promote. Consumed-input 49845804418 artifact 17022802158: 799/799, no new complete/lost/changed quotes, 1353 no-consumption, 394 exhausted-inventory and 53 zero-output anchor failures, 1799/1800 bitmap coverage end. Observations are not permanent pool exclusions. PR fast-forward 97a6881 independently signed EC-00385 and EC-00960, 2/2 accepted, four new distinct packets at 49791645563; prior latest-primary 2965 captured, 2222 complete and 2119 costed after recovery, 743 unpriced. New primary 49845862508 underway; not a terminal result.
-
-Separate alternate queue 49857589002 artifact 17026289932, canonical plan e452ee1b30439be51c63ab3a37aaa51a7e0a562eb4bae9bc786377e095e3b967: all 756 unpriced retry parents searched against 2202 historical authenticated pools, 355 novel fixed-mint-path alternatives, 272 historically empty legs replaced, 262 no novel bounded alternative, 139 missing mint pair in latest historical topology, 247 searches truncated; 42/56/81/107/69 alternatives by 2–6 hops. No pool inventory cap, explicit beam/edge-option bounds, no blacklist, no existing queue deletion. Capture plan binds this manifest, requires current primary 49845862508 successful terminal and no other active source workflow, uses existing contextual capture, promoted native model scopes, isolated signing and independently audited all-candidate coverage and prior packet collision gate. Staged plan only: all 355 fresh captures unattempted until explicit activation, no new quote, cost, signing or broadcast outcome. Engineering scope below required three-milestone threshold.
-
-
-## 2026-12-16 — Initial fresh primary window and refreshed replacement topology hints
-
-Primary 49845862508 at 97a6881 source-preparation 153591552458 passed: 2206 authenticated pools, 3305 immutable economic candidates, 342 attempted, 307 captured, 35 blocked, 2963 unattempted in initial window. Queue artifact 17033388036, source inventory raw SHA256 3f2ba6b6adeae943432a35fe4d91b62651e5ee46cfbd95505877a0a271e7fd2a; initial offline work active, no terminal coverage claim. Separate 656 replacement queue 49869162000 independently rebuilt; fee portfolio 49871757937 156 tests passed, fresh capture still blocked by primary terminal. DAMM official boundary replay 49870126469 799/799 attempted, 646 exact-input targets, no new recoveries. New union of 2202 older and 2206 current authenticated pool identities: 2087 shared, 119 current-only, 115 historical-only, 2321 total topology hints, no identity conflicts or overlapping slot regression. Three replacement routes overlap new primary sampled queue, 65 contain historical-only legs. Neither queue is filtered; each replacement requires new contextual capture. Union is not a single source snapshot, pricing/fee paths remain subject to original reauthentication and 100-key budget. Staged exact-SHA validation pending. No live trade or broadcast.
-
-
-## 2026-12-18 — Current primary capture-blocked directions and gated replacement queue
-
-Current primary terminal 49845862508 artifact 17075229605 and final independent progress 17077370805 bind all 3305 attempts. All 261 source capture failures have exactly one preliminary `initialized_bitmap_path` load failure with exact venue/pool/input/output; 18 distinct directions, one accounts for 145. No inference of current liquidity from archived failures. Existing fixed-path beam and bounded graph engine applied on 2321 pool hints, excluding 5973 already sampled cycle identities. Local source-derived reconstruction selects 222 novel 2–6-hop candidates (9/30/43/75/65); 62 fixed path, 160 graph, zero include any observed empty direction, 39 unresolved (32 truncated, 7 indexed). Queue SHA256 `b5a38c942ef3b690674e13a0d1849c69e98302dc6930176b738c9ad8395d57bb`. Existing source capture, fee portfolio, native pricing, isolated signing and independent terminal auditor are wired for the new queue, but fresh capture requires completed sizing replay 50242640820 and independently reconciled full prior packet partition. No RPC source capture or promotion enabled on staging push. Four isolated validation tests and local source-derived graph execution pass; actual plan CI pending. Batch incomplete against 3x1000 source-line requirement. No live execution.
