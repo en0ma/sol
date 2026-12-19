@@ -1306,7 +1306,8 @@ def pricing_coverage(captured,rows):
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
             shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False,
-            fee_terminal_diversity=False,fee_portfolio_batch_offset=None,refresh_targets=None):
+            fee_terminal_diversity=False,fee_portfolio_batch_offset=None,refresh_targets=None,
+            fee_terminal_page=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1326,6 +1327,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if fee_portfolio_batch_offset is not None and (not fee_terminal_diversity
             or type(fee_portfolio_batch_offset) is not int or fee_portfolio_batch_offset < 0):
         raise ValueError("fee batch rotation requires terminal-diverse portfolio capture")
+    if fee_terminal_page is not None and (not fee_terminal_diversity
+            or type(fee_terminal_page) is not int or fee_terminal_page<0):
+        raise ValueError("fee terminal paging requires explicit diversified portfolio capture")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1404,8 +1408,11 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         graph["fee_path_portfolio"]=True
         report["fee_path_portfolio_policy"]=POLICY
     if fee_terminal_diversity:
-        from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY
-        report["fee_topology_sample_policy"]=TERMINAL_DIVERSITY_POLICY
+        from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY,TERMINAL_PAGE_POLICY
+        report["fee_topology_sample_policy"]=(TERMINAL_PAGE_POLICY if fee_terminal_page is not None
+                                               else TERMINAL_DIVERSITY_POLICY)
+    if fee_terminal_page is not None:
+        report["fee_terminal_page"]=fee_terminal_page
     if fee_portfolio_batch_offset is not None:
         graph["fee_portfolio_batch_offset"] = fee_portfolio_batch_offset
         report["fee_portfolio_batch_offset"] = fee_portfolio_batch_offset
@@ -1474,7 +1481,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         route=routes[i]
         with index_lock:
             route["fee_conversion_path_candidates"]=index.candidates(route["start_mint"],route["legs"],diverse=True,
-                **({"limit":16,"terminal_diverse":True} if fee_terminal_diversity else {}))
+                **({"limit":16,"terminal_diverse":True} if fee_terminal_diversity else {}),
+                **({"terminal_page":fee_terminal_page} if fee_terminal_page is not None else {}))
         return capture_one(i,cache,worker_program_sizes.sizes)
     checkpoint=0
     journal=root/"economic-source-attempts.jsonl"
@@ -1520,9 +1528,16 @@ def audit_economic_fee_topology(row,fixture):
     plan=row.get("fee_conversion_path_candidates")
     if not isinstance(plan,dict):
         raise ValueError("economic original fee topology missing")
-    from arb.m5_fee_conversion_paths import LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY
-    if plan.get("sample_policy") not in (LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY):
+    from arb.m5_fee_conversion_paths import (LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY,
+                                             TERMINAL_PAGE_POLICY,terminal_page_size)
+    if plan.get("sample_policy") not in (LEGACY_DIVERSITY_POLICY,TERMINAL_DIVERSITY_POLICY,TERMINAL_PAGE_POLICY):
         raise ValueError("economic original fee topology policy differs")
+    if plan["sample_policy"]==TERMINAL_PAGE_POLICY:
+        expected_size=terminal_page_size(plan)
+    elif type(plan.get("candidate_sample_limit")) is int and type(plan.get("candidate_count")) is int:
+        expected_size=min(plan["candidate_sample_limit"],plan["candidate_count"])
+    else:
+        expected_size=-1
     paths=plan.get("paths")
     if (not isinstance(paths,list) or any(not isinstance(p,dict) for p in paths)
             or type(plan.get("direct_candidate_count")) is not int
@@ -1531,10 +1546,10 @@ def audit_economic_fee_topology(row,fixture):
             or plan.get("candidate_count")!=plan["direct_candidate_count"]+plan["two_leg_candidate_count"]
             or type(plan.get("candidate_sample_limit")) is not int
             or not 1<=plan["candidate_sample_limit"]<=16
-            or len(paths)!=min(plan["candidate_sample_limit"],plan["candidate_count"])
+            or len(paths)!=expected_size
             or plan.get("candidate_sample_truncated") is not (plan["candidate_count"]>len(paths))):
         raise ValueError("economic original fee topology sample coverage differs")
-    if plan["sample_policy"]==TERMINAL_DIVERSITY_POLICY:
+    if plan["sample_policy"] in (TERMINAL_DIVERSITY_POLICY,TERMINAL_PAGE_POLICY):
         keys=[identity(p["legs"]) for p in paths]
         if (len(keys)!=len(set(keys)) or any(not k for k in keys) or
                 plan.get("sample_terminal_direction_count")!=len({k[-1] for k in keys}) or
@@ -1663,15 +1678,23 @@ def validate_source_inventory(source):
     program_policy=source.get("programdata_read_policy")
     if program_policy not in (None,"FRESH_ELF_SIZE_HINT_BATCH_V1"):
         raise ValueError("unknown economic ProgramData source read policy")
-    from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY
+    from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY,TERMINAL_PAGE_POLICY
     from arb.m5_fee_path_portfolio import POLICY as PORTFOLIO_POLICY
     offset=source.get("fee_portfolio_batch_offset")
     if offset is not None and (type(offset) is not int or offset < 0
-            or source.get("fee_topology_sample_policy")!=TERMINAL_DIVERSITY_POLICY
+            or source.get("fee_topology_sample_policy") not in (TERMINAL_DIVERSITY_POLICY,TERMINAL_PAGE_POLICY)
             or source.get("fee_path_portfolio_policy")!=PORTFOLIO_POLICY):
         raise ValueError("economic fee batch rotation policy differs")
     captured = []
+    page=source.get("fee_terminal_page")
+    if page is None and source.get("fee_topology_sample_policy")==TERMINAL_PAGE_POLICY:
+        raise ValueError("economic fee terminal page is missing")
+    if page is not None and (type(page) is not int or page<0
+            or source.get("fee_topology_sample_policy")!=TERMINAL_PAGE_POLICY):
+        raise ValueError("economic fee terminal page policy differs")
     for i,r in enumerate(source["routes"]):
+        if r.get("fee_conversion_path_candidates",{}).get("terminal_page_requested")!=page:
+            raise ValueError("economic fee terminal page row differs")
         if r.get("fee_portfolio_batch_offset")!=offset:
             raise ValueError("economic fee batch rotation row differs")
         if (r.get("id") != "EC-%05d" % i or r.get("fixture") != "economic-source-%05d.json" % i
