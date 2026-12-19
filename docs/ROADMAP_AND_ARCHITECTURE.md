@@ -1,5 +1,39 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Alternate fee-entry rotation — 2026-12-19
+
+`--fee-entry-rotation <nonnegative offset>` optionally permutes the WSOL entry
+direction of each selected two-leg fee path. It requires an explicit terminal
+page. The existing terminal sequence, hub mints, path count, and global topology
+counts remain unchanged. Direct paths remain unchanged. Each hub's inventory
+is interleaved by venue, with existing route-reuse priority within each venue.
+Offsets wrap modulo that hub's complete entry inventory, and every entry pool
+remains reachable. Rotation zero preserves the old page's paths. A bijection
+avoids collapsing pages that have repeated terminals with different entries.
+
+This is selection, not price evidence. Every rotated path must pass the existing
+contextual account capture and native integer quote adapters. No previous quote
+or account bytes are carried into another epoch. Hub inventory digests, counts,
+and rotation offsets bind the source policy. The independent epoch audit rebuilds
+that selection from retained hints before native auditing and isolated signing.
+Unknown fee conversion continues to block net-positive selection.
+
+```sh
+python3 -m arb.m5_refresh_epoch refresh --directory alternate-entry-session \
+  --readiness full-authenticated-pool-inventory.json \
+  --targets economic-source-inventory.json --candidate-id EC-02711 \
+  --fee-terminal-page 1 --fee-entry-rotation 2
+python3 -m arb.m5_refresh_epoch audit-series --directory alternate-entry-session
+```
+
+The six-epoch workflow captures the nine page-1 representatives at entry rotations
+2 and 4, retaining fresh per-epoch sources and separate isolated/independent jobs.
+It requires classified capture/rejection coverage with zero unattempted fee paths
+and a genuine fee capture in each epoch. Rejections never become authenticated
+captures. The optional historical page-source replay mode retains its previous
+three-epoch/eight-capture minimum. Results remain pending exact-SHA artifacts;
+new native fee models, profitability, and signed acceptance are not assumed.
+
 ## Distinct fee capture and attempt coverage — 2026-12-19
 
 The first page-1 experiment at run 50462133630 captured eight distinct paths

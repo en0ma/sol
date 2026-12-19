@@ -76,6 +76,9 @@ def validate_config(config):
     page=config.get("fee_terminal_page")
     if page is not None and (type(page) is not int or page<0):
         raise ValueError("invalid refresh fee terminal page")
+    entry=config.get("fee_entry_rotation")
+    if entry is not None and (page is None or type(entry) is not int or entry<0):
+        raise ValueError("invalid refresh fee entry rotation")
 
 
 def evidence(root, state):
@@ -98,14 +101,20 @@ def evidence(root, state):
     config = state["config"]
     if config.get("fee_terminal_page")!=report.get("fee_terminal_page"):
         raise ValueError("epoch terminal page differs from capture policy")
+    if config.get("fee_entry_rotation")!=report.get("fee_entry_rotation"):
+        raise ValueError("epoch entry rotation differs from capture policy")
     if config.get("fee_terminal_page") is not None:
-        from arb.m5_fee_conversion_paths import FeeConversionIndex
+        from arb.m5_fee_conversion_paths import FeeConversionIndex,terminal_page_size,validate_entry_rotation
         pools=[dict(venue=venue,address=p["pool"],mints=p["mints"],verified=True)
                for venue,records in readiness["authenticated_pools"].items() for p in records]
         index=FeeConversionIndex(pools)
         source,_=load(Path(root)/"source/economic-source-inventory.json")
         for row in source["routes"]:
+            terminal_page_size(row["fee_conversion_path_candidates"])
+            if config.get("fee_entry_rotation") is not None:
+                validate_entry_rotation(row["fee_conversion_path_candidates"])
             expected=index.candidates(row["start_mint"],row["legs"],limit=16,diverse=True,
+                **({"entry_rotation":config["fee_entry_rotation"]} if config.get("fee_entry_rotation") is not None else {}),
                 terminal_diverse=True,terminal_page=config["fee_terminal_page"])
             if row["fee_conversion_path_candidates"]!=expected:
                 raise ValueError("epoch terminal page does not reproduce from discovery hints")
@@ -122,7 +131,7 @@ def evidence(root, state):
 
 def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
             pricing_seconds=120, max_slot_lag=16, max_age_seconds=60,
-            route_offset=0, fee_batch_offset=0,target_routes=None,fee_terminal_page=None):
+            route_offset=0, fee_batch_offset=0,target_routes=None,fee_terminal_page=None,fee_entry_rotation=None):
     from arb.m5_economic_campaign import refresh_target_manifest
     targets=refresh_target_manifest(target_routes) if target_routes is not None else None
     config = dict(capture_limit=capture_limit, capture_seconds=capture_seconds,
@@ -131,6 +140,8 @@ def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
                   fee_batch_offset=fee_batch_offset)
     if fee_terminal_page is not None:
         config["fee_terminal_page"]=fee_terminal_page
+    if fee_entry_rotation is not None:
+        config["fee_entry_rotation"]=fee_entry_rotation
     validate_config(config)
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=False)
@@ -150,6 +161,7 @@ def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
                 target_unique_starts=1, rotation_offset=route_offset,
                 native_quote_policy=VALIDATED_NATIVE_POLICY, fee_batch_offset=fee_batch_offset,
                 **({"fee_terminal_page":fee_terminal_page} if fee_terminal_page is not None else {}),
+                **({"fee_entry_rotation":fee_entry_rotation} if fee_entry_rotation is not None else {}),
                 **({"refresh_targets":targets} if targets is not None else {}))
             state.update(status="CAPTURED", completed_unix=int(time.time()),
                          readiness_sha256=load(root / "readiness.json")[1],
@@ -265,6 +277,7 @@ def audit_series(directory):
             observations.append({"epoch_id":state["epoch_id"],"evidence_folder":folder.name,
                 "fee_batch_offset":state["config"]["fee_batch_offset"],
                 "fee_terminal_page":state["config"].get("fee_terminal_page"),
+                "fee_entry_rotation":state["config"].get("fee_entry_rotation"),
                 "capture_attempts":source["candidate_count"]-source["unattempted_candidates"],
                 "source_captured":len(captured),"captured_fee_paths":path_count,
                 "source_slots":[r["source_slot"] for r in captured],
@@ -336,6 +349,7 @@ def report(directory, *, current_slot=None, now_unix=None):
         native_quote_policy=VALIDATED_NATIVE_POLICY,
         fee_batch_offset=state["config"]["fee_batch_offset"],
         fee_terminal_page=state["config"].get("fee_terminal_page"),
+        fee_entry_rotation=state["config"].get("fee_entry_rotation"),
         next_route_offset=state["next_route_offset"],
         next_fee_batch_offset=state["next_fee_batch_offset"],
         target_candidate_ids=observed.get("refresh_targets",{}).get("source_candidate_ids",[]),
@@ -445,6 +459,7 @@ def main():
     parser.add_argument("--route-offset", type=int)
     parser.add_argument("--fee-batch-offset", type=int)
     parser.add_argument("--fee-terminal-page", type=int,help="bounded page of terminal-diverse fee paths")
+    parser.add_argument("--fee-entry-rotation", type=int,help="rotate WSOL entries within each terminal page hub")
     parser.add_argument("--current-slot", type=int)
     args = parser.parse_args()
     if args.command in ("capture", "refresh"):
@@ -453,7 +468,8 @@ def main():
         runner = capture if args.command == "capture" else refresh
         offsets = {k: v for k, v in (("route_offset", args.route_offset),
                     ("fee_batch_offset", args.fee_batch_offset),
-                    ("fee_terminal_page",args.fee_terminal_page)) if v is not None}
+                    ("fee_terminal_page",args.fee_terminal_page),
+                    ("fee_entry_rotation",args.fee_entry_rotation)) if v is not None}
         if args.candidate_ids and args.targets is None:
             parser.error("--candidate-id requires --targets")
         if args.targets is not None:

@@ -1,5 +1,54 @@
 # Milestone execution ledger — build on completed engines
 
+## Alternate fee-entry integration — 2026-12-19
+
+Parent `8bcdaa499aa4d5bbbc55c274f293c2b93f852acb` passed all four jobs
+in run 50463147421, with 168 CI regressions and 649 local core tests. Actual
+independent artifact 17299677943 reopens source artifact 17298784771 from
+run 50462133630: three EC-02711 captures at slots 483326024–483326161,
+30 complete native samples, zero costed samples, zero positives, zero signing
+attempts and zero new atomic acceptance. Eight of nine additional fee paths
+were captured; one was explicitly preflight rejected. Source capture remains
+partial. Reaudit is historical evidence, not another fresh source run.
+
+Wiring audit: discovery hints, canonical selected graph routes, contextual
+capture, venue-native 2–6-hop pricing, and isolated signed campaign audit are
+already connected. The small generic registry/injected research pipeline is
+not the active refresh path. Missing selection behavior: terminal paging
+retains the same first entry for most paths. The USDC hub has 55 WSOL entry
+pools spanning seven venues, including 42 DLMM pools. Existing repeated DAMM
+and DLMM entries fail their source-native quotes. The widest targeted gap is
+finding a fully quoteable same-context fee path; formula changes are not
+supported by the current source failures.
+
+Implemented optional `--fee-entry-rotation` through the existing fee index,
+campaign, inline scanner, epoch CLI, and independent evidence audit. Rotation
+interleaves venue inventories and permutes every selected two-leg path's entry
+within its existing hub. No pool is excluded. Terminal identity/order and page
+coverage stay fixed; a permutation preserves distinct paths even when a page
+contains repeated terminals with different entries. Rotation zero preserves
+the previous paths, and omitted configuration preserves previous artifacts.
+Each hub's ordered inventory digest/count and modulo offset are retained.
+The epoch auditor regenerates the whole selection from immutable hints before
+native quote audit or isolated signing. The ordinary 100-account contextual
+limit and three admitted fee paths remain unchanged.
+
+Native pricing advances by supplying alternate authenticated entry directions
+to the existing venue adapters, without claiming a new fee formula. Multihop
+economics binds the rotation policy to each original route and fresh context.
+Signed verification binds the same selection before the existing isolated
+runner and receipt auditor. The six-epoch workflow tests rotations 2 and 4
+against the same nine terminal directions, spanning five entry venues in the
+retained topology. Fresh cost models and actual signed CPI/SPL/rollback results
+are pending exact-SHA evidence. No new execution acceptance is claimed yet.
+
+Local core regressions: 658 passed, including real retained native replay and
+inventory selection, plus synthetic fault/bijection tests. Eligible production
+lines per implementation slice are 57 / 40 / 19 (index / campaign-scanner /
+epoch binding). This batch is incomplete against the three-milestone 3x1000
+scope; no padding or seven-venue parity completion is claimed. Four-to-six-hop
+fresh signed acceptance remains open. All safety flags remain false.
+
 ## Fee-page capture coverage correction — 2026-12-19
 
 Run 50462133630 at `9324efc0e699d663ef10af3c2e32d664c56431fb`

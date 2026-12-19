@@ -141,11 +141,13 @@ jobs:
               except (ValueError,RuntimeError,OSError,KeyError):time.sleep(1)
           else:raise RuntimeError("source fork unavailable")
           PY
-          for iteration in 0 1 2; do
-            python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" \
-              --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
-              --targets "$RUNNER_TEMP/hints/economic-source-inventory.json" \
-              --candidate-id EC-02711 --fee-terminal-page 1
+          for rotation in 2 4; do
+            for iteration in 0 1 2; do
+              python3 -m arb.m5_refresh_epoch refresh --directory "$RUNNER_TEMP/epochs" \
+                --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
+                --targets "$RUNNER_TEMP/hints/economic-source-inventory.json" \
+                --candidate-id EC-02711 --fee-terminal-page 1 --fee-entry-rotation "$rotation"
+            done
           done
           python3 -m arb.m5_refresh_epoch audit-series --directory "$RUNNER_TEMP/epochs"
       - name: Reaudit retained page captures without source RPC
@@ -245,15 +247,23 @@ jobs:
               audit(folder)
               audit_simulation(folder)
               summaries.append(report(folder))
-          if len(summaries)!=3:raise RuntimeError("three completed terminal-page refresh epochs required")
+          retained=("coverage-audit-" in os.environ["GITHUB_REF_NAME"] or
+                    os.environ.get("REPLAY_PAGE_SOURCE")=="true")
+          if len(summaries)!=(3 if retained else 6):
+              raise RuntimeError("completed terminal-page refresh epoch count differs")
           series=audit_series(root)
           if len(series["targets"])!=1 or series["targets"][0]["source_candidate_id"]!="EC-02711":
               raise RuntimeError("terminal-page experiment must retain the original target identity")
           target=series["targets"][0]
-          if (target["sampled_fee_paths"]!=9 or target["unattempted_fee_paths"]!=0
-              or target["distinct_captured_fee_paths"]<8
-              or target["distinct_captured_fee_paths"]+len(target["uncaptured_rejected_fee_paths"])!=9):
-              raise RuntimeError("nine fee representatives must have eight or more genuine captures and no unattempted paths")
+          expected_paths=9 if retained else 18
+          if (target["sampled_fee_paths"]!=expected_paths or target["unattempted_fee_paths"]!=0
+              or (retained and target["distinct_captured_fee_paths"]<8)
+              or target["distinct_captured_fee_paths"]+len(target["uncaptured_rejected_fee_paths"])!=expected_paths):
+              raise RuntimeError("all sampled entry alternatives require capture or rejection evidence with no unattempted paths")
+          if not retained:
+              rotations=[s["fee_entry_rotation"] for s in summaries]
+              if sorted(rotations)!=[2,2,2,4,4,4] or any(e["captured_fee_paths"]<1 for e in series["epochs"]):
+                  raise RuntimeError("each entry rotation epoch requires a genuine fee capture")
           if any(r["source_context_verified"] is not False or
                  r["rejection_diagnostics_independently_source_verified"] is not False
                  for r in target["uncaptured_rejected_fee_paths"]):
@@ -263,8 +273,7 @@ jobs:
                   raise RuntimeError("independent terminal page policy differs")
           origin=({"run_id":50462133630,"artifact_id":17298784771,
               "source_head_sha":"9324efc0e699d663ef10af3c2e32d664c56431fb"}
-              if "coverage-audit-" in os.environ["GITHUB_REF_NAME"] or
-                 os.environ.get("REPLAY_PAGE_SOURCE")=="true" else {"run_id":int(os.environ["GITHUB_RUN_ID"])})
+              if retained else {"run_id":int(os.environ["GITHUB_RUN_ID"])})
           save(root/"refresh-independent.json",{"epochs":summaries,"target_series":series,
               "source_evidence_origin":origin})
           print(json.dumps(summaries))
