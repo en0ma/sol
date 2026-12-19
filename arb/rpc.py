@@ -7,11 +7,57 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 import random
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from urllib.parse import urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 class RPCError(RuntimeError):
     pass
+
+SOURCE_READ_POLICY="DIRECT_UPSTREAM_READ_ONLY_NO_LOCAL_ACCOUNT_CACHE_V1"
+SOURCE_READ_METHODS=frozenset(("getAccountInfo","getMultipleAccounts","getSlot",
+    "getGenesisHash","getLatestBlockhash","getEpochInfo","getBlockTime","getMinimumBalanceForRentExemption"))
+_SOURCE_READ=ContextVar("sol_source_read_scope",default=None)
+
+
+@contextmanager
+def source_read_scope(gateway):
+    """Keep capture APIs local while reading account bytes directly from upstream."""
+    from arb.pumpswap_local_simulation import local_rpc_only
+    local_rpc_only(gateway)
+    endpoint=os.environ.get("SURFPOOL_DATASOURCE_RPC_URL","")
+    parsed=urlparse(endpoint)
+    if (os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")=="1" or parsed.scheme!="https"
+            or not parsed.hostname or parsed.hostname in ("localhost","127.0.0.1","::1")
+            or parsed.username or parsed.password or parsed.fragment):
+        raise ValueError("fresh source reads require an explicit HTTPS upstream in source mode")
+    proof={"policy":SOURCE_READ_POLICY,"methods":{},"context_slots":[],"slot_observations":[],
+        "local_account_cache_used":False,"cryptographic_source_attestation":False}
+    token=_SOURCE_READ.set((gateway,endpoint,proof))
+    try:
+        yield proof
+    finally:
+        _SOURCE_READ.reset(token)
+
+
+def validate_source_read_proof(proof,*,captured,final_slot,source_slots):
+    if (not isinstance(proof,dict) or proof.get("policy")!=SOURCE_READ_POLICY
+            or proof.get("local_account_cache_used") is not False
+            or proof.get("cryptographic_source_attestation") is not False
+            or not isinstance(proof.get("methods"),dict)
+            or not set(proof["methods"])<=SOURCE_READ_METHODS
+            or any(type(n) is not int or n<1 for n in proof["methods"].values())):
+        raise ValueError("invalid upstream read-only source provenance")
+    for field in ("context_slots","slot_observations"):
+        values=proof.get(field)
+        if (not isinstance(values,list) or any(type(n) is not int or n<0 for n in values)
+                or values!=sorted(set(values))):
+            raise ValueError("invalid upstream source slot provenance")
+    if (final_slot not in proof["slot_observations"] or not set(source_slots)<=set(proof["context_slots"])
+            or (captured and not proof["methods"].get("getMultipleAccounts",0))):
+        raise ValueError("upstream read provenance does not cover captured source slots")
 
 def _throttled(error):
     if isinstance(error, HTTPError):
@@ -77,6 +123,23 @@ def _pace_request():
             fcntl.flock(state,fcntl.LOCK_UN)
 
 def call(url, method, params=None, timeout=20, retries=3, base_delay=0.35, max_delay=3.0):
+    scope=_SOURCE_READ.get()
+    if scope is None:
+        return _transport_call(url,method,params,timeout,retries,base_delay,max_delay)
+    gateway,endpoint,proof=scope
+    if url!=gateway or method not in SOURCE_READ_METHODS:
+        raise RPCError("non-read or unexpected RPC target inside source refresh scope")
+    result=_transport_call(endpoint,method,params,timeout,retries,base_delay,max_delay)
+    proof["methods"][method]=proof["methods"].get(method,0)+1
+    slot=result.get("context",{}).get("slot") if isinstance(result,dict) else None
+    if type(slot) is int and slot>=0:
+        proof["context_slots"]=sorted(set(proof["context_slots"])|{slot})
+    if method=="getSlot" and type(result) is int and result>=0:
+        proof["slot_observations"]=sorted(set(proof["slot_observations"])|{result})
+    return result
+
+
+def _transport_call(url, method, params=None, timeout=20, retries=3, base_delay=0.35, max_delay=3.0):
     """Retry ONLY throttling with capped exponential full jitter; fail closed."""
     if not isinstance(retries, int) or not 0 <= retries <= 6:
         raise ValueError("invalid retry bound")
@@ -121,3 +184,4 @@ def inspect_account(url, address, expected_owner=None):
             "owner": actual_owner, "executable": account["executable"],
             "lamports": account["lamports"], "space": account.get("space"),
             "owner_matches": expected_owner is None or expected_owner == actual_owner}
+
