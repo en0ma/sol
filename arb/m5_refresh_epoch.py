@@ -203,7 +203,7 @@ def audit_simulation(directory):
 def audit_series(directory):
     """Recompute epochs and account for actual fee paths captured at each slot."""
     from arb.m5_economic_campaign import _fixture,identity,validate_source_inventory
-    from arb.m5_fee_path_portfolio import verify_portfolio
+    from arb.m5_fee_path_portfolio import path_coverage
     root=Path(directory)
     with operation(root):
         session,_=load(root/"session.json")
@@ -220,7 +220,7 @@ def audit_series(directory):
             raise ValueError("refresh session omitted or added a completed epoch")
         positions={name:i for i,name in enumerate(order)}
         epochs.sort(key=lambda item:positions.get(item[0].name,-1))
-        observations=[];failures=[];last_slots={};fee_paths={};target_ids={}
+        observations=[];failures=[];last_slots={};fee_paths={};target_ids={};scheduled={};rejections={}
         target_plan=None
         for folder,state in epochs:
             if state.get("policy")!=POLICY or any(state.get(k) is not False for k in SAFE):
@@ -250,16 +250,15 @@ def audit_series(directory):
                 last_slots[key]=slot
                 fixture=_fixture(folder/"source",row)
                 paths=fee_paths.setdefault(key,set())
-                portfolio=fixture.get("fee_conversion_portfolio")
-                if portfolio is not None:
-                    envelopes=verify_portfolio(fixture,portfolio,
-                        candidate_plan=row["fee_conversion_path_candidates"])
-                    for envelope in envelopes:
-                        fee=envelope["fixture"]
-                        path=tuple(zip(fee["route_venues"],fee["route_pool_addresses"],
-                                       fee["route_mints"][:-1],fee["route_mints"][1:]))
-                        paths.add(path)
-                    path_count+=len(envelopes)
+                plan=row.get("fee_conversion_path_candidates")
+                if plan is not None:
+                    for coverage in path_coverage(fixture,plan):
+                        path=identity(coverage["legs"])
+                        scheduled.setdefault(key,set()).add(path)
+                        if coverage["status"]=="CAPTURED":
+                            paths.add(path);path_count+=1
+                        elif coverage["status"]!="UNATTEMPTED":
+                            rejections.setdefault(key,{})[path]=coverage
             observations.append({"epoch_id":state["epoch_id"],"evidence_folder":folder.name,
                 "fee_batch_offset":state["config"]["fee_batch_offset"],
                 "fee_terminal_page":state["config"].get("fee_terminal_page"),
@@ -279,11 +278,21 @@ def audit_series(directory):
         totals={k:sum(r[k] for r in observations) for k in (
             "capture_attempts","source_captured","captured_fee_paths",
             "complete_model_samples","costed_model_samples","positive_model_count")}
+        targets=[]
+        for key,rid in target_ids.items():
+            captured=fee_paths.get(key,set())
+            rejected=rejections.get(key,{})
+            uncaptured=[r for path,r in rejected.items() if path not in captured]
+            targets.append({"source_candidate_id":rid,"last_source_slot":last_slots.get(key),
+                "sampled_fee_paths":len(scheduled.get(key,set())),
+                "distinct_captured_fee_paths":len(captured),
+                "fee_capture_coverage_status":("FULL_SAMPLED_SOURCE_CAPTURE" if
+                    scheduled.get(key,set())<=captured else "PARTIAL_SAMPLED_SOURCE_CAPTURE"),
+                "uncaptured_rejected_fee_paths":uncaptured,
+                "unattempted_fee_paths":len(scheduled.get(key,set())-captured-set(rejected)),**SAFE})
         result={"policy":POLICY,"status":"TARGET_REFRESH_SERIES_INDEPENDENTLY_RECHECKED",
             "audited_epochs":len(observations),"failed_epochs":failures,"epochs":observations,
-            "targets":[{"source_candidate_id":rid,"last_source_slot":last_slots.get(key),
-                "distinct_captured_fee_paths":len(fee_paths.get(key,set())),**SAFE}
-                for key,rid in target_ids.items()],"totals":totals,
+            "targets":targets,"totals":totals,
             "net_profit_verified":False,**SAFE}
         save(root/"refresh-series-audit.json",result)
     return result

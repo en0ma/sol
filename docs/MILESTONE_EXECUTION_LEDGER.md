@@ -1,5 +1,39 @@
 # Milestone execution ledger — build on completed engines
 
+## Fee-page capture coverage correction — 2026-12-19
+
+Run 50462133630 at `9324efc0e699d663ef10af3c2e32d664c56431fb`
+passed 162 regressions, fresh capture, and isolated replay, but its independent
+gate correctly failed the requirement for nine distinct captured fee paths.
+Actual source artifact 17298784771 contains three fresh EC-02711 captures at
+slots 483326024, 483326094, and 483326161: nine contextual fee observations,
+eight distinct captured paths, 30 complete native samples, zero costed samples,
+zero positives, zero signing attempts, and zero new atomic acceptance. Path 3
+was rejected in preflight with "no initialized DLMM array in authenticated
+direction". Its diagnostic is not a contextual proof of absent liquidity.
+
+Corrective production behavior derives coverage from verified portfolio
+envelopes and retained rejection records. It distinguishes captured,
+preflight-rejected, contextually rejected, and unattempted directions.
+Path-limit deferrals remain unattempted. Rejections cannot become authenticated
+captures or quotes. Series coverage gives precedence to genuine capture across
+repeated epochs, retains uncaptured rejection details, and explicitly labels
+partial source capture. The epoch's topology reproduction, native quote audit,
+and signed receipt gates remain in place.
+
+The corrected workflow retains a minimum of eight genuine captures and requires
+all nine sampled paths to have capture or rejection evidence, with zero
+unattempted paths. This is a partial-capture acceptance gate, not a claim that
+all nine directions were source captured or priced. Reaudit runs reuse the
+exact immutable source artifact above, without new source RPC reads, and record
+its originating run/artifact/SHA. Exact-SHA correction CI remains pending.
+This is acceptance-accounting maintenance following empirical failure, not
+completion of the three M5 milestones or the 3x1000-line scope requirement.
+EC-02711 remains uncosted; new signed CPI/SPL/rollback acceptance is unverified.
+Correction validation: 648 core and 167 focused tests passed locally. Eligible
+changed production lines are 49 in portfolio coverage and 24 in series integration
+(73 total); this corrective maintenance commit is below the milestone target.
+
 ## Terminal fee-path paging integration — 2026-12-19
 
 Exact-SHA parent `5555693375e98fd6c3edfa33b8011321ec30e832`, run

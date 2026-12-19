@@ -153,3 +153,53 @@ def isolated_parent(parent,envelope):
     result["fee_conversion_source"]=envelope
     return result
 
+
+def path_coverage(parent,plan):
+    """Count verified captures separately from retained rejection diagnostics."""
+    paths=plan["paths"]
+    mint=parent["route_mints"][0]
+    if (plan.get("start_mint")!=mint or not isinstance(paths,list) or len(paths)>16
+            or any(plan.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid fee coverage plan")
+    identities=[validate_path(p["legs"],mint) for p in paths]
+    keys=[tuple(zip(venues,pools,mints[:-1],mints[1:])) for mints,pools,venues in identities]
+    if len(keys)!=len(set(keys)):
+        raise ValueError("duplicate fee coverage path")
+    observed={}
+    def record(index,status,diagnostics=()):
+        if type(index) is not int or not 0<=index<len(paths) or index in observed:
+            raise ValueError("fee coverage index differs")
+        if status!="CAPTURED" and (not isinstance(diagnostics,(list,tuple)) or not diagnostics
+                or any(not isinstance(d,str) or not d.strip() for d in diagnostics)):
+            raise ValueError("fee rejection diagnostic is missing")
+        observed[index]=(status,list(diagnostics))
+    portfolio=parent.get("fee_conversion_portfolio")
+    if portfolio is not None:
+        captured=verify_portfolio(parent,portfolio,candidate_plan=plan)
+        for envelope in captured:
+            record(envelope["candidate_index"],"CAPTURED")
+        for row in portfolio["preflight"]:
+            if row["status"]=="PREFLIGHT_BLOCKED":
+                record(row["candidate_index"],"PREFLIGHT_REJECTED",row.get("diagnostics"))
+        for row in portfolio["contextual_outcomes"]:
+            if row["status"]=="FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED":
+                record(row["candidate_index"],"CONTEXTUAL_REJECTED",[row.get("diagnostic")])
+    else:
+        selected=parent.get("fee_conversion_source",{})
+        if selected.get("status")=="FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED":
+            fee=verify_fee_capture(parent,selected)
+            index=selected["candidate_index"]
+            if type(index) is not int or not 0<=index<len(paths) or identities[index]!=(
+                    fee["route_mints"],fee["route_pool_addresses"],fee["route_venues"]):
+                raise ValueError("standalone fee coverage topology differs")
+            record(index,"CAPTURED")
+        elif selected.get("status")=="FEE_ONLY_PATH_UNAVAILABLE":
+            for failure in selected.get("preflight_failures",[]):
+                record(failure["candidate_index"],"PREFLIGHT_REJECTED",[failure.get("diagnostic")])
+    return [{"legs":deepcopy(paths[i]["legs"]),
+        "status":observed.get(i,("UNATTEMPTED",[]))[0],
+        "diagnostics":observed.get(i,("UNATTEMPTED",[]))[1],
+        "source_context_verified":observed.get(i,(None,))[0]=="CAPTURED",
+        "rejection_diagnostics_independently_source_verified":False,**SAFE}
+        for i in range(len(paths))]
+

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from arb.m5_fee_conversion_paths import (
     FeeConversionIndex,WSOL,TERMINAL_PAGE_POLICY,terminal_page_size,
 )
-from arb.m5_fee_path_portfolio import prepare_portfolio
+from arb.m5_fee_path_portfolio import prepare_portfolio,path_coverage
 from arb.m5_economic_campaign import audit_economic_fee_topology
 from arb import m5_refresh_epoch as epoch
 
@@ -169,6 +169,76 @@ class RetainedTerminalPageTests(unittest.TestCase):
         self.assertEqual(len(last["paths"]),9)
         self.assertFalse(terminals(first)&terminals(last))
         self.assertEqual(len(terminals(first)|terminals(last)),25)
+
+
+class FeeCoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.plan=pages(FeeConversionIndex([pool(f"p{i}",WSOL,"A") for i in range(4)]))[0]
+        self.parent=dict(route_mints=["A"],fee_conversion_portfolio={
+            "preflight":[{"candidate_index":0,"status":"ADMITTED"},
+                {"candidate_index":1,"status":"PREFLIGHT_BLOCKED","diagnostics":["no source array"]},
+                {"candidate_index":2,"status":"ADMITTED"},
+                {"candidate_index":3,"status":"PORTFOLIO_PATH_LIMIT"}],
+            "contextual_outcomes":[{"candidate_index":0,"status":"FEE_ONLY_CONTEXTUAL_SOURCE_CAPTURED"},
+                {"candidate_index":2,"status":"FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED","diagnostic":"absent account"}]})
+
+    def test_capture_rejection_and_path_limit_are_separate(self):
+        with patch("arb.m5_fee_path_portfolio.verify_portfolio",return_value=[{"candidate_index":0}]):
+            rows=path_coverage(self.parent,self.plan)
+        self.assertEqual([r["status"] for r in rows],
+                         ["CAPTURED","PREFLIGHT_REJECTED","CONTEXTUAL_REJECTED","UNATTEMPTED"])
+        self.assertEqual([r["source_context_verified"] for r in rows],[True,False,False,False])
+        self.assertTrue(all(r["rejection_diagnostics_independently_source_verified"] is False for r in rows))
+
+    def test_rejection_requires_diagnostic_and_disjoint_partition(self):
+        with patch("arb.m5_fee_path_portfolio.verify_portfolio",return_value=[{"candidate_index":0}]):
+            changed=deepcopy(self.parent)
+            changed["fee_conversion_portfolio"]["preflight"][1]["diagnostics"]=[]
+            with self.assertRaisesRegex(ValueError,"diagnostic"):
+                path_coverage(changed,self.plan)
+            changed=deepcopy(self.parent)
+            changed["fee_conversion_portfolio"]["preflight"][1]["candidate_index"]=0
+            with self.assertRaisesRegex(ValueError,"index"):
+                path_coverage(changed,self.plan)
+
+    def test_all_preflight_rejections_and_absent_evidence_do_not_create_captures(self):
+        parent=dict(route_mints=["A"],fee_conversion_source=dict(status="FEE_ONLY_PATH_UNAVAILABLE",
+            preflight_failures=[{"candidate_index":i,"diagnostic":"missing source array"} for i in range(4)]))
+        rows=path_coverage(parent,self.plan)
+        self.assertTrue(all(r["status"]=="PREFLIGHT_REJECTED" for r in rows))
+        self.assertTrue(all(r["source_context_verified"] is False for r in rows))
+        rows=path_coverage({"route_mints":["A"]},self.plan)
+        self.assertTrue(all(r["status"]=="UNATTEMPTED" for r in rows))
+
+    def test_duplicate_path_or_foreign_start_is_rejected(self):
+        for plan in ({**self.plan,"paths":[self.plan["paths"][0]]*2},
+                     {**self.plan,"start_mint":"foreign"}):
+            with self.assertRaises(ValueError):path_coverage(self.parent,plan)
+
+
+@unittest.skipUnless(os.environ.get("M5_FEE_PAGE_SOURCE"),"retained page captures not selected")
+class RetainedFeeCoverageTests(unittest.TestCase):
+    def test_eight_verified_paths_and_one_uncaptured_rejection(self):
+        root=Path(os.environ["M5_FEE_PAGE_SOURCE"])
+        captured=set();rejected=set();sampled=set();observations=0
+        inventories=list(root.glob("epoch-*/source/economic-source-inventory.json"))
+        self.assertEqual(len(inventories),3)
+        for path in inventories:
+            source=json.loads(path.read_bytes())
+            row=source["routes"][0]
+            fixture=json.loads((path.parent/row["fixture"]).read_bytes())
+            self.assertEqual(source["fee_terminal_page"],1)
+            for coverage in path_coverage(fixture,row["fee_conversion_path_candidates"]):
+                key=tuple(tuple(l[k] for k in ("venue","pool","input","output")) for l in coverage["legs"])
+                sampled.add(key)
+                if coverage["status"]=="CAPTURED":
+                    observations+=1;captured.add(key)
+                elif coverage["status"]!="UNATTEMPTED":rejected.add(key)
+        self.assertEqual(len(sampled),9)
+        self.assertEqual(observations,9)
+        self.assertEqual(len(captured),8)
+        self.assertEqual(len(rejected-captured),1)
+        self.assertEqual(sampled-captured-rejected,set())
 
 
 if __name__=="__main__":unittest.main()

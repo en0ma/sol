@@ -1,5 +1,28 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Distinct fee capture and attempt coverage — 2026-12-19
+
+The first page-1 experiment at run 50462133630 captured eight distinct paths
+and rejected one in preflight. Its all-nine-captured gate failed; retain that
+failure as evidence. The retained preflight diagnostic does not independently
+prove the DLMM pool's liquidity or account state. The original 16 terminal
+directions and these eight captured additional directions cover 24 of the
+25 terminal representatives across separate source epochs, not one combined
+quote context. All nine new representatives were attempted or captured.
+
+`audit-series` now counts authenticated fee envelopes, explicit rejected paths,
+and unattempted directions separately. Portfolio path limits are deferrals,
+not attempts. A captured path supersedes its older rejection observations.
+Partial source capture stays explicit even when all sampled directions have
+been attempted. Native fee conversion and eligible signing requirements remain
+unchanged. EC-02711 still lacks a usable cost conversion.
+
+The workflow offers `replay_page_source` to revalidate source artifact 17298784771
+from run 50462133630 without another source-RPC campaign. Correction branches
+containing `-coverage-audit-` select that mode automatically. Other branches
+retain the fresh capture path. Replays record the historical source run,
+artifact and SHA, and never present retained slots as fresh market state.
+
 ## Fee-path representative pages — 2026-12-19
 
 Targeted refresh now accepts `--fee-terminal-page <nonnegative index>`. The
