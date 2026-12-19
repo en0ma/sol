@@ -5,6 +5,9 @@ must subsequently pass its own account capture; no reverse price is inferred.
 """
 from collections import defaultdict
 from heapq import nsmallest
+from hashlib import sha256
+from itertools import zip_longest
+import json
 
 WSOL = "So11111111111111111111111111111111111111112"
 VENUES = frozenset(("orca", "raydium_cpmm", "raydium_clmm", "raydium_amm_v4",
@@ -13,6 +16,43 @@ SAFE = {"actionable": False, "broadcast": False, "live_execution_approved": Fals
 LEGACY_DIVERSITY_POLICY = "DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1"
 TERMINAL_DIVERSITY_POLICY = "TERMINAL_ENTRY_DIRECTION_DIVERSITY_V2"
 TERMINAL_PAGE_POLICY = "TERMINAL_DIRECTION_REPRESENTATIVE_PAGES_V1"
+ENTRY_ROTATION_POLICY = "TERMINAL_PAGES_WITH_VENUE_BALANCED_ENTRY_ROTATION_V1"
+
+
+def balanced_entries(edges,reused):
+    """Interleave venues without excluding any authenticated pool direction."""
+    groups=defaultdict(list)
+    for edge in sorted(edges,key=lambda e:(e not in reused,e)):
+        groups[edge[0]].append(edge)
+    return tuple(edge for row in zip_longest(*(groups[v] for v in sorted(groups)))
+                 for edge in row if edge is not None)
+
+
+def validate_entry_rotation(plan):
+    requested=plan.get("entry_rotation_requested")
+    hubs=plan.get("entry_rotation_hubs")
+    if (type(requested) is not int or requested<0 or not isinstance(hubs,list)
+            or plan.get("sample_policy")!=ENTRY_ROTATION_POLICY):
+        raise ValueError("invalid fee entry rotation metadata")
+    expected={p["legs"][0]["output"] for p in plan["paths"] if len(p["legs"])==2}
+    names=[]
+    for hub in hubs:
+        if not isinstance(hub,dict):
+            raise ValueError("invalid fee entry rotation hub")
+        count=hub.get("entry_direction_count")
+        checksum=hub.get("ordered_entry_inventory_sha256")
+        if (not isinstance(hub.get("mint"),str) or not hub["mint"]
+                or type(count) is not int or count<1
+                or type(hub.get("entry_venue_count")) is not int
+                or not 1<=hub["entry_venue_count"]<=min(count,len(VENUES))
+                or type(hub.get("rotation_offset")) is not int
+                or hub["rotation_offset"]!=requested%count
+                or not isinstance(checksum,str) or len(checksum)!=64
+                or any(c not in "0123456789abcdef" for c in checksum)):
+            raise ValueError("fee entry rotation hub coverage differs")
+        names.append(hub["mint"])
+    if names!=sorted(expected):
+        raise ValueError("fee entry rotation hub partition differs")
 
 
 def terminal_page_size(plan):
@@ -64,7 +104,7 @@ class FeeConversionIndex:
         self.pool_count = len(identities)
 
     def candidates(self, start_mint, route_legs, *, limit=3, diverse=False, terminal_diverse=False,
-                   terminal_page=None):
+                   terminal_page=None,entry_rotation=None):
         """Rank a bounded sample, retaining full direct/two-hop candidate counts."""
         if (not isinstance(start_mint, str) or not start_mint
                 or type(limit) is not int or not 1 <= limit <= 16
@@ -74,6 +114,9 @@ class FeeConversionIndex:
         if terminal_page is not None and (type(terminal_page) is not int
                 or terminal_page < 0 or not terminal_diverse):
             raise ValueError("fee terminal page requires explicit terminal diversity")
+        if entry_rotation is not None and (type(entry_rotation) is not int or entry_rotation<0
+                or terminal_page is None):
+            raise ValueError("fee entry rotation requires explicit terminal paging")
         reused = set()
         for leg in route_legs:
             if not isinstance(leg, dict):
@@ -207,13 +250,26 @@ class FeeConversionIndex:
             page_metadata={"terminal_page_requested":terminal_page,"terminal_page_index":page,
                 "terminal_page_count":page_count,"terminal_schedule_path_count":schedule_count,
                 "terminal_page_start":start,"terminal_page_stop":start+len(best)}
+        if entry_rotation is not None:
+            menus={hub:balanced_entries(self._pairs[(WSOL,hub)],reused)
+                   for hub in sorted({path[0][3] for path in best if len(path)==2})}
+            positions={hub:{edge:i for i,edge in enumerate(edges)} for hub,edges in menus.items()}
+            best=[(menus[path[0][3]][(positions[path[0][3]][path[0]]+entry_rotation)
+                    %len(menus[path[0][3]])],path[1]) if len(path)==2 else path for path in best]
+            page_metadata.update(entry_rotation_requested=entry_rotation,entry_rotation_hubs=[{
+                "mint":hub,"entry_direction_count":len(edges),
+                "entry_venue_count":len({e[0] for e in edges}),
+                "rotation_offset":entry_rotation%len(edges),
+                "ordered_entry_inventory_sha256":sha256(json.dumps(edges,separators=(",",":")).encode()).hexdigest()}
+                for hub,edges in menus.items()])
         return {"status": "FEE_CONVERSION_TOPOLOGY_ONLY", "start_mint": start_mint,
                 "source_inventory_pool_count": self.pool_count,
                 "direct_candidate_count": counts["direct"],
                 "two_leg_candidate_count": counts["two_leg"],
                 "candidate_count": count, "candidate_sample_limit": limit,
                 "candidate_sample_truncated": count > len(best),
-                **({"sample_policy":TERMINAL_PAGE_POLICY if terminal_page is not None else TERMINAL_DIVERSITY_POLICY,
+                **({"sample_policy":ENTRY_ROTATION_POLICY if entry_rotation is not None else
+                    TERMINAL_PAGE_POLICY if terminal_page is not None else TERMINAL_DIVERSITY_POLICY,
                     "candidate_terminal_direction_count":len(terminal_best),
                     "candidate_entry_direction_count":len(entry_best),
                     "sample_terminal_direction_count":len({p[-1] for p in best}),
