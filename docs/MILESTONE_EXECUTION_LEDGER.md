@@ -1,5 +1,52 @@
 # Milestone execution ledger — build on completed engines
 
+## Recurrent costed watchlist and read-only source refresh — 2026-12-19
+
+Baseline `0d65d19` passed regression in run 50494078693 (185 tests); fresh,
+isolated and independent jobs were intentionally skipped. Artifact 17312465721
+was downloaded and compared with the locally reconstructed 2,572-variant /
+2,450-cycle costed catalog. PR code head remains `97a6881`.
+
+Wiring audit: native adapters, contextual capture, multihop pricing, isolated
+signed runner and independent receipts already exist. Missing operational links
+were repeated full-catalog scheduling and a durable fresh-positive handoff.
+Also found a freshness risk: a long-lived Surfpool caches fetched accounts.
+Advancing its slot does not prove rereading upstream account bytes. Watch mode
+now uses an explicit HTTPS upstream read-only RPC scope, retaining local capture
+interfaces and existing transport pacing/retry bounds. It permits only listed
+read methods, fails on upstream errors without a local-cache fallback, and
+records method/context-slot provenance before committing capture/cursors.
+Independent evidence validation binds that provenance to actual capture slots.
+This is operational provenance, not cryptographic source attestation.
+
+The `watch` command binds the complete immutable catalog and merged discovery
+hints, reuses the existing native scanner with bounded captures, persists route
+and fee cursors, retries uncommitted interruptions, and stops after consecutive
+source failures. Negative and temporarily uncosted routes remain in membership.
+`--until-stopped` continues passes; `--max-epochs` bounds an experiment. Reaudit
+counts actual distinct attempted/captured topologies, remaining variants and
+completed passes rather than summing observations into new routes.
+
+Fresh independently audited positives create immutable epoch-bound requests.
+The explicitly offline consumer reuses existing signed simulation and receipt
+audit, verifies acknowledgement contents, and avoids signing completed requests
+twice. Expired publications cannot create new requests; retained requests permit
+isolated historical research replay only. No execution permission is exported.
+
+Local validation: 199 focused tests pass with retained source artifacts; the
+complete local suite passes 809 tests with seven artifact-dependent skips.
+Loop failure/recovery and positive consumer controls use mocks; those are not
+new source authentication or signed acceptance. The Actions branch runs six
+first-in-catalog variants, not six repetitions of the earlier EC-02711 lead.
+Exact-SHA source/isolated/independent evidence is pending. A six-attempt result
+would leave 2,566 variants unattempted and cannot establish a full-population
+pass. Shared-account refresh efficiency and genuinely new costed-cycle growth
+remain open. No venue formula or native parity promotion is claimed.
+
+This is an integrated operational advance, below the three-milestone 3x1000
+scope; the batch and M5 remain incomplete. All action/broadcast/live flags stay
+false. Production line deltas and exact-SHA outcomes are recorded after CI.
+
 ## Unique costed catalog integration — 2026-12-19
 
 User priority: constantly refresh costed routes, grow genuine cost coverage,

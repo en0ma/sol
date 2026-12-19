@@ -73,6 +73,22 @@ class CostedWatchlistTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("M5_COSTED_REPLACEMENT"),"audited campaign artifacts not selected")
 class RetainedCostedWatchlistTests(unittest.TestCase):
+    def test_merged_discovery_hints_cover_the_complete_watchlist(self):
+        from arb.m5_replacement_refresh import merge_topology
+        from arb.m5_replacement_topology import pool_index
+        from arb.m5_economic_continuation import validate_route_pool_topology
+        old=load(Path(os.environ["M5_COSTED_BOUND"])/"latest/full-authenticated-pool-inventory.json")[0]
+        current=load(Path(os.environ["M5_FEE_PAGE_HINTS"])/"full-authenticated-pool-inventory.json")[0]
+        readiness,counts=merge_topology(old,current)
+        self.assertEqual(counts["combined_pool_count"],2321)
+        self.assertFalse(readiness["single_context_snapshot"])
+        self.assertTrue(readiness["fresh_direction_reauthentication_required"])
+        plan=load(Path(os.environ["M5_COSTED_BOUND"])/"combined-plan.json")[0]
+        base=load(Path(os.environ["M5_FEE_PAGE_HINTS"])/"economic-source-inventory.json")[0]
+        _,pools=pool_index(readiness)
+        validate_route_pool_topology(base["candidate_routes"],pools,[])
+        validate_route_pool_topology(plan["window"]["candidate_routes"],pools,[])
+
     def test_campaign_deduplication_and_genuine_costed_variant_promotion(self):
         inventory,ih=load(Path(os.environ["M5_FEE_PAGE_HINTS"])/"economic-source-inventory.json")
         progress,ph=load(os.environ["M5_STANDING_ROUTE_PROGRESS"])

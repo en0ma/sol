@@ -1,5 +1,47 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Recurrent costed watch operation — 2026-12-19
+
+The existing epoch engine now exposes a bounded or operator-stopped `watch`
+loop over the entire validated catalog. Inputs are immutable per session;
+discovery hints may combine retained inventories but every selected direction
+is reauthenticated. Catalog membership survives negative or unknown-cost current
+observations. Only newly evidenced current costs enter profitability checks.
+Route and fee cursors survive restarts, failed uncommitted captures are retained
+and retried, and repeated source failures stop the loop without discarding routes.
+Independent watch audits count distinct cycles/variants and remaining workload.
+
+Watch capture RPC calls run in an explicit read-only upstream scope. A warm
+Surfpool's cached accounts cannot establish mainnet refresh. The scope reads
+directly from the configured HTTPS upstream through existing throttled transport,
+rejects non-read methods/unexpected targets, and has no cached-fork fallback.
+Capture evidence binds method/context-slot provenance before cursor commit.
+Default historical capture paths are unchanged. This is not a source signature
+or same-bank guarantee for unrelated preliminary/program reads; the existing
+single-context pool partition, Clock and native quote guards remain authoritative.
+
+Current native-audited positive publications queue immutable source/model-bound
+requests to the existing isolated signed runner. The consumer requires explicit
+offline mode and a blank upstream, independently reopens receipts on retries,
+and records completion only after audit. Requests authorize historical isolated
+research replay, never live execution or a claim of continuing profitability.
+An absent positive means zero new signed attempts, not failed route capability.
+
+```sh
+python3 -m arb.m5_refresh_epoch watch --directory costed-watch \
+  --catalog costed-watchlist.json --readiness full-authenticated-pool-inventory.json \
+  --historical-readiness prior-full-authenticated-pool-inventory.json \
+  --capture-limit 1 --until-stopped
+python3 -m arb.m5_refresh_epoch audit-watch --directory costed-watch
+```
+
+The source environment must already provide its HTTPS upstream. Signing uses a
+separate explicitly offline environment via `simulate-handoffs`. The six-epoch
+CI experiment starts at the full catalog's canonical cursor, reports 2,566
+unattempted variants if six are attempted, and does not validate a full pass.
+Shared-state incremental refresh, full-population throughput, fresh positive
+signed acceptance and recovery-queue costed-cycle growth remain acceptance gaps.
+
 ## Unique costed watchlist and growth queue — 2026-12-19
 
 Costed routes are the primary recurring profitability watchlist. Route identity
