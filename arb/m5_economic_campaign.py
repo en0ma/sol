@@ -1169,8 +1169,8 @@ REFRESH_TARGET_POLICY="PINNED_REFRESH_ROUTE_SELECTION_V1"
 def refresh_target_manifest(routes):
     """Retain caller-selected route identities for repeated fresh reauthentication."""
     canonical,checksum=candidate_manifest(routes)
-    if not 1<=len(canonical)<=200:
-        raise ValueError("refresh target workload must contain 1..200 routes")
+    if not canonical:
+        raise ValueError("refresh target watchlist must contain at least one route")
     source_ids=[r.get("id") for r in routes]
     if (any(not isinstance(rid,str) or not rid.startswith("EC-")
             or not rid[3:].isdigit() for rid in source_ids)
@@ -1186,7 +1186,7 @@ def validate_refresh_targets(plan):
         raise ValueError("invalid refresh target manifest")
     rows,checksum=candidate_manifest(plan.get("candidate_routes"))
     original_ids=plan.get("source_candidate_ids")
-    if (not 1<=len(rows)<=200 or rows!=plan["candidate_routes"]
+    if (not rows or rows!=plan["candidate_routes"]
             or checksum!=plan.get("candidate_inventory_sha256")
             or not isinstance(original_ids,list) or len(original_ids)!=len(rows)
             or any(not isinstance(rid,str) or not rid.startswith("EC-")

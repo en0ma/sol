@@ -1,5 +1,41 @@
 # Milestone execution ledger — build on completed engines
 
+## Standing watchlist correction — 2026-12-19
+
+The user clarified that a negative refreshed observation must not retire a
+working route. The expected operating universe is thousands of existing routes,
+continuously refreshed. The previous recommendation to move away from EC-02711
+solely because its gross became negative was incorrect; it remains eligible for
+later refreshes. One-route and three-route experiments are bounded controls, not
+the full working population.
+
+Downloaded and rechecked primary terminal artifact 17075229605 from run
+49845862508 and replacement independent artifact 17079788617 from run
+49967516033. Primary terminal job 154016777095 passed. Primary counts are
+3,305 sampled/attempted, 3,044 captured, 2,255 complete native, 2,100 costed,
+14 positive/signed/independently accepted. Replacement counts are 656 attempted,
+617 captured, 510 complete native, 472 costed, zero positive/signed/accepted.
+Distinct route digests show zero overlap: 2,765 complete native-modeled routes
+and 2,572 costed routes. These are historical capabilities, not current prices,
+permanent liquidity, all-size support, or population-wide execution acceptance.
+See M5_CUMULATIVE_CAMPAIGN.md for exact artifact digests and scope.
+
+Found and removed a watchlist admission ceiling of 200 in the existing target
+manifest and independent validator. Per-epoch capture remains limited to 200,
+and contextual reads remain limited to 100 accounts. The existing circular
+cursor can now retain the entire route list instead of rejecting it at admission.
+Tests cover 2,501 synthetic standing routes, changing profit observations without
+changing route membership, full-cycle bounded rotation, rejection of capture
+batches over 200, and the actual 2,255-route primary modeled population including
+all 2,086 costed nonpositive observations. No quote formula or signed gate changes.
+
+This is a focused integration correction, with three eligible changed production
+lines, not completion of the three M5 milestones or the 3x1000 scope. CI on the
+watchlist-capacity branch runs regressions and historical corpus admission only;
+fresh source and isolated jobs are intentionally skipped. Full-population
+continuous refresh, shared-state efficiency and fresh positive handoff remain
+the next acceptance target. Do not replace that target with isolated fee work.
+
 ## Alternate fee-entry integration — 2026-12-19
 
 Parent `8bcdaa499aa4d5bbbc55c274f293c2b93f852acb` passed all four jobs

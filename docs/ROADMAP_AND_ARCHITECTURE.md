@@ -1,5 +1,38 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Standing working-route population — user clarification, 2026-12-19
+
+The operating target is a persistent population of working routes whose state
+is refreshed repeatedly. Profitability is a changing observation. Negative
+gross/net never removes a route from this population by itself; the same route
+can become positive after later pool changes. New discovery is additive.
+
+Verified historical evidence contains 2,255 complete native-modeled primary
+routes, including 2,100 costed routes, plus 510 complete/472 costed replacement
+routes. Route digests confirm the two sets do not overlap: 2,765 distinct
+complete native-modeled routes and 2,572 costed routes. A complete route has at
+least one complete sampled amount, not guaranteed support for every size or
+future state. Fourteen primary positive candidates had independent signed
+acceptance; that does not upgrade the remaining modeled routes to execution
+acceptance. The narrow recent target experiments do not replace this population.
+
+The target-manifest admission ceiling of 200 routes is removed. A full standing
+watchlist can pass through the existing canonical route/topology guard and
+restart-safe circular cursor. Each epoch still captures at most 200 routes;
+the 100-account contextual read and transaction limits remain unchanged.
+Regression coverage admits all 2,255 primary modeled routes, including 2,086
+costed nonpositive routes, and checks large-watchlist rotation without starvation.
+Negative-to-positive observation changes leave route identity unchanged.
+
+Next delivery acceptance is repeated coverage of the full working watchlist:
+retain route identities and capability history; refresh shared pool dependencies
+with per-route context/freshness checks; reprice affected routes through existing
+native adapters; evaluate current net costs; and hand eligible positives to the
+existing isolated signed runner and independent auditor. Shared-state refresh
+efficiency and continuous operation across the full population remain unverified.
+No new discovery, fresh route capture, or signed acceptance is claimed by this
+watchlist admission correction.
+
 ## Alternate fee-entry rotation — 2026-12-19
 
 `--fee-entry-rotation <nonnegative offset>` optionally permutes the WSOL entry

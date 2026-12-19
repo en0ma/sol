@@ -1,4 +1,36 @@
-# M5 last independently audited cumulative economic campaign
+# M5 independently audited cumulative economic campaigns
+
+## Latest verified populations — checked 2026-12-19
+
+These are historical source/model observations suitable for standing-watchlist
+admission, not a claim that their old prices remain fresh or profitable.
+
+| Campaign | Attempted | Captured | Complete native routes | Costed routes | Independent signed acceptance |
+|---|---:|---:|---:|---:|---:|
+| Primary 49845862508 | 3,305 | 3,044 | 2,255 | 2,100 | 14 |
+| Replacement 49967516033 | 656 | 617 | 510 | 472 | 0 |
+| Distinct union | 3,961 | 3,661 | **2,765** | **2,572** | 14 |
+
+Primary terminal [artifact 17075229605](https://github.com/en0ma/sol/actions/runs/49845862508/artifacts/17075229605)
+has extracted JSON SHA-256
+`1aff369cba99e196bf5b9e4f12aa4aef83715c182bd77e5d771237dd499f2b26`.
+Replacement independent [artifact 17079788617](https://github.com/en0ma/sol/actions/runs/49967516033/artifacts/17079788617)
+contains replacement-terminal.json with SHA-256
+`0b8a778398448d2ec89978aaa3ba455b409e198536dbce57fa407d2cda3c8c46`.
+Route digests from the complete terminal/progress row sets confirm zero overlap;
+counts represent distinct routes, not sizing samples, repeat refreshes, or packets.
+Both campaigns exhausted source, captured pricing and eligible positive signing
+work. The primary's 28 audited packets belong to 14 candidate attempts.
+
+Of the union, 193 complete modeled routes lacked modeled costs. Another 896
+captured routes lacked a complete native model at the sampled sizes, and 300
+failed source capture. All can retain explicit capability/retry status, but those
+failure categories must not be counted as complete working models. Historical
+complete models still require fresh source, supported sizes, fee valuation and
+candidate-specific isolated execution checks before action. A negative current
+quote does not remove a route from the standing watchlist.
+
+## Earlier retained baseline
 
 **Historical baseline — completed 2026-12-16.** This is not the current workflow's fresh result. The original 30-minute source window and four continuation windows used one immutable candidate queue. Use the current workflow's `economic-terminal-coverage` job and its `m5-economic-queue-terminal-coverage` artifact for new campaign results.
 
@@ -74,3 +106,4 @@ Primary 49712922465 at 6dc470e all 35 jobs passed, terminal job 153327188539 art
 ## 2026-12-16 — Initial fresh primary window and refreshed replacement topology hints
 
 Primary 49845862508 at 97a6881 source-preparation 153591552458 passed: 2206 authenticated pools, 3305 immutable economic candidates, 342 attempted, 307 captured, 35 blocked, 2963 unattempted in initial window. Queue artifact 17033388036, source inventory raw SHA256 3f2ba6b6adeae943432a35fe4d91b62651e5ee46cfbd95505877a0a271e7fd2a; initial offline work active, no terminal coverage claim. Separate 656 replacement queue 49869162000 independently rebuilt; fee portfolio 49871757937 156 tests passed, fresh capture still blocked by primary terminal. DAMM official boundary replay 49870126469 799/799 attempted, 646 exact-input targets, no new recoveries. New union of 2202 older and 2206 current authenticated pool identities: 2087 shared, 119 current-only, 115 historical-only, 2321 total topology hints, no identity conflicts or overlapping slot regression. Three replacement routes overlap new primary sampled queue, 65 contain historical-only legs. Neither queue is filtered; each replacement requires new contextual capture. Union is not a single source snapshot, pricing/fee paths remain subject to original reauthentication and 100-key budget. Staged exact-SHA validation pending. No live trade or broadcast.
+

@@ -1,6 +1,7 @@
 """Target selection and capture scheduling tests use synthetic topology only."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -33,6 +34,45 @@ def source(plan,offset):
 
 
 class RefreshTargetTests(unittest.TestCase):
+    def test_large_watchlist_retains_negative_routes_and_keeps_capture_batch_bounded(self):
+        watch=[]
+        for i in range(2501):
+            row=targets()[0]
+            row.update(id=f"EC-{i:05d}",gross=-i,estimated_net=-i-5000)
+            row["legs"][0]["pool"]=f"p{i}"
+            row["legs"][1]["pool"]=f"q{i}"
+            watch.append(row)
+        plan=refresh_target_manifest(watch)
+        self.assertEqual(len(validate_refresh_targets(plan)),2501)
+        observed=set()
+        for offset in range(0,2501,200):
+            batch,_=rotate_shadow_candidates(plan["candidate_routes"],offset)
+            admitted=batch[:200]
+            self.assertLessEqual(len(admitted),200)
+            observed.update(r["legs"][0]["pool"] for r in admitted)
+        self.assertEqual(observed,{f"p{i}" for i in range(2501)})
+        for row in watch:row.update(gross=1,estimated_net=1)
+        self.assertEqual(plan,refresh_target_manifest(watch))
+        with tempfile.TemporaryDirectory() as td,patch.object(epoch,"shadow_economic_scan") as scanner:
+            with self.assertRaises(ValueError):
+                epoch.capture("http://127.0.0.1:8899",Path(td)/"epoch",{},capture_limit=201)
+            scanner.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("M5_STANDING_ROUTE_PROGRESS"),"cumulative route evidence not selected")
+    def test_full_primary_modeled_population_is_admitted_without_profit_filter(self):
+        progress=json.loads(Path(os.environ["M5_STANDING_ROUTE_PROGRESS"]).read_bytes())
+        source=json.loads((Path(os.environ["M5_FEE_PAGE_HINTS"])/"economic-source-inventory.json").read_bytes())
+        self.assertEqual(source["candidate_inventory_sha256"],progress["parent_candidate_inventory_sha256"])
+        complete={r["id"] for r in progress["attempts"] if r["complete_model"] is True}
+        watch=[r for r in source["candidate_routes"] if r["id"] in complete]
+        self.assertEqual(len(watch),2255)
+        plan=refresh_target_manifest(watch)
+        self.assertEqual(len(validate_refresh_targets(plan)),2255)
+        self.assertEqual(set(plan["source_candidate_ids"]),complete)
+        negative={r["id"] for r in progress["attempts"] if r["costed_model"] is True and r["positive_model"] is False}
+        self.assertEqual(len(negative),2086)
+        self.assertTrue(negative<=set(plan["source_candidate_ids"]))
+
     def test_manifest_preserves_source_ids_and_rejects_empty_or_duplicated_targets(self):
         selected=refresh_target_manifest(targets())
         self.assertEqual(selected["source_candidate_ids"],["EC-01069","EC-01070","EC-01071"])

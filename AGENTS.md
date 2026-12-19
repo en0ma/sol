@@ -1,5 +1,23 @@
 # Sol — Agent operating instructions
 
+## Standing route watchlist — user clarification, 2026-12-19
+
+Route capability and current profitability are independent. Keep previously
+modeled routes in a standing watchlist when fresh gross or net becomes negative;
+future state updates may make them positive again. Do not retire a route or
+recommend replacing it solely because a refreshed quote is negative. Discovery
+adds to the route population; it does not replace continuous state refresh of
+working routes. Prioritize operating the full capable population, not repeated
+experiments on one or three historical positive leads.
+
+Track distinct historical native-modeled, costed, and independently signed
+routes separately. The verified primary plus non-overlapping replacement
+campaigns contain 2,765 historically complete native-modeled routes and 2,572
+historically costed routes. These are not 2,765 currently profitable routes or
+2,765 independently execution-accepted routes. Recheck current state, complete
+native quotes, costs, freshness and existing isolated execution gates before
+candidate action. Watchlist size is separate from bounded capture/RPC batches.
+
 ## PRIMARY DIRECTIVE — INTEGRATED ENGINEERING EXECUTION (user directive, 2026-10-27)
 
 **On every "Proceed", read this entire AGENTS.md, the active milestone ledger and roadmap, inspect current branch HEAD and CI, then implement the broadest coherent production batch across the COMPLETE seven-venue M5 milestone.** This policy applies to every future engineering prompt, not only requests explicitly mentioning the agent file. Do not treat a single decoder, standalone test, or improved blocker report as completion of an engineering batch.
@@ -97,3 +115,4 @@ Inspect the **actual CI step and JSON artifact**, not only the overall workflow 
 
 ## Cumulative campaign visibility (user directive, 2026-12-16)
 Read [the retained audited baseline](docs/M5_CUMULATIVE_CAMPAIGN.md) and the most recent primary workflow's **economic-terminal-coverage** job/artifact before characterizing candidate coverage. An initial time-bounded source window is not a whole campaign. Keep PR #1 and the Actions summary updated with cumulative sampled/attempted/captured/complete/costed/unpriced and signed outcomes, exact evidence run and artifact links, and separate historical from fresh results. Never treat partial queue progress or missing terminal evidence as completion. Preserve zero unattempted source, pricing and positive signing candidates across the cumulative queue. Prioritize recovered native routes, not extra samples on already-priceable routes.
+

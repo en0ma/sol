@@ -58,6 +58,12 @@ jobs:
           artifact-ids: 17298784771
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/page-source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49845862508
+          artifact-ids: 17077370805
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/standing-progress
       - name: Check regression and retained native evidence
         env:
           M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
@@ -65,6 +71,7 @@ jobs:
           M5_REFRESH_EXPECTED: ${{ runner.temp }}/retained-report/economic-offline-report.json
           M5_FEE_PAGE_HINTS: ${{ runner.temp }}/page-hints
           M5_FEE_PAGE_SOURCE: ${{ runner.temp }}/page-source
+          M5_STANDING_ROUTE_PROGRESS: ${{ runner.temp }}/standing-progress/progress.json
         run: |
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
@@ -74,6 +81,7 @@ jobs:
           done
   fresh:
     needs: regression
+    if: ${{ !contains(github.ref_name, '-watchlist-capacity-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
