@@ -1,5 +1,37 @@
 # Milestone execution ledger — build on completed engines
 
+## Unique costed catalog integration — 2026-12-19
+
+User priority: constantly refresh costed routes, grow genuine cost coverage,
+and require unique routes. A stricter topology audit found the previous summed
+uniqueness claim incorrect: row hashes include campaign metadata. Baseline
+2,572 costed rows represent 2,570 ordered start variants and 2,450 directed
+cycles. Baseline native totals are 2,762 variants / 2,621 cycles.
+
+Implemented a topology-keyed costed catalog feeding the existing refresh target
+interface. Campaign progress is bound to canonical manifests; replacement row
+identities and source provenance are checked. Cyclic start rotations share a
+cycle ID while retaining their denomination-specific variants. Epoch promotion
+reuses independent native audit and exact integer fee/net consistency. The
+catalog retains negative costed routes and cannot export current-cost approval.
+
+Retained targeted epochs genuinely add two costed start variants but zero new
+unique cycles. The current catalog has 2,572 variants / 2,450 cycles. A separate
+recovery target artifact selects 177 complete native variants across 171 cycles
+with no costed variant. These are candidates for growth, not achieved growth.
+The CLI can independently rebuild both outputs from the retained source corpus.
+The existing refresh CLI verifies catalog grouping before target capture.
+
+This advances historical cost capability selection, multihop target admission
+and audit-gated provenance; it does not introduce a quote coordinator or formula.
+No new source RPC, costed cycle, or signed CPI/SPL/rollback acceptance is claimed.
+Full-population continuous refresh efficiency remains open. This is below the
+three-milestone 3x1000 scope and must not be described as M5 completion.
+Local validation passed 185 focused tests and independently rebuilt both catalog
+and recovery queue. The implementation changes 212 eligible production source
+lines (209 catalog/provenance/selection and 3 refresh caller integration), excluding
+tests, docs, comments, generated catalogs and whitespace. Exact-SHA CI is pending.
+
 ## Standing watchlist correction — 2026-12-19
 
 The user clarified that a negative refreshed observation must not retire a
@@ -15,8 +47,8 @@ Downloaded and rechecked primary terminal artifact 17075229605 from run
 3,305 sampled/attempted, 3,044 captured, 2,255 complete native, 2,100 costed,
 14 positive/signed/independently accepted. Replacement counts are 656 attempted,
 617 captured, 510 complete native, 472 costed, zero positive/signed/accepted.
-Distinct route digests show zero overlap: 2,765 complete native-modeled routes
-and 2,572 costed routes. These are historical capabilities, not current prices,
+The earlier row-digest sum was later found to include topology duplicates; use
+the corrected topology counts above. These are historical capabilities, not current prices,
 permanent liquidity, all-size support, or population-wide execution acceptance.
 See M5_CUMULATIVE_CAMPAIGN.md for exact artifact digests and scope.
 

@@ -1,5 +1,37 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Unique costed watchlist and growth queue — 2026-12-19
+
+Costed routes are the primary recurring profitability watchlist. Route identity
+is topology-based and independent of IDs, amount, slot and current profit. A
+canonical directed-cycle ID groups cyclic starting-point rotations; start-mint
+variants retain separate quotes/cost denominations. Reverse directions and
+different pools stay distinct. Counters must expose cycles and variants separately.
+
+The earlier campaign row-hash comparison included metadata and missed three
+native/two costed topology duplicates. The baseline union contains 2,762 unique
+native start variants across 2,621 cycles, and 2,570 costed start variants across
+2,450 cycles. Retained audited targeted refreshes add two costed start variants
+inside existing cycles. The resulting standing costed catalog has 2,572 variants
+and 2,450 unique cycles, with no claim of two new cycles or fresh profitability.
+
+`arb.m5_costed_watchlist` validates canonical campaign/progress bindings, groups
+topology identities, retains source evidence references and admits costed epochs
+only after the existing independent native audit. Negative costed samples remain
+eligible. The catalog exports canonical `candidate_routes` directly consumable
+by `m5_refresh_epoch --targets costed-watchlist.json`; the CLI validates its cycle
+partition before fresh source capture. Historical costs cannot authorize action.
+
+The separate cost-recovery artifact contains 177 native start variants across
+171 cycles without any costed variant. It is a concrete growth queue, excluded
+from costed counts until new native/cost evidence exists. New discovery is also
+admitted through genuine cost evidence and the same topology deduplication.
+
+The catalog build/audit CI reopens retained source evidence without new source
+RPC or signing. This advances unique watchlist admission and recovery selection;
+efficient continuous refresh of the whole population remains unverified. No
+new protocol formula, current price, or signed acceptance is claimed.
+
 ## Standing working-route population — user clarification, 2026-12-19
 
 The operating target is a persistent population of working routes whose state
@@ -7,10 +39,10 @@ is refreshed repeatedly. Profitability is a changing observation. Negative
 gross/net never removes a route from this population by itself; the same route
 can become positive after later pool changes. New discovery is additive.
 
-Verified historical evidence contains 2,255 complete native-modeled primary
+Historical observation totals contain 2,255 complete native-modeled primary
 routes, including 2,100 costed routes, plus 510 complete/472 costed replacement
-routes. Route digests confirm the two sets do not overlap: 2,765 distinct
-complete native-modeled routes and 2,572 costed routes. A complete route has at
+routes. Their summed 2,765 native and 2,572 costed rows are observation totals;
+the corrected topology union is recorded above. A complete route has at
 least one complete sampled amount, not guaranteed support for every size or
 future state. Fourteen primary positive candidates had independent signed
 acceptance; that does not upgrade the remaining modeled routes to execution

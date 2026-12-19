@@ -1,5 +1,29 @@
 # M5 independently audited cumulative economic campaigns
 
+## Topology uniqueness correction — 2026-12-19
+
+Campaign row hashes include metadata and cannot establish route uniqueness
+across campaigns. The previously reported non-overlapping union was incorrect.
+Reconciliation of the actual ordered venue/pool/input/output legs gives:
+
+| Capability | Raw campaign observations | Unique start variants | Unique directed cycles |
+|---|---:|---:|---:|
+| Complete native model | 2,765 | 2,762 | 2,621 |
+| Costed model, baseline | 2,572 | 2,570 | 2,450 |
+
+Cyclic rotations share one cycle identity while preserving separate start-asset
+variants and denominations. Reverse directions and changed pools remain distinct.
+Repeated captures, amounts and IDs never create new variants or cycles.
+
+Reopening source artifact 17283375237 from run 50423404968 through the existing
+independent native audit yields nine costed route observations of two start
+variants previously lacking cost evidence. Both cycles were already represented.
+The built catalog therefore has **2,572 costed start variants / 2,450 cycles**;
+unique-cycle growth is **zero**, not two. The separate recovery queue contains
+177 native variants in 171 cycles with no costed variant and is not admitted
+as costed growth. Retained evidence is historical and all current-cost/trading
+approval flags remain false.
+
 ## Latest verified populations — checked 2026-12-19
 
 These are historical source/model observations suitable for standing-watchlist
@@ -9,7 +33,7 @@ admission, not a claim that their old prices remain fresh or profitable.
 |---|---:|---:|---:|---:|---:|
 | Primary 49845862508 | 3,305 | 3,044 | 2,255 | 2,100 | 14 |
 | Replacement 49967516033 | 656 | 617 | 510 | 472 | 0 |
-| Distinct union | 3,961 | 3,661 | **2,765** | **2,572** | 14 |
+| Summed observations | 3,961 | 3,661 | **2,765** | **2,572** | 14 |
 
 Primary terminal [artifact 17075229605](https://github.com/en0ma/sol/actions/runs/49845862508/artifacts/17075229605)
 has extracted JSON SHA-256
@@ -17,13 +41,15 @@ has extracted JSON SHA-256
 Replacement independent [artifact 17079788617](https://github.com/en0ma/sol/actions/runs/49967516033/artifacts/17079788617)
 contains replacement-terminal.json with SHA-256
 `0b8a778398448d2ec89978aaa3ba455b409e198536dbce57fa407d2cda3c8c46`.
-Route digests from the complete terminal/progress row sets confirm zero overlap;
-counts represent distinct routes, not sizing samples, repeat refreshes, or packets.
+These are campaign row counts. Topology-based uniqueness is corrected above;
+row digests alone do not prove cross-campaign uniqueness.
 Both campaigns exhausted source, captured pricing and eligible positive signing
 work. The primary's 28 audited packets belong to 14 candidate attempts.
 
-Of the union, 193 complete modeled routes lacked modeled costs. Another 896
-captured routes lacked a complete native model at the sampled sizes, and 300
+At campaign-row level, 193 complete modeled observations lacked modeled costs.
+The baseline topology union has 192 native start variants without cost evidence;
+two have since gained cost evidence through the retained targeted epochs. Another 896
+captured observations lacked a complete native model at the sampled sizes, and 300
 failed source capture. All can retain explicit capability/retry status, but those
 failure categories must not be counted as complete working models. Historical
 complete models still require fresh source, supported sizes, fee valuation and

@@ -64,6 +64,24 @@ jobs:
           artifact-ids: 17077370805
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/standing-progress
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17077720922
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/costed-bound
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 49967516033
+          artifact-ids: 17079788617
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/costed-replacement
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 50423404968
+          artifact-ids: 17283375237
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/costed-epochs
       - name: Check regression and retained native evidence
         env:
           M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
@@ -72,13 +90,36 @@ jobs:
           M5_FEE_PAGE_HINTS: ${{ runner.temp }}/page-hints
           M5_FEE_PAGE_SOURCE: ${{ runner.temp }}/page-source
           M5_STANDING_ROUTE_PROGRESS: ${{ runner.temp }}/standing-progress/progress.json
+          M5_COSTED_BOUND: ${{ runner.temp }}/costed-bound
+          M5_COSTED_REPLACEMENT: ${{ runner.temp }}/costed-replacement
+          M5_COSTED_EPOCHS: ${{ runner.temp }}/costed-epochs
         run: |
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
-          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py; do
+          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py test_m5_costed_watchlist.py; do
             python3 -m unittest discover -s tests -p "$pattern" -v
           done
+      - name: Build and independently reopen unique costed watchlist
+        run: |
+          watchlist_args=(
+            --primary-inventory "$RUNNER_TEMP/page-hints/economic-source-inventory.json"
+            --primary-progress "$RUNNER_TEMP/standing-progress/progress.json"
+            --replacement-plan "$RUNNER_TEMP/costed-bound/combined-plan.json"
+            --replacement-terminal "$RUNNER_TEMP/costed-replacement/replacement-terminal.json"
+            --epochs "$RUNNER_TEMP/costed-epochs"
+            --output "$RUNNER_TEMP/costed-watchlist.json"
+            --recovery-output "$RUNNER_TEMP/cost-recovery-targets.json"
+          )
+          python3 -m arb.m5_costed_watchlist build "${watchlist_args[@]}"
+          python3 -m arb.m5_costed_watchlist audit "${watchlist_args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unique-costed-route-watchlist
+          path: |
+            ${{ runner.temp }}/costed-watchlist.json
+            ${{ runner.temp }}/cost-recovery-targets.json
+          if-no-files-found: error
   fresh:
     needs: regression
     if: ${{ !contains(github.ref_name, '-watchlist-capacity-') }}

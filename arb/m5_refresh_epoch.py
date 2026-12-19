@@ -474,6 +474,9 @@ def main():
             parser.error("--candidate-id requires --targets")
         if args.targets is not None:
             supplied=load(args.targets)[0]
+            if isinstance(supplied,dict) and supplied.get("policy")=="UNIQUE_DIRECTED_CYCLE_COSTED_WATCHLIST_V1":
+                from arb.m5_costed_watchlist import validate
+                validate(supplied)
             routes=supplied.get("candidate_routes") if isinstance(supplied,dict) else supplied
             if not isinstance(routes,list):
                 parser.error("--targets must contain a candidate_routes list or a route list")

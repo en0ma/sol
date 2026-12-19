@@ -1,5 +1,26 @@
 # Sol — Agent operating instructions
 
+## Costed-first refresh and unique route growth — user clarification, 2026-12-19
+
+Prioritize repeated fresh state and profitability checks on the costed watchlist.
+Grow it by recovering missing fee valuation on native-modeled routes and admitting
+new genuinely costed routes. Negative current observations remain eligible.
+Unknown current costs must never be replaced by historical cost estimates.
+
+Uniqueness uses ordered venue/pool/input/output topology, excluding campaign IDs,
+fixture filenames, sizing samples, source slots and refresh timestamps. Group
+cyclic rotations of a directed cycle under one cycle ID; retain starting-asset
+variants separately for their different denominations, fee valuation and sizing.
+Reverse directions and changed pools remain distinct. Count unique directed
+cycles and start variants separately; adding a variant is not a new unique cycle.
+
+The previous combined row-hash uniqueness claim was incorrect: row digests include
+campaign metadata. Baseline 2,572 costed observations contain 2,570 unique start
+variants across 2,450 directed cycles. Retained independently audited targeted
+epochs add two costed start variants but zero new cycles: the current catalog
+has 2,572 variants across 2,450 cycles. The recovery queue has 177 native variants
+across 171 cycles with no costed variant. None are counted as costed growth yet.
+
 ## Standing route watchlist — user clarification, 2026-12-19
 
 Route capability and current profitability are independent. Keep previously
@@ -11,10 +32,9 @@ working routes. Prioritize operating the full capable population, not repeated
 experiments on one or three historical positive leads.
 
 Track distinct historical native-modeled, costed, and independently signed
-routes separately. The verified primary plus non-overlapping replacement
-campaigns contain 2,765 historically complete native-modeled routes and 2,572
-historically costed routes. These are not 2,765 currently profitable routes or
-2,765 independently execution-accepted routes. Recheck current state, complete
+routes separately. Raw primary/replacement counts were 2,765 native-modeled and
+2,572 costed observations; use the corrected topology-based counts above for
+uniqueness. Recheck current state, complete
 native quotes, costs, freshness and existing isolated execution gates before
 candidate action. Watchlist size is separate from bounded capture/RPC batches.
 
