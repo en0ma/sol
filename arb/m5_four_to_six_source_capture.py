@@ -5,6 +5,7 @@ One contextual RPC call binds all legs to a shared source slot. This is source
 evidence only, NOT signed execution or a protocol-exact quote.
 """
 import base64,json
+from contextlib import contextmanager
 from pathlib import Path
 from arb.next_ten_pair_fixture_export import venue_accounts,program_data_accounts
 from arb.next_ten_fork_pool_probe import PROGRAMS,DECODERS,MINT_KEYS,snapshot
@@ -13,6 +14,54 @@ from arb.rpc import call
 from arb.source_snapshot_manifest import digest,verify
 from arb.m5_shared_direction_preflight import DirectionalPreflightSession
 SAFE={"actionable":False,"live_execution_approved":False,"broadcast":False}
+
+
+def prefetch_route_accounts(rpc,graph,route,venue_cache):
+    """Batch uncached pool headers and their decoded public account references.
+
+    This is preliminary selection only. Venue-owned authenticators consume
+    these responses normally; final route, fee and Clock bytes are read later.
+    Unknown directional PDAs and changed layouts still use ordinary RPC reads.
+    """
+    from solders.pubkey import Pubkey
+    legs=[l for l in route["legs"] if venue_cache is None
+        or source_direction_cache_key(graph,l) not in venue_cache]
+    pools=list(dict.fromkeys(l["pool"] for l in legs))
+    if not pools:return
+    headers=call(rpc,"getMultipleAccounts",[pools,{"encoding":"base64","commitment":"confirmed"}])
+    values=headers.get("value") if isinstance(headers,dict) else None
+    if not isinstance(values,list) or len(values)!=len(pools):
+        raise ValueError("batched preliminary pool header inventory differs")
+    by_pool=dict(zip(pools,values));companions=set()
+    for leg in legs:
+        account=by_pool[leg["pool"]]
+        if not isinstance(account,dict) or account.get("owner")!=PROGRAMS[leg["venue"]]:continue
+        encoded=account.get("data")
+        if not isinstance(encoded,list) or len(encoded)!=2 or encoded[1]!="base64":
+            raise ValueError("batched preliminary pool header encoding differs")
+        state=DECODERS[leg["venue"]](base64.b64decode(encoded[0],validate=True))
+        # Decoders supply actual public references. Do not copy protocol
+        # layouts or invent vault/config/PDA derivation rules here.
+        for value in state.values():
+            if not isinstance(value,str) or not 32<=len(value)<=44:continue
+            try:Pubkey.from_string(value)
+            except ValueError:continue
+            companions.add(value)
+    companions=sorted(companions-set(pools))
+    for offset in range(0,len(companions),100):
+        call(rpc,"getMultipleAccounts",[companions[offset:offset+100],
+            {"encoding":"base64","commitment":"confirmed"}])
+
+
+@contextmanager
+def source_preliminary_reads(rpc,graph,route,venue_cache):
+    from arb.rpc import source_preflight_batching_enabled,preliminary_account_reads
+    if not source_preflight_batching_enabled():
+        yield
+        return
+    with preliminary_account_reads(rpc):
+        prefetch_route_accounts(rpc,graph,route,venue_cache)
+        yield
 
 def source_direction_cache_key(graph,leg):
     venue=leg["venue"]
@@ -241,79 +290,80 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         raise ValueError("two to six source hops required")
     if venue_cache is not None and not isinstance(venue_cache,dict):
         raise ValueError("source venue cache must be a per-fork mapping")
-    current=route.get("start_mint")
-    mints=[current]
-    addresses=[]
-    evidence=[]
-    sparse_candidates=set();non_tick_required=set()
-    for leg in legs:
-        venue,pool=leg.get("venue"),leg.get("pool")
-        if (venue not in PROGRAMS or not isinstance(pool,str) or not pool or
-                leg.get("input")!=current or not isinstance(leg.get("output"),str)):
-            raise ValueError("source graph mint/venue continuity absent")
-        # Account evidence can be direction-specific (notably Orca tick arrays).
-        # Never reuse a pool's forward evidence for its reverse swap.
-        proof,extra,aux=load_direction_preflight(rpc,graph,leg,venue_cache)
-        if (proof.get("authenticated") is not True or
-                set(proof.get("mints",[]))!={current,leg["output"]}):
-            raise ValueError("source pool reauthentication failed")
-        addresses.extend(extra)
-        if allow_sparse_orca and venue=="orca":
-            ticks=set(aux["tick_arrays"])
-            sparse_candidates.update(ticks)
-            non_tick_required.update(set(extra)-ticks)
-        else:
-            non_tick_required.update(extra)
-        evidence.append({"venue":venue,"pool":pool,"source_slot":proof["slot"],"auxiliary":aux})
-        current=leg["output"]
-        mints.append(current)
-    if current!=mints[0] or len({leg["pool"] for leg in legs})!=len(legs):
-        raise ValueError("source route must be closed with distinct pools")
-    addresses=list(dict.fromkeys(addresses))
-    sparse_candidates-=non_tick_required|set(mints)|{l['pool'] for l in legs}
-    required_addresses=set(addresses)-sparse_candidates
-    from arb.meteora_dlmm_bin_preflight import bitmap_extension_pda,contextual_bitmap_extension
-    optional_bitmap_addresses={bitmap_extension_pda(l["pool"])
-        for l in legs if l["venue"]=="meteora_dlmm"}
-    addresses.extend(sorted(optional_bitmap_addresses-required_addresses))
-    from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,decode_source_clock_account
-    if CLOCK_SYSVAR in addresses:
-        raise ValueError("Clock sysvar cannot be a hydratable route account")
-    clock_requested=capture_context_clock and len(addresses)<100
-    if clock_requested:
-        addresses.append(CLOCK_SYSVAR)
-    addresses=list(dict.fromkeys(addresses))
-    if not addresses or len(addresses)>100:
-        raise ValueError("source auxiliary inventory exceeds getMultipleAccounts 100-key limit")
-    route_addresses=list(addresses)
-    fee_prepared=None
-    from arb.m5_fee_conversion_paths import WSOL
-    from arb.m5_fee_conversion_source import (prepare_fee_capture,bind_fee_capture,
-        read_contextual_accounts)
-    # Capture an optional alternate fee path even when WSOL is an intermediate
-    # mint. Native forward conversion retains precedence during pricing; the
-    # separately audited path may help if the forward native quote is blocked.
-    # Preserve the signed route and Clock request even if no fee path fits.
-    if clock_requested and mints[0]!=WSOL and "fee_conversion_path_candidates" in route:
-        def load_fee_leg(leg):
+    with source_preliminary_reads(rpc,graph,route,venue_cache):
+        current=route.get("start_mint")
+        mints=[current]
+        addresses=[]
+        evidence=[]
+        sparse_candidates=set();non_tick_required=set()
+        for leg in legs:
+            venue,pool=leg.get("venue"),leg.get("pool")
+            if (venue not in PROGRAMS or not isinstance(pool,str) or not pool or
+                    leg.get("input")!=current or not isinstance(leg.get("output"),str)):
+                raise ValueError("source graph mint/venue continuity absent")
+            # Account evidence can be direction-specific (notably Orca tick arrays).
+            # Never reuse a pool's forward evidence for its reverse swap.
             proof,extra,aux=load_direction_preflight(rpc,graph,leg,venue_cache)
             if (proof.get("authenticated") is not True or
-                    set(proof.get("mints",[]))!={leg["input"],leg["output"]}):
-                raise ValueError("fee-only source pool reauthentication failed")
-            return extra,{"venue":leg["venue"],"pool":leg["pool"],
-                "source_slot":proof["slot"],"auxiliary":dict(aux)}
-        prepare_fee=prepare_fee_capture
-        if graph.get("fee_path_portfolio") is True:
-            from arb.m5_fee_path_portfolio import prepare_portfolio
-            prepare_fee=prepare_portfolio
-        fee_prepared=prepare_fee(route["fee_conversion_path_candidates"],mints[0],
-            route_addresses,load_leg=load_fee_leg,
-            **({"batch_offset":graph["fee_portfolio_batch_offset"]}
-                if "fee_portfolio_batch_offset" in graph else {}),
-            prefer_external=WSOL in mints,
-            allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
-            optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
-                if leg["venue"]=="meteora_dlmm" else [])
+                    set(proof.get("mints",[]))!={current,leg["output"]}):
+                raise ValueError("source pool reauthentication failed")
+            addresses.extend(extra)
+            if allow_sparse_orca and venue=="orca":
+                ticks=set(aux["tick_arrays"])
+                sparse_candidates.update(ticks)
+                non_tick_required.update(set(extra)-ticks)
+            else:
+                non_tick_required.update(extra)
+            evidence.append({"venue":venue,"pool":pool,"source_slot":proof["slot"],"auxiliary":aux})
+            current=leg["output"]
+            mints.append(current)
+        if current!=mints[0] or len({leg["pool"] for leg in legs})!=len(legs):
+            raise ValueError("source route must be closed with distinct pools")
+        addresses=list(dict.fromkeys(addresses))
+        sparse_candidates-=non_tick_required|set(mints)|{l['pool'] for l in legs}
+        required_addresses=set(addresses)-sparse_candidates
+        from arb.meteora_dlmm_bin_preflight import bitmap_extension_pda,contextual_bitmap_extension
+        optional_bitmap_addresses={bitmap_extension_pda(l["pool"])
+            for l in legs if l["venue"]=="meteora_dlmm"}
+        addresses.extend(sorted(optional_bitmap_addresses-required_addresses))
+        from arb.next_ten_fork_pool_probe import CLOCK_SYSVAR,decode_source_clock_account
+        if CLOCK_SYSVAR in addresses:
+            raise ValueError("Clock sysvar cannot be a hydratable route account")
+        clock_requested=capture_context_clock and len(addresses)<100
+        if clock_requested:
+            addresses.append(CLOCK_SYSVAR)
+        addresses=list(dict.fromkeys(addresses))
+        if not addresses or len(addresses)>100:
+            raise ValueError("source auxiliary inventory exceeds getMultipleAccounts 100-key limit")
+        route_addresses=list(addresses)
+        fee_prepared=None
+        from arb.m5_fee_conversion_paths import WSOL
+        from arb.m5_fee_conversion_source import (prepare_fee_capture,bind_fee_capture,
+            read_contextual_accounts)
+        # Capture an optional alternate fee path even when WSOL is an intermediate
+        # mint. Native forward conversion retains precedence during pricing; the
+        # separately audited path may help if the forward native quote is blocked.
+        # Preserve the signed route and Clock request even if no fee path fits.
+        if clock_requested and mints[0]!=WSOL and "fee_conversion_path_candidates" in route:
+            def load_fee_leg(leg):
+                proof,extra,aux=load_direction_preflight(rpc,graph,leg,venue_cache)
+                if (proof.get("authenticated") is not True or
+                        set(proof.get("mints",[]))!={leg["input"],leg["output"]}):
+                    raise ValueError("fee-only source pool reauthentication failed")
+                return extra,{"venue":leg["venue"],"pool":leg["pool"],
+                    "source_slot":proof["slot"],"auxiliary":dict(aux)}
+            prepare_fee=prepare_fee_capture
+            if graph.get("fee_path_portfolio") is True:
+                from arb.m5_fee_path_portfolio import prepare_portfolio
+                prepare_fee=prepare_portfolio
+            fee_prepared=prepare_fee(route["fee_conversion_path_candidates"],mints[0],
+                route_addresses,load_leg=load_fee_leg,
+                **({"batch_offset":graph["fee_portfolio_batch_offset"]}
+                    if "fee_portfolio_batch_offset" in graph else {}),
+                prefer_external=WSOL in mints,
+                allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
+                optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
+                    if leg["venue"]=="meteora_dlmm" else [])
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
         route_addresses,fee_prepared,required_addresses=required_addresses,
         max_recaptures=3 if capture_context_clock else 1,
