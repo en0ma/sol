@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 import uuid
@@ -21,6 +22,8 @@ from arb.continuous_source_scanner import (
 )
 
 POLICY = "REFRESHABLE_M5_ECONOMIC_EPOCH_V2"
+WATCH_POLICY="COSTED_WATCHLIST_CONTINUOUS_REFRESH_V1"
+HANDOFF_POLICY="AUDITED_FRESH_MODEL_ISOLATED_REPLAY_REQUEST_V1"
 
 
 def digest(raw):
@@ -92,6 +95,15 @@ def evidence(root, state):
     if readiness_hash != state["readiness_sha256"]:
         raise ValueError("epoch discovery hints changed")
     report, _ = load(Path(root) / "source/shadow-economic-report.json")
+    if "source_read_proof_sha256" in state:
+        from arb.rpc import validate_source_read_proof
+        proof,proof_hash=load(Path(root)/"source-read-proof.json")
+        if proof_hash!=state["source_read_proof_sha256"]:
+            raise ValueError("epoch upstream read provenance changed")
+        source,_=load(Path(root)/"source/economic-source-inventory.json")
+        validate_source_read_proof(proof,captured=report["source_captured"],
+            final_slot=report["final_observed_slot"],
+            source_slots=[r["source_slot"] for r in source["routes"] if r["status"]=="SOURCE_CAPTURED"])
     if "targets_sha256" in state:
         targets,targets_hash=load(Path(root)/"targets.json")
         if targets_hash!=state["targets_sha256"] or report.get("refresh_targets")!=targets:
@@ -131,7 +143,8 @@ def evidence(root, state):
 
 def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
             pricing_seconds=120, max_slot_lag=16, max_age_seconds=60,
-            route_offset=0, fee_batch_offset=0,target_routes=None,fee_terminal_page=None,fee_entry_rotation=None):
+            route_offset=0, fee_batch_offset=0,target_routes=None,fee_terminal_page=None,fee_entry_rotation=None,
+            source_read_proof=None):
     from arb.m5_economic_campaign import refresh_target_manifest
     targets=refresh_target_manifest(target_routes) if target_routes is not None else None
     config = dict(capture_limit=capture_limit, capture_seconds=capture_seconds,
@@ -163,12 +176,20 @@ def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
                 **({"fee_terminal_page":fee_terminal_page} if fee_terminal_page is not None else {}),
                 **({"fee_entry_rotation":fee_entry_rotation} if fee_entry_rotation is not None else {}),
                 **({"refresh_targets":targets} if targets is not None else {}))
+            if source_read_proof is not None:
+                from arb.rpc import validate_source_read_proof
+                source,_=load(root/"source/economic-source-inventory.json")
+                validate_source_read_proof(source_read_proof,captured=result["source_captured"],
+                    final_slot=result["final_observed_slot"],
+                    source_slots=[r["source_slot"] for r in source["routes"] if r["status"]=="SOURCE_CAPTURED"])
+                save(root/"source-read-proof.json",source_read_proof)
+                state["source_read_proof_sha256"]=load(root/"source-read-proof.json")[1]
             state.update(status="CAPTURED", completed_unix=int(time.time()),
                          readiness_sha256=load(root / "readiness.json")[1],
                          source_artifacts=artifacts(root / "source"),
                          next_route_offset=route_offset + result["capture_attempts"],
                          next_fee_batch_offset=fee_batch_offset + 3)
-        except Exception as exc:
+        except (Exception,KeyboardInterrupt) as exc:
             state.update(status="CAPTURE_FAILED", error_class=type(exc).__name__,
                          diagnostic=str(exc)[:320])
             save(root / "epoch.json", state)
@@ -433,7 +454,7 @@ def refresh(rpc, directory, readiness, **options):
             audit(root / folder)
             result = report(root / folder)
             result["evidence_folder"] = folder
-        except Exception as exc:
+        except (Exception,KeyboardInterrupt) as exc:
             save(root / "latest.json", dict(status="REFRESH_FAILED", evidence_folder=folder,
                 error_class=type(exc).__name__, diagnostic=str(exc)[:320], **SAFE))
             raise
@@ -441,13 +462,289 @@ def refresh(rpc, directory, readiness, **options):
     return result
 
 
+def watch_inputs(directory):
+    from arb.m5_costed_watchlist import validate
+    root=Path(directory)
+    catalog,catalog_hash=load(root/"watchlist.json")
+    readiness,readiness_hash=load(root/"watch-readiness.json")
+    state,_=load(root/"watch-state.json")
+    if (state.get("policy")!=WATCH_POLICY or any(state.get(k) is not False for k in SAFE)
+            or state.get("catalog_sha256")!=catalog_hash or state.get("readiness_sha256")!=readiness_hash):
+        raise ValueError("watchlist or topology hints changed during refresh session")
+    return validate(catalog),catalog,readiness,state
+
+
+def recover_watch_capture(directory):
+    """Retain abandoned source bytes and retry their uncommitted cursor position."""
+    root=Path(directory);recovered=0
+    with operation(root):
+        session=load(root/"session.json")[0] if (root/"session.json").exists() else {}
+        committed=set(session.get("epoch_folders",[]))
+        for folder in root.glob("epoch-*"):
+            if not folder.is_dir() or folder.name in committed:continue
+            if re.fullmatch(r"epoch-[0-9a-f]{32}",folder.name) is None:
+                raise ValueError("unexpected uncommitted watch folder")
+            state,_=load(folder/"epoch.json")
+            if state.get("policy")!=POLICY or any(state.get(k) is not False for k in SAFE):
+                raise ValueError("unsafe abandoned watch capture")
+            if state["status"]=="CAPTURE_FAILED":continue
+            if state["status"] not in ("CAPTURING","CAPTURED"):
+                raise ValueError("uncommitted watch epoch has unexpected acceptance state")
+            state.update(status="CAPTURE_FAILED",error_class="InterruptedUncommittedCapture",
+                diagnostic="source bytes retained; uncommitted cursor will be retried")
+            save(folder/"epoch.json",state);recovered+=1
+    return recovered
+
+
+def watch(rpc,directory,catalog,readiness,*,max_epochs=1,pause_seconds=0,failure_limit=3,**options):
+    """Repeat the existing epoch lifecycle; retain every route regardless of profit."""
+    from arb.m5_costed_watchlist import validate
+    from arb.m5_replacement_topology import pool_index
+    from arb.m5_economic_continuation import validate_route_pool_topology
+    from arb.continuous_source_scanner import observed_source_slot
+    from arb.pumpswap_local_simulation import local_rpc_only
+    from arb.rpc import source_read_scope
+    local_rpc_only(rpc)
+    if (max_epochs is not None and (type(max_epochs) is not int or max_epochs<1)
+            or type(pause_seconds) is not int or not 0<=pause_seconds<=60
+            or type(failure_limit) is not int or not 1<=failure_limit<=20
+            or not set(options)<=set(("capture_limit","capture_seconds","pricing_seconds",
+                "max_slot_lag","max_age_seconds","fee_terminal_page","fee_entry_rotation"))):
+        raise ValueError("invalid recurrent watch limits or cursor overrides")
+    targets=validate(catalog)
+    _,pools=pool_index(readiness)
+    validate_route_pool_topology(targets,pools,[])
+    config=dict(capture_limit=1,capture_seconds=120,pricing_seconds=120,max_slot_lag=16,
+        max_age_seconds=60,route_offset=0,fee_batch_offset=0)
+    config.update(options);validate_config(config)
+    config.pop("route_offset");config.pop("fee_batch_offset")
+    root=Path(directory);root.mkdir(parents=True,exist_ok=True)
+    control=root/"watch-control";control.mkdir(exist_ok=True)
+    with operation(control):
+        if (root/"watch-state.json").exists():
+            _,old,old_hints,state=watch_inputs(root)
+            if old!=catalog or old_hints!=readiness:
+                raise ValueError("watch inputs changed; use a new session directory")
+        else:
+            if (root/"session.json").exists() or list(root.glob("epoch-*")):
+                raise ValueError("existing epoch session lacks watch input binding")
+            save(root/"watchlist.json",catalog);save(root/"watch-readiness.json",readiness)
+            state=dict(policy=WATCH_POLICY,catalog_sha256=load(root/"watchlist.json")[1],
+                readiness_sha256=load(root/"watch-readiness.json")[1],invocations=0,failures=0,**SAFE)
+        state.update(status="RUNNING",invocations=state["invocations"]+1)
+        state["recovered_interrupted_epochs"]=state.get("recovered_interrupted_epochs",0)+recover_watch_capture(root)
+        save(root/"watch-state.json",state)
+        attempts=0;consecutive_failures=0
+        try:
+            while max_epochs is None or attempts<max_epochs:
+                watch_inputs(root)
+                attempts+=1
+                try:
+                    with source_read_scope(rpc) as read_proof:
+                        result=refresh(rpc,root,readiness,target_routes=targets,
+                            source_read_proof=read_proof,**config)
+                        slot=observed_source_slot(rpc)
+                    if result["capture_attempts"]<1 or result["unattempted_pricing_candidates"]:
+                        raise RuntimeError("watch epoch made no progress or left pricing work unattempted")
+                    folder=root/result["evidence_folder"]
+                    stamp=int(time.time())
+                    current=report(folder,current_slot=slot,now_unix=stamp)
+                    publish_handoff(root,folder,current,stamp)
+                    save(root/"watch-latest.json",{**current,"published_unix":stamp,
+                        "evidence_folder":folder.name,"current_observation_only":True})
+                    consecutive_failures=0
+                    state.update(last_epoch=folder.name,last_publication_slot=slot)
+                except Exception as exc:
+                    consecutive_failures+=1;state["failures"]+=1
+                    state.update(last_error_class=type(exc).__name__,last_diagnostic=str(exc)[:320])
+                    save(root/"watch-state.json",state)
+                    if consecutive_failures>=failure_limit:
+                        raise RuntimeError("recurrent refresh stopped after consecutive failures") from exc
+                save(root/"watch-state.json",state)
+                if pause_seconds and (max_epochs is None or attempts<max_epochs):
+                    time.sleep(pause_seconds)
+            state["status"]="BOUNDED_RUN_COMPLETE"
+        except KeyboardInterrupt:
+            state["status"]="STOPPED_BY_OPERATOR"
+        except Exception:
+            state["status"]="FAILED";save(root/"watch-state.json",state)
+            raise
+        save(root/"watch-state.json",state)
+        return audit_watch(root)
+
+
+def audit_watch(directory):
+    """Reopen epochs and count unique topology coverage, including temporary loss."""
+    from arb.m5_costed_watchlist import topology_keys
+    from arb.rpc import SOURCE_READ_POLICY
+    root=Path(directory)
+    targets,catalog,_,state=watch_inputs(root)
+    known={topology_keys(r)[0]:topology_keys(r)[1] for r in targets}
+    session=load(root/"session.json")[0] if (root/"session.json").exists() else {"epoch_folders":[],"route_offset":0}
+    folders=session.get("epoch_folders",[])
+    if any(not isinstance(name,str) or re.fullmatch(r"epoch-[0-9a-f]{32}",name) is None for name in folders):
+        raise ValueError("invalid watch epoch folder")
+    for name in folders:
+        if not load(root/name/"epoch.json")[0].get("source_read_proof_sha256"):
+            raise ValueError("watch epoch lacks upstream read provenance")
+    if folders:
+        series=audit_series(root)
+        totals=series["totals"]
+    else:
+        totals={k:0 for k in ("capture_attempts","source_captured","captured_fee_paths",
+            "complete_model_samples","costed_model_samples","positive_model_count")}
+    attempted=set();captured=set();latest={}
+    for name in folders:
+        source,_=load(root/name/"source/economic-source-inventory.json")
+        priced,_=load(root/name/"source/shadow-economic-report.json")
+        by_id={r["id"]:r for r in priced["pricing_rows"]}
+        for row in source["routes"]:
+            variant,cycle=topology_keys(row)
+            if known.get(variant)!=cycle:
+                raise ValueError("watch epoch contains a route outside its catalog")
+            attempted.add(variant)
+            if row["status"]=="SOURCE_CAPTURED":captured.add(variant)
+            plan=by_id.get(row["id"],{}).get("size_plan") or {}
+            samples=[s for s in plan.get("samples",[]) if s["status"]=="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"]
+            latest[variant]={"variant_id":variant,"cycle_id":cycle,"status":row["status"],
+                "evidence_folder":name,"source_slot":row.get("source_slot"),
+                "native_complete":bool(samples),
+                "costed":any(type(s.get("estimated_net")) is int for s in samples),**SAFE}
+    handoffs=[]
+    for path in sorted((root/"handoffs").glob("*.json")):
+        request=verify_handoff(root,path)
+        consumed=(root/"handoff-results"/path.name).exists()
+        if consumed:audit_handoff_result(root,path)
+        handoffs.append({"request":path.name,"requests":len(request["candidates"]),
+            "consumed":consumed})
+    result=dict(policy=WATCH_POLICY,status=state["status"],historical_unique_cycles=catalog["unique_directed_cycles"],
+        source_read_policy=SOURCE_READ_POLICY,
+        historical_start_variants=len(targets),audited_epochs=len(folders),
+        distinct_attempted_variants=len(attempted),distinct_captured_variants=len(captured),
+        distinct_attempted_cycles=len({known[v] for v in attempted}),
+        unattempted_watchlist_variants=len(targets)-len(attempted),
+        completed_attempt_passes=session["route_offset"]//len(targets),
+        latest_native_model_variants=sum(r["native_complete"] for r in latest.values()),
+        latest_costed_model_variants=sum(r["costed"] for r in latest.values()),
+        latest_observations=list(latest.values()),handoffs=handoffs,
+        unconsumed_handoff_epochs=sum(not h["consumed"] for h in handoffs),
+        totals=totals,source_failures=state["failures"],
+        recovered_interrupted_epochs=state.get("recovered_interrupted_epochs",0),
+        current_cost_verified=False,net_profit_verified=False,**SAFE)
+    save(root/"watch-summary.json",result)
+    return result
+
+
+def handoff_request(directory,folder_name,current,stamp):
+    from arb.m5_costed_watchlist import topology_keys
+    root=Path(directory)
+    if not isinstance(folder_name,str) or re.fullmatch(r"epoch-[0-9a-f]{32}",folder_name) is None:
+        raise ValueError("invalid handoff epoch folder")
+    folder=root/folder_name
+    rebuilt=report(folder,current_slot=current["publication_slot"],now_unix=stamp)
+    if rebuilt!=current:
+        raise ValueError("handoff current observation does not reproduce")
+    state,_=load(folder/"epoch.json")
+    source,_=load(folder/"source/economic-source-inventory.json")
+    rows={r["id"]:r for r in source["routes"] if r["status"]=="SOURCE_CAPTURED"}
+    candidates=[]
+    for candidate in current["current_model_candidates"]:
+        row=rows[candidate["id"]]
+        variant,cycle=topology_keys(row)
+        candidates.append({"variant_id":variant,"cycle_id":cycle,"model":candidate})
+    return dict(policy=HANDOFF_POLICY,purpose="ISOLATED_HISTORICAL_RESEARCH_REPLAY",
+        evidence_folder=folder_name,epoch_id=state["epoch_id"],published_unix=stamp,
+        publication_slot=current["publication_slot"],native_audit_sha256=state["native_audit_sha256"],
+        source_read_proof_sha256=state.get("source_read_proof_sha256"),
+        source_artifacts_sha256=digest(json.dumps(state["source_artifacts"],sort_keys=True).encode()),
+        candidates=candidates,net_profit_verified=False,**SAFE)
+
+
+def publish_handoff(directory,folder,current,stamp):
+    root=Path(directory)
+    request=handoff_request(root,Path(folder).name,current,stamp)
+    if not request["candidates"]:return None
+    queue=root/"handoffs";queue.mkdir(exist_ok=True)
+    path=queue/(request["evidence_folder"]+".json")
+    if path.exists():
+        if load(path)[0]!=request:
+            raise ValueError("epoch already has a different handoff publication")
+    else:save(path,request)
+    return path
+
+
+def verify_handoff(directory,path):
+    root=Path(directory);path=Path(path)
+    request,_=load(path)
+    if (request.get("policy")!=HANDOFF_POLICY or not request.get("candidates")
+            or any(request.get(k) is not False for k in (*SAFE,"net_profit_verified"))
+            or path.name!=request.get("evidence_folder","")+".json"
+            or re.fullmatch(r"epoch-[0-9a-f]{32}",request.get("evidence_folder","")) is None):
+        raise ValueError("invalid isolated handoff request")
+    folder=root/request["evidence_folder"]
+    audit(folder)
+    current=report(folder,current_slot=request["publication_slot"],now_unix=request["published_unix"])
+    if handoff_request(root,folder.name,current,request["published_unix"])!=request:
+        raise ValueError("handoff source, freshness or candidate binding changed")
+    return request
+
+
+def audit_handoff_result(directory,path):
+    root=Path(directory);path=Path(path)
+    request=verify_handoff(root,path)
+    result,_=load(root/"handoff-results"/path.name)
+    proof=audit_simulation(root/request["evidence_folder"])
+    if result!=dict(policy=HANDOFF_POLICY,request_sha256=load(path)[1],
+            audit_sha256=digest(json.dumps(proof,sort_keys=True).encode()),
+            signed_attempts=proof["signed_attempts"],independently_accepted=proof["independently_accepted"],**SAFE):
+        raise ValueError("handoff completion receipt does not reproduce")
+    return proof
+
+
+def simulate_handoffs(rpc,directory,*,pricing_seconds=600,signing_seconds=600):
+    """Consume each source-model request once through existing isolated simulation."""
+    from arb.pumpswap_local_simulation import local_rpc_only
+    local_rpc_only(rpc)
+    if os.environ.get("SURFPOOL_EXPLICITLY_OFFLINE")!="1" or os.environ.get("SURFPOOL_DATASOURCE_RPC_URL"):
+        raise ValueError("handoff consumer requires explicitly isolated offline environment")
+    root=Path(directory)
+    watch_inputs(root)
+    results=root/"handoff-results";results.mkdir(exist_ok=True)
+    proofs=[]
+    with operation(results):
+        for path in sorted((root/"handoffs").glob("*.json")):
+            request=verify_handoff(root,path)
+            if (results/path.name).exists():
+                proof=audit_handoff_result(root,path)
+            else:
+                folder=root/request["evidence_folder"]
+                state,_=load(folder/"epoch.json")
+                if state["status"]!="SIMULATED":
+                    simulate(rpc,folder,pricing_seconds=pricing_seconds,signing_seconds=signing_seconds)
+                proof=audit_simulation(folder)
+                save(results/path.name,dict(policy=HANDOFF_POLICY,request_sha256=load(path)[1],
+                    audit_sha256=digest(json.dumps(proof,sort_keys=True).encode()),
+                    signed_attempts=proof["signed_attempts"],independently_accepted=proof["independently_accepted"],**SAFE))
+            proofs.append(proof)
+    return dict(policy=HANDOFF_POLICY,consumed_epochs=len(proofs),
+        signed_attempts=sum(p["signed_attempts"] for p in proofs),
+        independently_accepted=sum(p["independently_accepted"] for p in proofs),**SAFE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-series", "audit-simulation", "report", "simulate"))
+    parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-series", "audit-simulation", "report", "simulate",
+        "watch","audit-watch","simulate-handoffs"))
     parser.add_argument("--directory", required=True)
     parser.add_argument("--rpc", default="http://127.0.0.1:8899")
     parser.add_argument("--readiness", help="seven-venue discovery hint artifact for fresh reauthentication")
     parser.add_argument("--targets",help="source inventory or explicit route list to refresh")
+    parser.add_argument("--catalog",help="validated costed-watchlist catalog for recurrent refresh")
+    parser.add_argument("--historical-readiness",action="append",default=[],help="older pool hints to merge with --readiness")
+    parser.add_argument("--max-epochs",type=int,default=1)
+    parser.add_argument("--until-stopped",action="store_true")
+    parser.add_argument("--pause-seconds",type=int,default=0)
+    parser.add_argument("--failure-limit",type=int,default=3)
     parser.add_argument("--candidate-id",action="append",dest="candidate_ids",
                         help="original candidate ID from --targets; repeat to select multiple routes")
     parser.add_argument("--capture-limit", type=int, default=3)
@@ -462,7 +759,29 @@ def main():
     parser.add_argument("--fee-entry-rotation", type=int,help="rotate WSOL entries within each terminal page hub")
     parser.add_argument("--current-slot", type=int)
     args = parser.parse_args()
-    if args.command in ("capture", "refresh"):
+    if args.command=="watch":
+        if not args.catalog or not args.readiness:
+            parser.error("watch requires --catalog and --readiness")
+        if args.targets or args.candidate_ids or args.route_offset is not None or args.fee_batch_offset is not None:
+            parser.error("watch owns its complete catalog and restart-safe cursors")
+        readiness=load(args.readiness)[0]
+        from arb.m5_replacement_refresh import merge_topology
+        for old in args.historical_readiness:
+            readiness,_=merge_topology(load(old)[0],readiness)
+        options={k:v for k,v in (("fee_terminal_page",args.fee_terminal_page),
+                                 ("fee_entry_rotation",args.fee_entry_rotation)) if v is not None}
+        result=watch(args.rpc,args.directory,load(args.catalog)[0],readiness,
+            max_epochs=None if args.until_stopped else args.max_epochs,
+            pause_seconds=args.pause_seconds,failure_limit=args.failure_limit,
+            capture_limit=args.capture_limit,capture_seconds=args.capture_seconds,
+            pricing_seconds=args.pricing_seconds,max_slot_lag=args.max_slot_lag,
+            max_age_seconds=args.max_age_seconds,**options)
+    elif args.command=="audit-watch":
+        result=audit_watch(args.directory)
+    elif args.command=="simulate-handoffs":
+        result=simulate_handoffs(args.rpc,args.directory,
+            pricing_seconds=args.pricing_seconds,signing_seconds=args.signing_seconds)
+    elif args.command in ("capture", "refresh"):
         if args.readiness is None:
             parser.error("capture requires --readiness")
         runner = capture if args.command == "capture" else refresh
