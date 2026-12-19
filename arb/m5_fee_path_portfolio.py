@@ -13,7 +13,8 @@ MAX_PATHS=3
 
 
 def prepare_portfolio(plan,start_mint,route_addresses,*,load_leg,optional_addresses,
-                      prefer_external=False,allow_canonical_orca_sparse=False,max_accounts=100):
+                      prefer_external=False,allow_canonical_orca_sparse=False,max_accounts=100,
+                      batch_offset=None):
     if (not isinstance(plan,dict) or not isinstance(plan.get("paths"),list)
             or len(plan["paths"])>16 or any(plan.get(k) is not False for k in SAFE)):
         raise ValueError("invalid fee portfolio topology")
@@ -21,6 +22,11 @@ def prepare_portfolio(plan,start_mint,route_addresses,*,load_leg,optional_addres
                 for i,p in enumerate(plan["paths"])]
     if prefer_external:
         candidates.sort(key=lambda row:all(p in route_addresses for p in row[2][1]))
+    if batch_offset is not None:
+        if type(batch_offset) is not int or batch_offset < 0:
+            raise ValueError("invalid fee portfolio batch offset")
+        offset = batch_offset % len(candidates) if candidates else 0
+        candidates = candidates[offset:] + candidates[:offset]
     union=list(route_addresses);prepared=[];attempts=[]
     for i,path,_ in candidates:
         if len(prepared)>=MAX_PATHS:
@@ -47,7 +53,8 @@ def prepare_portfolio(plan,start_mint,route_addresses,*,load_leg,optional_addres
     for path in prepared:
         path["combined_addresses"]=list(union)
     return {**prepared[0],"portfolio_policy":POLICY,
-        "portfolio_paths":prepared,"portfolio_preflight":attempts}
+        "portfolio_paths":prepared,"portfolio_preflight":attempts,
+        **({"batch_offset":batch_offset} if batch_offset is not None else {})}
 
 
 def bind_portfolio(parent,prepared,contextual_accounts,*,validate_fixture):
@@ -79,6 +86,8 @@ def bind_portfolio(parent,prepared,contextual_accounts,*,validate_fixture):
         "source_slot":parent["state_accounts_observed_slot"],"combined_requested_addresses":union,
         "preflight":attempts,"contextual_outcomes":rows,"captured":captured,
         "conversion_quoted":False,**SAFE}
+    if "batch_offset" in prepared:
+        portfolio["batch_offset"] = prepared["batch_offset"]
     selected=captured[0] if captured else {"status":"FEE_ONLY_CONTEXTUAL_SOURCE_BLOCKED",
         "candidate_index":paths[0]["candidate_index"],"diagnostic":"all admitted portfolio paths blocked",
         "conversion_quoted":False,**SAFE}
@@ -99,6 +108,9 @@ def verify_portfolio(parent,portfolio,*,candidate_plan=None):
         raise ValueError("fee portfolio account union differs")
     preflight=portfolio["preflight"];outcomes=portfolio["contextual_outcomes"];captured=portfolio["captured"]
     indices=[r["candidate_index"] for r in preflight]
+    if "batch_offset" in portfolio and (type(portfolio["batch_offset"]) is not int
+            or portfolio["batch_offset"] < 0):
+        raise ValueError("invalid captured fee batch offset")
     if (len(indices)!=len(set(indices)) or any(type(i) is not int or i<0 for i in indices)
             or any(r["status"] not in ("ADMITTED","PREFLIGHT_BLOCKED","PORTFOLIO_PATH_LIMIT")
                    or any(r.get(k) is not False for k in SAFE) for r in preflight)):
@@ -140,3 +152,4 @@ def isolated_parent(parent,envelope):
     result={k:v for k,v in parent.items() if k!="fee_conversion_portfolio"}
     result["fee_conversion_source"]=envelope
     return result
+

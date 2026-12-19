@@ -308,6 +308,8 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
             prepare_fee=prepare_portfolio
         fee_prepared=prepare_fee(route["fee_conversion_path_candidates"],mints[0],
             route_addresses,load_leg=load_fee_leg,
+            **({"batch_offset":graph["fee_portfolio_batch_offset"]}
+                if "fee_portfolio_batch_offset" in graph else {}),
             prefer_external=WSOL in mints,
             allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
             optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
@@ -540,3 +542,4 @@ def main():
     Path(args.report).write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result))
 if __name__=="__main__":main()
+

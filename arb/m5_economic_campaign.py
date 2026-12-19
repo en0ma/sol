@@ -1266,7 +1266,7 @@ def pricing_coverage(captured,rows):
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
             shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False,
-            fee_terminal_diversity=False):
+            fee_terminal_diversity=False,fee_portfolio_batch_offset=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1279,10 +1279,13 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if type(extended_dlmm_capture) is not bool or (extended_dlmm_capture and
             (continuation_window is None or shared_direction_preflight)):
         raise ValueError("extended DLMM capture requires explicit retry window and worker-local cache")
-    if type(fee_path_portfolio) is not bool or (fee_path_portfolio and continuation_window is None):
-        raise ValueError("fee portfolio requires an explicit research capture window")
+    if type(fee_path_portfolio) is not bool:
+        raise ValueError("fee portfolio requires an explicit boolean")
     if type(fee_terminal_diversity) is not bool or (fee_terminal_diversity and not fee_path_portfolio):
         raise ValueError("terminal fee diversity requires explicit contextual fee portfolio")
+    if fee_portfolio_batch_offset is not None and (not fee_terminal_diversity
+            or type(fee_portfolio_batch_offset) is not int or fee_portfolio_batch_offset < 0):
+        raise ValueError("fee batch rotation requires terminal-diverse portfolio capture")
     maximum_seconds=7200 if continuation_window is not None else 1800
     if type(seconds) is not int or not 60 <= seconds <= maximum_seconds:
         raise ValueError("invalid economic capture runtime budget")
@@ -1350,6 +1353,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if fee_terminal_diversity:
         from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY
         report["fee_topology_sample_policy"]=TERMINAL_DIVERSITY_POLICY
+    if fee_portfolio_batch_offset is not None:
+        graph["fee_portfolio_batch_offset"] = fee_portfolio_batch_offset
+        report["fee_portfolio_batch_offset"] = fee_portfolio_batch_offset
     if extended_dlmm_capture:
         from arb.meteora_dlmm_bitmap_path import EXTENDED_BITMAP_POLICY
         report["dlmm_extended_capture_policy"]=EXTENDED_BITMAP_POLICY
@@ -1376,6 +1382,8 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         # are computed by the coordinator before submission, not by shared
         # mutable graph indexes inside workers.
         row["fee_conversion_path_candidates"]=route["fee_conversion_path_candidates"]
+        if fee_portfolio_batch_offset is not None:
+            row["fee_portfolio_batch_offset"] = fee_portfolio_batch_offset
         partial=root/("."+name+".partial")
         try:
             refresh={}
@@ -1522,6 +1530,10 @@ def _fixture(root, row, *, historical=False):
         audit_historical_fee_partition(f)
     else:
         audit_economic_fee_topology(row,f)
+    if row.get("fee_portfolio_batch_offset") is not None:
+        portfolio=f.get("fee_conversion_portfolio")
+        if portfolio is not None and portfolio.get("batch_offset")!=row["fee_portfolio_batch_offset"]:
+            raise ValueError("captured fee portfolio rotation differs from source row")
     return f
 
 
@@ -1598,8 +1610,17 @@ def validate_source_inventory(source):
     program_policy=source.get("programdata_read_policy")
     if program_policy not in (None,"FRESH_ELF_SIZE_HINT_BATCH_V1"):
         raise ValueError("unknown economic ProgramData source read policy")
+    from arb.m5_fee_conversion_paths import TERMINAL_DIVERSITY_POLICY
+    from arb.m5_fee_path_portfolio import POLICY as PORTFOLIO_POLICY
+    offset=source.get("fee_portfolio_batch_offset")
+    if offset is not None and (type(offset) is not int or offset < 0
+            or source.get("fee_topology_sample_policy")!=TERMINAL_DIVERSITY_POLICY
+            or source.get("fee_path_portfolio_policy")!=PORTFOLIO_POLICY):
+        raise ValueError("economic fee batch rotation policy differs")
     captured = []
     for i,r in enumerate(source["routes"]):
+        if r.get("fee_portfolio_batch_offset")!=offset:
+            raise ValueError("economic fee batch rotation row differs")
         if (r.get("id") != "EC-%05d" % i or r.get("fixture") != "economic-source-%05d.json" % i
                 or any(r.get(k) is not False for k in SAFE)
                 or r.get("status") not in ("SOURCE_CAPTURED","SOURCE_CAPTURE_BLOCKED")):
@@ -4057,3 +4078,4 @@ def audit_signature_partition(primary_reports,economic_audit,coverage_audit=None
         "distinct_audited_packet_count":len(all_packets),**extra,
         "primary_and_economic_routes_counted_separately":True,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
