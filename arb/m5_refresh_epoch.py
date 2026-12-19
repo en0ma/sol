@@ -24,6 +24,7 @@ from arb.continuous_source_scanner import (
 POLICY = "REFRESHABLE_M5_ECONOMIC_EPOCH_V2"
 WATCH_POLICY="COSTED_WATCHLIST_CONTINUOUS_REFRESH_V1"
 HANDOFF_POLICY="AUDITED_FRESH_MODEL_ISOLATED_REPLAY_REQUEST_V1"
+WATCH_CONTROL_POLICY="SEPARATE_NONPOSITIVE_WATCH_SIGNED_CONTROLS_V1"
 
 
 def digest(raw):
@@ -540,7 +541,7 @@ def watch(rpc,directory,catalog,readiness,*,max_epochs=1,pause_seconds=0,failure
                 watch_inputs(root)
                 attempts+=1
                 try:
-                    with source_read_scope(rpc) as read_proof:
+                    with source_read_scope(rpc,batch_preflight=True) as read_proof:
                         result=refresh(rpc,root,readiness,target_routes=targets,
                             source_read_proof=read_proof,**config)
                         slot=observed_source_slot(rpc)
@@ -584,9 +585,14 @@ def audit_watch(directory):
     folders=session.get("epoch_folders",[])
     if any(not isinstance(name,str) or re.fullmatch(r"epoch-[0-9a-f]{32}",name) is None for name in folders):
         raise ValueError("invalid watch epoch folder")
+    preliminary_reads=preliminary_reuses=0
     for name in folders:
         if not load(root/name/"epoch.json")[0].get("source_read_proof_sha256"):
             raise ValueError("watch epoch lacks upstream read provenance")
+        read_proof=load(root/name/"source-read-proof.json")[0]
+        for batch in read_proof.get("preflight_batches",[]):
+            preliminary_reads+=len(batch["reads"])
+            preliminary_reuses+=len(batch["served"])
     if folders:
         series=audit_series(root)
         totals=series["totals"]
@@ -619,6 +625,7 @@ def audit_watch(directory):
             "consumed":consumed})
     result=dict(policy=WATCH_POLICY,status=state["status"],historical_unique_cycles=catalog["unique_directed_cycles"],
         source_read_policy=SOURCE_READ_POLICY,
+        preliminary_network_reads=preliminary_reads,preliminary_requests_reused=preliminary_reuses,
         historical_start_variants=len(targets),audited_epochs=len(folders),
         distinct_attempted_variants=len(attempted),distinct_captured_variants=len(captured),
         distinct_attempted_cycles=len({known[v] for v in attempted}),
@@ -731,10 +738,186 @@ def simulate_handoffs(rpc,directory,*,pricing_seconds=600,signing_seconds=600):
         independently_accepted=sum(p["independently_accepted"] for p in proofs),**SAFE)
 
 
+def watch_control_plan(directory):
+    """Reuse existing nonpositive coverage selection; never create a positive lead."""
+    from copy import deepcopy
+    from arb.m5_economic_campaign import select_nonpositive_coverage_controls,validate_source_inventory
+    root=Path(directory)
+    audit_watch(root)
+    session=load(root/"session.json")[0]
+    rows=[];originals={};bindings=[]
+    for name in session["epoch_folders"]:
+        folder=root/name
+        state=load(folder/"epoch.json")[0]
+        inventory=load(folder/"source/economic-source-inventory.json")[0]
+        captured={r["id"]:r for r in validate_source_inventory(inventory)}
+        observed=load(folder/"source/shadow-economic-report.json")[0]
+        fresh={o["id"] for o in observed["slot_observations"] if o["freshness"]["within_slot_lag_budget"]}
+        bindings.append(dict(evidence_folder=name,native_audit_sha256=state["native_audit_sha256"],
+            source_read_proof_sha256=state["source_read_proof_sha256"],
+            source_artifacts_sha256=digest(json.dumps(state["source_artifacts"],sort_keys=True).encode())))
+        for row in observed["pricing_rows"]:
+            if row["id"] not in fresh or row["hops"] not in (4,5,6):continue
+            key=name+":"+row["id"]
+            originals[key]=(name,captured[row["id"]],row)
+            value=deepcopy(row);value["id"]=key;rows.append(value)
+    selection=select_nonpositive_coverage_controls(rows)
+    chosen=[]
+    for item in selection["selected"]:
+        name,original,row=originals[item["id"]]
+        sample=next(s for s in row["size_plan"]["samples"] if s["amount"]==item["amount"])
+        selected={k:original[k] for k in ("id","hops","start_mint","source_slot","manifest_sha256","fixture_sha256")}
+        selected.update(control="watch-nonpositive-"+str(original["hops"]),amount=sample["amount"],
+            output=sample["output"],gross=sample["gross"],estimated_net=sample["estimated_net"],
+            nonpositive=True,net_profit_verified=False,**SAFE)
+        if item.get("campaign_native_pricing_policy") is not None:
+            selected["campaign_native_pricing_policy"]=item["campaign_native_pricing_policy"]
+        chosen.append(dict(evidence_folder=name,selected=selected))
+    return dict(policy=WATCH_CONTROL_POLICY,bindings=bindings,controls=chosen,
+        eligible_counts_by_hops=selection["eligible_counts_by_hops"],
+        missing_hop_counts=selection["missing_hop_counts"],cross_mint_net_ranked=False,
+        excluded_from_positive_economic_inventory=True,net_profit_verified=False,**SAFE)
+
+
+def _watch_control_binding(root,choice):
+    from arb.m5_economic_campaign import _fixture,validate_source_inventory
+    from arb.m5_source_indicative_route_chain import campaign_contextual_economic_model
+    selected=choice["selected"];folder=Path(root)/choice["evidence_folder"]
+    inventory=load(folder/"source/economic-source-inventory.json")[0]
+    original=next(r for r in validate_source_inventory(inventory) if r["id"]==selected["id"])
+    fixture=_fixture(folder/"source",original)
+    model=campaign_contextual_economic_model(fixture,amount_in=selected["amount"],
+        native_pricing_policy=selected.get("campaign_native_pricing_policy"))
+    if (model.get("status")!="PRIMARY_SOURCE_ECONOMIC_MODEL_ONLY"
+            or model.get("output_base_units")!=selected["output"]
+            or model.get("gross_delta")!=selected["gross"]
+            or model.get("estimated_net_delta")!=selected["estimated_net"]
+            or selected.get("nonpositive") is not True or selected["estimated_net"]>0):
+        raise ValueError("nonpositive watch control does not reproduce its native source model")
+    return fixture,original,selected,model
+
+
+def _watch_control_prior_packets(root):
+    seen=set()
+    for path in sorted((Path(root)/"handoff-results").glob("*.json")):
+        proof=audit_handoff_result(root,Path(root)/"handoffs"/path.name)
+        for field in ("packet_signatures","rejected_packet_signatures","rejected_prefix_packet_signatures"):
+            values=set(proof.get(field,[]))
+            if seen&values:raise ValueError("duplicate prior handoff control packet")
+            seen.update(values)
+    return seen
+
+
+def _audit_watch_control(root,choice,record,seen,containers):
+    from arb.continuous_source_scanner import shadow_native_scope
+    from arb.m5_economic_campaign import reconcile_archived_dlmm_receipt
+    from arb.m5_offline_candidate_fork import POLICY as FORK_POLICY
+    from arb.dlmm_offline_clock import contextual_replay_target
+    name=record.get("attempt_folder","")
+    if (any(record.get(k) is not False for k in SAFE) or not isinstance(name,str)
+            or re.fullmatch(r"attempt-[0-9a-f]{32}",name) is None):
+        raise ValueError("invalid watch control attempt path")
+    folder=Path(root)/"nonpositive-controls"/choice["selected"]["control"]/name
+    if record.get("artifacts")!=artifacts(folder):raise ValueError("watch control artifacts changed")
+    with shadow_native_scope(VALIDATED_NATIVE_POLICY):
+        fixture,original,selected,model=_watch_control_binding(root,choice)
+        row=load(folder/"control-result.json")[0]
+        if (row.get("selected")!=selected or row.get("control")!=selected["control"]
+                or load(folder/"source-model.json")[0]!=model
+                or any(row.get(k) is not False for k in (*SAFE,"net_profit_verified","independent_svm_replay"))
+                or row.get("excluded_from_primary_inventory") is not True
+                or row.get("excluded_from_positive_economic_inventory") is not True):
+            raise ValueError("watch control source model or safety binding differs")
+        claim=record.get("isolated_signing_fork",{})
+        if not isinstance(claim,dict):raise ValueError("invalid watch control fork claim")
+        cid=claim.get("container_id");clock=claim.get("initial_clock",{})
+        if not isinstance(clock,dict):raise ValueError("invalid watch control initial Clock")
+        if (claim.get("policy")!=FORK_POLICY or claim.get("candidate_id")!=original["id"]
+                or any(claim.get(k) is not False for k in (*SAFE,"source_rpc_configured","independent_svm_replay"))
+                or not isinstance(cid,str) or re.fullmatch(r"[0-9a-f]{64}",cid) is None or cid in containers
+                or type(clock.get("slot")) is not int or clock["slot"]<0
+                or type(clock.get("unix_timestamp")) is not int or clock["unix_timestamp"]<0
+                or clock["slot"]>contextual_replay_target(fixture)["clock"]["slot"]):
+            raise ValueError("watch control offline fork identity or Clock differs")
+        containers.add(cid)
+        receipt=folder/"signed-receipt.json"
+        if row["receipt_sha256"] is None:
+            if receipt.exists() or row["status"]!="SIGNED_PREPARATION_BLOCKED" or row["new_packets"]!=[]:
+                raise ValueError("watch control preparation failure differs")
+        else:
+            packet,receipt_hash=load(receipt)
+            if receipt_hash!=row["receipt_sha256"]:raise ValueError("watch control receipt changed")
+            rebuilt=reconcile_archived_dlmm_receipt(fixture,original,selected,model,packet,seen)
+            if any(row.get(k)!=v for k,v in rebuilt.items()):
+                raise ValueError("watch control signed audit differs")
+        packets=set(row["new_packets"])
+        if len(packets)!=len(row["new_packets"]) or seen&packets:
+            raise ValueError("duplicate watch control packet")
+        seen.update(packets)
+    return row
+
+
+def audit_watch_controls(directory):
+    root=Path(directory);controls=root/"nonpositive-controls"
+    plan,plan_hash=load(controls/"plan.json")
+    if plan!=watch_control_plan(root):raise ValueError("watch control selection changed")
+    seen=_watch_control_prior_packets(root);prior=set(seen);containers=set();rows=[]
+    for choice in plan["controls"]:
+        record=load(controls/(choice["selected"]["control"]+".json"))[0]
+        if record.get("plan_sha256")!=plan_hash:raise ValueError("watch control plan binding changed")
+        rows.append(_audit_watch_control(root,choice,record,seen,containers))
+    return dict(policy=WATCH_CONTROL_POLICY,controls=len(rows),
+        signed_receipts=sum(r["receipt_sha256"] is not None for r in rows),
+        independently_accepted=sum(r["status"]=="INDEPENDENT_SIGNED_ROLLBACK_ACCEPTED" for r in rows),
+        exact_native_terminal_matches=sum(r.get("source_terminal_matches") is True for r in rows),
+        exact_native_leg_matches=sum(r.get("source_terminal_matches") is True and
+            r.get("comparison",{}).get("all_execution_leg_outputs_match") is True for r in rows),
+        rows=rows,distinct_new_packets=len(seen-prior),packet_signatures=sorted(seen-prior),
+        excluded_from_positive_economic_inventory=True,net_profit_verified=False,**SAFE)
+
+
+def simulate_watch_controls(rpc,directory):
+    """Explicit offline rehearsal of nonpositive routes, separate from handoffs."""
+    from arb.m5_offline_candidate_fork import require_offline_environment,fresh_candidate_fork
+    from arb.m5_economic_campaign import run_bound_native_control
+    from arb.continuous_source_scanner import shadow_native_scope
+    from arb.pumpswap_local_simulation import local_rpc_only
+    local_rpc_only(rpc);require_offline_environment()
+    root=Path(directory);controls=root/"nonpositive-controls";controls.mkdir(exist_ok=True)
+    with operation(controls):
+        plan=watch_control_plan(root)
+        if (controls/"plan.json").exists():
+            if load(controls/"plan.json")[0]!=plan:raise ValueError("watch control inputs changed")
+        else:save(controls/"plan.json",plan)
+        plan_hash=load(controls/"plan.json")[1]
+        seen=_watch_control_prior_packets(root);containers=set()
+        for choice in plan["controls"]:
+            selected=choice["selected"];path=controls/(selected["control"]+".json")
+            if path.exists():
+                record=load(path)[0]
+                if record.get("plan_sha256")!=plan_hash:raise ValueError("watch control plan binding changed")
+                _audit_watch_control(root,choice,record,seen,containers)
+                continue
+            attempt="attempt-"+uuid.uuid4().hex
+            parent=controls/selected["control"];parent.mkdir(exist_ok=True)
+            with shadow_native_scope(VALIDATED_NATIVE_POLICY):
+                fixture,original,selected,model=_watch_control_binding(root,choice)
+                with fresh_candidate_fork(rpc,original["id"],parent/"fork-logs") as fork:
+                    run_bound_native_control(rpc,fixture,original,selected,model,seen,parent/attempt,
+                        control=selected["control"])
+            record=dict(plan_sha256=plan_hash,attempt_folder=attempt,
+                isolated_signing_fork=fork,artifacts=artifacts(parent/attempt),**SAFE)
+            _audit_watch_control(root,choice,record,seen,containers)
+            save(path,record)
+        result=audit_watch_controls(root)
+        save(controls/"independent-audit.json",result)
+        return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-series", "audit-simulation", "report", "simulate",
-        "watch","audit-watch","simulate-handoffs"))
+        "watch","audit-watch","simulate-handoffs","simulate-watch-controls","audit-watch-controls"))
     parser.add_argument("--directory", required=True)
     parser.add_argument("--rpc", default="http://127.0.0.1:8899")
     parser.add_argument("--readiness", help="seven-venue discovery hint artifact for fresh reauthentication")
@@ -781,6 +964,10 @@ def main():
     elif args.command=="simulate-handoffs":
         result=simulate_handoffs(args.rpc,args.directory,
             pricing_seconds=args.pricing_seconds,signing_seconds=args.signing_seconds)
+    elif args.command=="simulate-watch-controls":
+        result=simulate_watch_controls(args.rpc,args.directory)
+    elif args.command=="audit-watch-controls":
+        result=audit_watch_controls(args.directory)
     elif args.command in ("capture", "refresh"):
         if args.readiness is None:
             parser.error("capture requires --readiness")

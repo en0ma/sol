@@ -82,6 +82,12 @@ jobs:
           artifact-ids: 17283375237
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/costed-epochs
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 50497947269
+          artifact-ids: 17312819860
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/batch-source
       - name: Check regression and retained native evidence
         env:
           M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
@@ -93,11 +99,12 @@ jobs:
           M5_COSTED_BOUND: ${{ runner.temp }}/costed-bound
           M5_COSTED_REPLACEMENT: ${{ runner.temp }}/costed-replacement
           M5_COSTED_EPOCHS: ${{ runner.temp }}/costed-epochs
+          M5_BATCH_SOURCE: ${{ runner.temp }}/batch-source
         run: |
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
-          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py test_m5_costed_watchlist.py test_m5_costed_watch.py test_rpc_source_scope.py; do
+          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py test_m5_costed_watchlist.py test_m5_costed_watch.py 'test_rpc*.py' test_m5_preflight_batch_capture.py test_m5_watch_controls.py; do
             python3 -m unittest discover -s tests -p "$pattern" -v
           done
       - name: Build and independently reopen unique costed watchlist
@@ -131,6 +138,7 @@ jobs:
       SOLANA_RPC_PACING_FILE: /tmp/m5-epoch-pacing
       M5_REPLAY_PAGE_SOURCE: ${{ contains(github.ref_name, '-coverage-audit-') || inputs.replay_page_source }}
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -204,11 +212,19 @@ jobs:
           else:raise RuntimeError("source fork unavailable")
           PY
           if test "$M5_COSTED_WATCH" = "true"; then
+            watch_epochs=6
+            watch_invocations=1
+            if test "$M5_BATCHED_REFRESH" = "true"; then
+              watch_epochs=8
+              watch_invocations=2
+            fi
+            for (( invocation=0; invocation<watch_invocations; invocation++ )); do
             python3 -m arb.m5_refresh_epoch watch --directory "$RUNNER_TEMP/epochs" \
               --catalog "$RUNNER_TEMP/watch-inputs/costed-watchlist.json" \
               --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
               --historical-readiness "$RUNNER_TEMP/watch-historical/latest/full-authenticated-pool-inventory.json" \
-              --max-epochs 6 --capture-limit 1
+              --max-epochs "$watch_epochs" --capture-limit 1
+            done
             python3 -m arb.m5_refresh_epoch audit-watch --directory "$RUNNER_TEMP/epochs"
           else
             for rotation in 2 4; do
@@ -250,6 +266,7 @@ jobs:
       SURFPOOL_DATASOURCE_RPC_URL: ""
       SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -272,11 +289,15 @@ jobs:
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_refresh_epoch import audit,simulate,simulate_handoffs,audit_watch,save
+          from arb.m5_refresh_epoch import audit,simulate,simulate_handoffs,audit_watch,save,simulate_watch_controls
           root=Path(os.environ["RUNNER_TEMP"])/"epochs"
           if os.environ["M5_COSTED_WATCH"]=="true":
               result=simulate_handoffs("http://127.0.0.1:8899",root)
               save(root/"handoff-consumption.json",result)
+              if os.environ["M5_BATCHED_REFRESH"]=="true":
+                  controls=simulate_watch_controls("http://127.0.0.1:8899",root)
+                  print(json.dumps({k:controls[k] for k in ("controls","signed_receipts","independently_accepted",
+                      "exact_native_terminal_matches","exact_native_leg_matches","distinct_new_packets")}))
               audit_watch(root)
               print(json.dumps(result))
               raise SystemExit(0)
@@ -298,6 +319,7 @@ jobs:
     env:
       REPLAY_PAGE_SOURCE: ${{ inputs.replay_page_source }}
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -319,18 +341,41 @@ jobs:
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_refresh_epoch import audit,audit_simulation,audit_series,report,save,audit_watch,load
+          from arb.m5_refresh_epoch import audit,audit_simulation,audit_series,report,save,audit_watch,load,audit_watch_controls
           root=Path(os.environ["RUNNER_TEMP"])/"epochs"
           if os.environ["M5_COSTED_WATCH"]=="true":
               result=audit_watch(root)
+              batched=os.environ["M5_BATCHED_REFRESH"]=="true"
+              expected=16 if batched else 6
               if (result["historical_start_variants"]!=2572 or result["historical_unique_cycles"]!=2450
-                  or result["audited_epochs"]!=6 or result["distinct_attempted_variants"]!=6
-                  or result["unattempted_watchlist_variants"]!=2566 or result["totals"]["source_captured"]<1
+                  or result["audited_epochs"]!=expected or result["distinct_attempted_variants"]!=expected
+                  or result["unattempted_watchlist_variants"]!=2572-expected or result["totals"]["source_captured"]<1
                   or result["unconsumed_handoff_epochs"]!=0):
                   raise RuntimeError("bounded costed watch coverage or handoff acceptance differs")
               consumed=load(root/"handoff-consumption.json")[0]
-              save(root/"refresh-independent.json",{"watch":result,"handoff_consumption":consumed,
-                  "source_evidence_origin":{"run_id":int(os.environ["GITHUB_RUN_ID"])}})
+              independent={"watch":result,"handoff_consumption":consumed,
+                  "source_evidence_origin":{"run_id":int(os.environ["GITHUB_RUN_ID"])}}
+              if batched:
+                  if (result["preliminary_requests_reused"]<1 or result["preliminary_network_reads"]<1
+                      or load(root/"watch-state.json")[0]["invocations"]!=2):
+                      raise RuntimeError("batched upstream reads or restart coverage absent")
+                  controls=audit_watch_controls(root)
+                  if (controls["controls"]!=3 or controls["independently_accepted"]<1
+                      or controls["exact_native_leg_matches"]<1):
+                      raise RuntimeError("nonpositive signed controls lack independently accepted native parity")
+                  independent["nonpositive_controls"]=controls
+              save(root/"refresh-independent.json",independent)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+                  summary.write("### Costed watch evidence\n\n")
+                  summary.write("| Metric | Actual |\n|---|---:|\n")
+                  for key in ("historical_unique_cycles","historical_start_variants","distinct_attempted_variants",
+                      "distinct_captured_variants","unattempted_watchlist_variants","preliminary_requests_reused"):
+                      summary.write(f"| {key} | {result[key]} |\n")
+                  for key,value in result["totals"].items():summary.write(f"| {key} | {value} |\n")
+                  if batched:
+                      for key in ("controls","signed_receipts","independently_accepted","exact_native_leg_matches"):
+                          summary.write(f"| separate_nonpositive_{key} | {controls[key]} |\n")
+                  summary.write("\nSimulation only. Negative routes remain in the catalog; full-population coverage is incomplete.\n")
               print(json.dumps({k:result[k] for k in ("audited_epochs","distinct_attempted_variants",
                   "distinct_captured_variants","unattempted_watchlist_variants","latest_costed_model_variants")}))
               raise SystemExit(0)

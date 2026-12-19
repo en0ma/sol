@@ -46,7 +46,7 @@ class CostedWatchLoopTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
 
     @contextmanager
-    def read_scope(self,rpc):
+    def read_scope(self,rpc,**options):
         self.read_proof=dict(policy=SOURCE_READ_POLICY,methods={},context_slots=[],slot_observations=[],
             local_account_cache_used=False,cryptographic_source_attestation=False)
         yield self.read_proof

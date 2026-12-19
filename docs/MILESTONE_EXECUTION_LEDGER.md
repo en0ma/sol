@@ -1,5 +1,53 @@
 # Milestone execution ledger — build on completed engines
 
+## Batched preliminary reads and nonpositive signed watch controls — 2026-12-19
+
+Current source baseline `6c78404` passed all four jobs in run 50497947269.
+Downloaded source 17312819860, isolated 17314340237 and independent 17314240526:
+six distinct 3–6-hop captures at slots 483433014–483433493, 64 complete native /
+64 costed samples, zero positives, handoffs or signing, 2,566 variants unattempted.
+The source and provenance bytes match across source/isolated artifacts. This is
+a bounded result, not a full-population pass. The previous section's pending
+result is superseded by this evidence and PR #1's recorded outcome.
+
+Already wired: seven venue authenticators/adapters, circular catalog scheduling,
+fresh final contextual capture, native economics, positive isolated handoffs.
+Missing: efficient preliminary companion reads and real signed controls when a
+scan has zero positives. Widest gap remains full-population update latency.
+
+Implemented route-local preliminary batching through the existing RPC transport.
+Fresh native-decoded pool headers and public companion references are fetched
+in <=100-key groups. Existing venue authenticators can read ordered subsets of
+one complete upstream response. Commitments, data slicing and minimum context
+requirements are preserved; unrelated response banks are never stitched. Native
+directional PDA discovery still fetches unknown dependencies normally. All
+preliminary responses are discarded before the final route/fee/Clock read.
+ProgramData still uses fresh full bytes. No pool state or historical fees cross
+an epoch. Reuse records are source-hash-bound and independently validated.
+
+The watch source enables this path; legacy capture remains unchanged. Sixteen
+canonical catalog variants are attempted in two eight-epoch process invocations
+to test cursor restart. This prefix includes all seven venues by topology; actual
+capture/native success must be measured independently. Source request-reuse counts
+and remaining work are reported, not converted into unmeasured speedup claims.
+
+Reused the existing nonpositive 4/5/6-hop coverage selector, native model binder,
+generic compiler, signed simulation, contextual Clock replay and CPI/SPL/rollback
+auditor. Each selected control gets its own explicitly offline disposable fork.
+Receipts bind the exact source, plan, amount and artifact hashes; retries reopen
+completed evidence and retain interrupted attempts. Independent audit checks
+receipt contents, fork identities and current-run packet collisions. Controls
+are excluded from positive economic counts and costed-cycle growth.
+
+Local retained native models reproduce for all selected 4/5/6-hop controls. The
+215 focused tests pass, including real retained pool decoders and source pricing;
+transport faults and control lifecycle tests are mocked and claim no signing.
+New exact-SHA source/signed/independent evidence is pending. The workflow requires
+at least one real independently accepted control with exact native leg parity,
+without inventing acceptance for blocked controls. Whole-population shared final
+snapshots, full sweeps and 171-cycle fee recovery remain open. All action/broadcast/
+live flags stay false; this batch remains below the three-milestone 3x1000 scope.
+
 ## Recurrent costed watchlist and read-only source refresh — 2026-12-19
 
 Baseline `0d65d19` passed regression in run 50494078693 (185 tests); fresh,

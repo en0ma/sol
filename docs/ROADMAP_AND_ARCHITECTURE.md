@@ -1,5 +1,38 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Preliminary account batching and separate offline watch controls — 2026-12-19
+
+Watch capture now batches fresh pool headers and native-decoded public companion
+references before existing venue authentication. A route-local preliminary scope
+serves only ordered subsets of a single upstream response with compatible base64,
+confirmed and minimum-slot options. Nulls and response context remain intact.
+Unknown accounts use ordinary upstream reads. No stale fork cache is a fallback.
+Separate responses are never assembled into one claimed contextual response.
+
+The preliminary scope closes before the full route, fee and Clock capture.
+ProgramData is fetched in full as before. Thus this optimizes account selection
+and companion authentication, not final state coherence or venue arithmetic.
+The source proof records network reads/reuse and independently validates their
+response partitions. Cross-route/epoch final-state sharing remains unimplemented.
+Compare actual method counts and durations, not an assumed percentage speedup.
+
+Nonpositive 4/5/6-hop native-costed routes can be selected as separate signed
+research controls using the existing campaign selector. They are never positive
+handoffs and cannot inflate the costed catalog. `simulate-watch-controls` requires
+an explicitly offline environment and blank upstream, uses a fresh disposable
+fork per control, and delegates compilation/simulation/rollback to existing code.
+`audit-watch-controls` rederives selection and native amounts, reopens receipts,
+checks packet/fork uniqueness and verifies retry acknowledgements. Controls may
+be blocked; only actual independent receipts establish acceptance/parity.
+
+The validation prefix is sixteen canonical catalog variants in two invocations,
+covering all seven venues by topology before source reads. The full 2,572-variant
+catalog remains admitted and negative observations remain eligible. If sixteen
+variants are attempted, 2,556 remain unattempted. Real capture/quote coverage,
+signed CPI/SPL/rollback results and exact native parity remain pending artifacts.
+This is an integrated increment; full-population throughput, shared final-state
+refresh and genuinely new costed cycles from fee recovery remain open.
+
 ## Recurrent costed watch operation — 2026-12-19
 
 The existing epoch engine now exposes a bounded or operator-stopped `watch`
