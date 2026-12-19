@@ -12,6 +12,29 @@ VENUES = frozenset(("orca", "raydium_cpmm", "raydium_clmm", "raydium_amm_v4",
 SAFE = {"actionable": False, "broadcast": False, "live_execution_approved": False}
 LEGACY_DIVERSITY_POLICY = "DIRECT_EXTERNAL_TWO_LEG_DIVERSITY_V1"
 TERMINAL_DIVERSITY_POLICY = "TERMINAL_ENTRY_DIRECTION_DIVERSITY_V2"
+TERMINAL_PAGE_POLICY = "TERMINAL_DIRECTION_REPRESENTATIVE_PAGES_V1"
+
+
+def terminal_page_size(plan):
+    """Validate bounded page coverage without claiming all path combinations."""
+    keys=("candidate_count","candidate_sample_limit","candidate_terminal_direction_count",
+          "terminal_page_requested","terminal_page_index","terminal_page_count",
+          "terminal_schedule_path_count","terminal_page_start","terminal_page_stop")
+    if any(type(plan.get(k)) is not int or plan[k]<0 for k in keys):
+        raise ValueError("invalid terminal page metadata")
+    limit=plan["candidate_sample_limit"]
+    schedule=max(plan["candidate_terminal_direction_count"],min(limit,plan["candidate_count"]))
+    if not 1<=limit<=16 or plan["candidate_terminal_direction_count"]>plan["candidate_count"]:
+        raise ValueError("invalid terminal page size")
+    count=max(1,(schedule+limit-1)//limit)
+    index=plan["terminal_page_requested"]%count
+    start=index*limit
+    stop=min(start+limit,schedule)
+    if (plan["terminal_schedule_path_count"]!=schedule or plan["terminal_page_count"]!=count
+            or plan["terminal_page_index"]!=index or plan["terminal_page_start"]!=start
+            or plan["terminal_page_stop"]!=stop):
+        raise ValueError("terminal page coverage differs")
+    return stop-start
 
 
 class FeeConversionIndex:
@@ -40,13 +63,17 @@ class FeeConversionIndex:
         self._wsol_hubs = tuple(sorted(b for a, b in self._pairs if a == WSOL))
         self.pool_count = len(identities)
 
-    def candidates(self, start_mint, route_legs, *, limit=3, diverse=False, terminal_diverse=False):
+    def candidates(self, start_mint, route_legs, *, limit=3, diverse=False, terminal_diverse=False,
+                   terminal_page=None):
         """Rank a bounded sample, retaining full direct/two-hop candidate counts."""
         if (not isinstance(start_mint, str) or not start_mint
                 or type(limit) is not int or not 1 <= limit <= 16
                 or not isinstance(route_legs, list) or type(diverse) is not bool
                 or type(terminal_diverse) is not bool or (terminal_diverse and not diverse)):
             raise ValueError("invalid fee conversion candidate request")
+        if terminal_page is not None and (type(terminal_page) is not int
+                or terminal_page < 0 or not terminal_diverse):
+            raise ValueError("fee terminal page requires explicit terminal diversity")
         reused = set()
         for leg in route_legs:
             if not isinstance(leg, dict):
@@ -75,7 +102,7 @@ class FeeConversionIndex:
             if old is None or rank(path)<rank(old):
                 index[key]=path
 
-        def select_diverse(best):
+        def select_diverse(best,length):
             # The representatives cover each reachable terminal and entry
             # direction without materializing the complete Cartesian product.
             options=set(best)|set(terminal_best.values())|set(entry_best.values())
@@ -87,7 +114,7 @@ class FeeConversionIndex:
             venues={best[0][-1][0]}
             hubs={best[0][0][3]}
             used_pools={e[1] for e in best[0]}
-            while len(selected)<limit and options:
+            while len(selected)<length and options:
                 def diversity_rank(path):
                     return (int(path[-1] in endings),int(path[0] in entries),
                         int(path[-1][0] in venues),int(path[0][3] in hubs),
@@ -160,7 +187,7 @@ class FeeConversionIndex:
                             external=path
         best=nsmallest(limit,scan(),key=rank)
         if terminal_diverse:
-            best=select_diverse(best)
+            best=select_diverse(best,max(limit,len(terminal_best)) if terminal_page is not None else limit)
         elif diverse and best:
             selected=[best[0]]
             for candidate in (external,two_leg,*best):
@@ -170,13 +197,23 @@ class FeeConversionIndex:
                     selected.append(candidate)
             best=sorted(selected,key=rank)
         count = counts["direct"] + counts["two_leg"]
+        page_metadata={}
+        if terminal_page is not None:
+            schedule_count=len(best)
+            page_count=max(1,(schedule_count+limit-1)//limit)
+            page=terminal_page%page_count
+            start=page*limit
+            best=best[start:start+limit]
+            page_metadata={"terminal_page_requested":terminal_page,"terminal_page_index":page,
+                "terminal_page_count":page_count,"terminal_schedule_path_count":schedule_count,
+                "terminal_page_start":start,"terminal_page_stop":start+len(best)}
         return {"status": "FEE_CONVERSION_TOPOLOGY_ONLY", "start_mint": start_mint,
                 "source_inventory_pool_count": self.pool_count,
                 "direct_candidate_count": counts["direct"],
                 "two_leg_candidate_count": counts["two_leg"],
                 "candidate_count": count, "candidate_sample_limit": limit,
                 "candidate_sample_truncated": count > len(best),
-                **({"sample_policy":TERMINAL_DIVERSITY_POLICY,
+                **({"sample_policy":TERMINAL_PAGE_POLICY if terminal_page is not None else TERMINAL_DIVERSITY_POLICY,
                     "candidate_terminal_direction_count":len(terminal_best),
                     "candidate_entry_direction_count":len(entry_best),
                     "sample_terminal_direction_count":len({p[-1] for p in best}),
@@ -188,4 +225,5 @@ class FeeConversionIndex:
                            "reused_route_directions": sum(edge in reused for edge in path)}
                           for path in best],
                 "source_context_captured": False, "conversion_quoted": False,
-                "net_profit_verified": False, **SAFE}
+                "net_profit_verified": False, **page_metadata, **SAFE}
+
