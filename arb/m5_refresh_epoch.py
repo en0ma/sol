@@ -86,6 +86,12 @@ def evidence(root, state):
     if readiness_hash != state["readiness_sha256"]:
         raise ValueError("epoch discovery hints changed")
     report, _ = load(Path(root) / "source/shadow-economic-report.json")
+    if "targets_sha256" in state:
+        targets,targets_hash=load(Path(root)/"targets.json")
+        if targets_hash!=state["targets_sha256"] or report.get("refresh_targets")!=targets:
+            raise ValueError("epoch selected targets changed")
+    elif report.get("refresh_targets") is not None:
+        raise ValueError("epoch targets lack input binding")
     config = state["config"]
     if (report.get("native_quote_policy") != VALIDATED_NATIVE_POLICY
             or report.get("fee_portfolio_batch_offset") != config["fee_batch_offset"]
@@ -100,7 +106,9 @@ def evidence(root, state):
 
 def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
             pricing_seconds=120, max_slot_lag=16, max_age_seconds=60,
-            route_offset=0, fee_batch_offset=0):
+            route_offset=0, fee_batch_offset=0,target_routes=None):
+    from arb.m5_economic_campaign import refresh_target_manifest
+    targets=refresh_target_manifest(target_routes) if target_routes is not None else None
     config = dict(capture_limit=capture_limit, capture_seconds=capture_seconds,
                   pricing_seconds=pricing_seconds, max_slot_lag=max_slot_lag,
                   max_age_seconds=max_age_seconds, route_offset=route_offset,
@@ -114,12 +122,16 @@ def capture(rpc, directory, readiness, *, capture_limit=3, capture_seconds=120,
                      net_profit_verified=False, **SAFE)
         save(root / "epoch.json", state)
         save(root / "readiness.json", readiness)
+        if targets is not None:
+            save(root/"targets.json",targets)
+            state["targets_sha256"]=load(root/"targets.json")[1]
         try:
             result = shadow_economic_scan(rpc, readiness, root / "source",
                 capture_limit=capture_limit, capture_seconds=capture_seconds,
                 pricing_seconds=pricing_seconds, max_slot_lag=max_slot_lag,
                 target_unique_starts=1, rotation_offset=route_offset,
-                native_quote_policy=VALIDATED_NATIVE_POLICY, fee_batch_offset=fee_batch_offset)
+                native_quote_policy=VALIDATED_NATIVE_POLICY, fee_batch_offset=fee_batch_offset,
+                **({"refresh_targets":targets} if targets is not None else {}))
             state.update(status="CAPTURED", completed_unix=int(time.time()),
                          readiness_sha256=load(root / "readiness.json")[1],
                          source_artifacts=artifacts(root / "source"),
@@ -169,6 +181,94 @@ def audit_simulation(directory):
     return rebuilt
 
 
+def audit_series(directory):
+    """Recompute epochs and account for actual fee paths captured at each slot."""
+    from arb.m5_economic_campaign import _fixture,identity,validate_source_inventory
+    from arb.m5_fee_path_portfolio import verify_portfolio
+    root=Path(directory)
+    with operation(root):
+        session,_=load(root/"session.json")
+        if session.get("policy")!=POLICY or any(session.get(k) is not False for k in SAFE):
+            raise ValueError("invalid refresh session")
+        epochs=[(folder,load(folder/"epoch.json")[0]) for folder in root.glob("epoch-*")
+                if folder.is_dir()]
+        order=session.get("epoch_folders")
+        if (not isinstance(order,list) or any(not isinstance(name,str) for name in order)
+                or len(order)!=len(set(order))):
+            raise ValueError("refresh session epoch order is missing or ambiguous")
+        known={folder.name for folder,state in epochs if state["status"]!="CAPTURE_FAILED"}
+        if known!=set(order):
+            raise ValueError("refresh session omitted or added a completed epoch")
+        positions={name:i for i,name in enumerate(order)}
+        epochs.sort(key=lambda item:positions.get(item[0].name,-1))
+        observations=[];failures=[];last_slots={};fee_paths={};target_ids={}
+        target_plan=None
+        for folder,state in epochs:
+            if state.get("policy")!=POLICY or any(state.get(k) is not False for k in SAFE):
+                raise ValueError("unsafe refresh series epoch")
+            if state["status"]=="CAPTURE_FAILED":
+                failures.append({"epoch_id":state["epoch_id"],"error_class":state["error_class"],**SAFE})
+                continue
+            audit(folder)
+            summary=report(folder)
+            source,_=load(folder/"source/economic-source-inventory.json")
+            selected=source.get("refresh_targets")
+            if selected is None:
+                raise ValueError("targeted refresh series requires an explicit route set")
+            if target_plan is None:
+                target_plan=selected
+                target_ids={identity(r["legs"]):rid for r,rid in zip(
+                    selected["candidate_routes"],selected["source_candidate_ids"])}
+            elif target_plan!=selected:
+                raise ValueError("refresh series target manifest changed")
+            captured=validate_source_inventory(source)
+            path_count=0
+            for row in captured:
+                key=identity(row["legs"])
+                slot=row["source_slot"]
+                if key in last_slots and slot<=last_slots[key]:
+                    raise ValueError("repeated target capture did not advance its source slot")
+                last_slots[key]=slot
+                fixture=_fixture(folder/"source",row)
+                paths=fee_paths.setdefault(key,set())
+                portfolio=fixture.get("fee_conversion_portfolio")
+                if portfolio is not None:
+                    envelopes=verify_portfolio(fixture,portfolio,
+                        candidate_plan=row["fee_conversion_path_candidates"])
+                    for envelope in envelopes:
+                        fee=envelope["fixture"]
+                        path=tuple(zip(fee["route_venues"],fee["route_pool_addresses"],
+                                       fee["route_mints"][:-1],fee["route_mints"][1:]))
+                        paths.add(path)
+                    path_count+=len(envelopes)
+            observations.append({"epoch_id":state["epoch_id"],"evidence_folder":folder.name,
+                "fee_batch_offset":state["config"]["fee_batch_offset"],
+                "capture_attempts":source["candidate_count"]-source["unattempted_candidates"],
+                "source_captured":len(captured),"captured_fee_paths":path_count,
+                "source_slots":[r["source_slot"] for r in captured],
+                "costed_candidates":summary["costed_candidates"],
+                "complete_model_samples":summary["complete_model_samples"],
+                "costed_model_samples":summary["costed_model_samples"],
+                "positive_model_count":summary["positive_model_count"],**SAFE})
+        if not observations:
+            raise ValueError("no independently audited target refresh epochs")
+        if session.get("latest_epoch")!=observations[-1]["evidence_folder"]:
+            raise ValueError("refresh session latest pointer differs from audited series")
+        if digest(json.dumps(target_plan,sort_keys=True).encode())!=session.get("target_selection_sha256"):
+            raise ValueError("refresh session target selection differs from audited epochs")
+        totals={k:sum(r[k] for r in observations) for k in (
+            "capture_attempts","source_captured","captured_fee_paths",
+            "complete_model_samples","costed_model_samples","positive_model_count")}
+        result={"policy":POLICY,"status":"TARGET_REFRESH_SERIES_INDEPENDENTLY_RECHECKED",
+            "audited_epochs":len(observations),"failed_epochs":failures,"epochs":observations,
+            "targets":[{"source_candidate_id":rid,"last_source_slot":last_slots.get(key),
+                "distinct_captured_fee_paths":len(fee_paths.get(key,set())),**SAFE}
+                for key,rid in target_ids.items()],"totals":totals,
+            "net_profit_verified":False,**SAFE}
+        save(root/"refresh-series-audit.json",result)
+    return result
+
+
 def report(directory, *, current_slot=None, now_unix=None):
     root = Path(directory)
     state, _ = load(root / "epoch.json")
@@ -205,6 +305,7 @@ def report(directory, *, current_slot=None, now_unix=None):
         fee_batch_offset=state["config"]["fee_batch_offset"],
         next_route_offset=state["next_route_offset"],
         next_fee_batch_offset=state["next_fee_batch_offset"],
+        target_candidate_ids=observed.get("refresh_targets",{}).get("source_candidate_ids",[]),
         signed_attempts=state.get("signed_attempts", 0),
         independently_accepted=state.get("independently_accepted", 0),
         **{k: observed[k] for k in fields}, net_profit_verified=False, **SAFE)
@@ -262,6 +363,12 @@ def refresh(rpc, directory, readiness, **options):
         if session.get("policy") != POLICY or any(session.get(k) is not False for k in SAFE):
             raise ValueError("invalid refresh session")
         options = dict(options)
+        from arb.m5_economic_campaign import refresh_target_manifest
+        targets=options.get("target_routes")
+        target_key=(digest(json.dumps(refresh_target_manifest(targets),sort_keys=True).encode())
+                    if targets is not None else None)
+        if session_path.exists() and session.get("target_selection_sha256")!=target_key:
+            raise ValueError("refresh target set changed; use a new session directory")
         options.setdefault("route_offset", session["route_offset"])
         options.setdefault("fee_batch_offset", session["fee_batch_offset"])
         folder = "epoch-" + uuid.uuid4().hex
@@ -272,7 +379,9 @@ def refresh(rpc, directory, readiness, **options):
             # evidence and does not make an already attempted route disappear.
             session.update(route_offset=captured["next_route_offset"],
                            fee_batch_offset=captured["next_fee_batch_offset"],
+                           target_selection_sha256=target_key,
                            latest_epoch=folder)
+            session.setdefault("epoch_folders",[]).append(folder)
             save(session_path, session)
             audit(root / folder)
             result = report(root / folder)
@@ -287,10 +396,13 @@ def refresh(rpc, directory, readiness, **options):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-simulation", "report", "simulate"))
+    parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-series", "audit-simulation", "report", "simulate"))
     parser.add_argument("--directory", required=True)
     parser.add_argument("--rpc", default="http://127.0.0.1:8899")
     parser.add_argument("--readiness", help="seven-venue discovery hint artifact for fresh reauthentication")
+    parser.add_argument("--targets",help="source inventory or explicit route list to refresh")
+    parser.add_argument("--candidate-id",action="append",dest="candidate_ids",
+                        help="original candidate ID from --targets; repeat to select multiple routes")
     parser.add_argument("--capture-limit", type=int, default=3)
     parser.add_argument("--capture-seconds", type=int, default=120)
     parser.add_argument("--pricing-seconds", type=int, default=120)
@@ -307,12 +419,28 @@ def main():
         runner = capture if args.command == "capture" else refresh
         offsets = {k: v for k, v in (("route_offset", args.route_offset),
                     ("fee_batch_offset", args.fee_batch_offset)) if v is not None}
+        if args.candidate_ids and args.targets is None:
+            parser.error("--candidate-id requires --targets")
+        if args.targets is not None:
+            supplied=load(args.targets)[0]
+            routes=supplied.get("candidate_routes") if isinstance(supplied,dict) else supplied
+            if not isinstance(routes,list):
+                parser.error("--targets must contain a candidate_routes list or a route list")
+            if args.candidate_ids:
+                by_id={r["id"]:r for r in routes}
+                if len(set(args.candidate_ids))!=len(args.candidate_ids) or any(
+                        rid not in by_id for rid in args.candidate_ids):
+                    parser.error("--candidate-id must select unique IDs present in --targets")
+                routes=[by_id[rid] for rid in args.candidate_ids]
+            offsets["target_routes"]=routes
         result = runner(args.rpc, args.directory, load(args.readiness)[0],
             capture_limit=args.capture_limit, capture_seconds=args.capture_seconds,
             pricing_seconds=args.pricing_seconds, max_slot_lag=args.max_slot_lag,
             max_age_seconds=args.max_age_seconds, **offsets)
     elif args.command == "audit":
         result = audit(args.directory)
+    elif args.command == "audit-series":
+        result = audit_series(args.directory)
     elif args.command == "audit-simulation":
         result = audit_simulation(args.directory)
     elif args.command == "simulate":

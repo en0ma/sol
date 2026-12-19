@@ -150,17 +150,18 @@ def shadow_freshness(source_slot,before,after,max_slot_lag):
 
 def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
                          pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset=None,
-                         native_quote_policy=None,fee_batch_offset=None):
+                         native_quote_policy=None,fee_batch_offset=None,refresh_targets=None):
     with shadow_native_scope(native_quote_policy):
         return _shadow_economic_scan(rpc,readiness,directory,capture_limit=capture_limit,
             capture_seconds=capture_seconds,pricing_seconds=pricing_seconds,max_slot_lag=max_slot_lag,
             target_unique_starts=target_unique_starts,rotation_offset=rotation_offset,
-            native_quote_policy=native_quote_policy,fee_batch_offset=fee_batch_offset)
+            native_quote_policy=native_quote_policy,fee_batch_offset=fee_batch_offset,
+            refresh_targets=refresh_targets)
 
 
 def _shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
                          pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset,
-                         native_quote_policy,fee_batch_offset):
+                         native_quote_policy,fee_batch_offset,refresh_targets):
     """Capture fresh 2–6-hop source fixtures then price on original bytes.
 
     This process never invokes the isolated signer or simulation methods.
@@ -216,6 +217,7 @@ def _shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_second
                 observations[-1:],after,max_slot_lag),"net_profit_verified":False,**SAFE})
     source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
         capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset,
+        **({"refresh_targets":refresh_targets} if refresh_targets is not None else {}),
         **({"fee_path_portfolio":True,"fee_terminal_diversity":True,
             "fee_portfolio_batch_offset":fee_batch_offset} if fee_batch_offset is not None else {}))
     raw=(root/"economic-source-inventory.json").read_bytes()
@@ -254,6 +256,8 @@ def _shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_second
         report["native_quote_policy"]=native_quote_policy
     if fee_batch_offset is not None:
         report["fee_portfolio_batch_offset"]=fee_batch_offset
+    if refresh_targets is not None:
+        report["refresh_targets"]=source["refresh_targets"]
     _write(root/"shadow-economic-report.json",report)
     return report
 
@@ -310,6 +314,8 @@ def _audit_shadow_scan(directory):
     report=json.loads((root/"shadow-economic-report.json").read_bytes())
     if source.get("fee_portfolio_batch_offset")!=report.get("fee_portfolio_batch_offset"):
         raise ValueError("shadow fee batch rotation differs")
+    if source.get("refresh_targets")!=report.get("refresh_targets"):
+        raise ValueError("shadow selected target manifest differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,[])
     journal=verify_capture_journal(root,source)
