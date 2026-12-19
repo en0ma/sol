@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -108,6 +109,17 @@ def scan_once(rpc,registry,*,candidate_budget=200,target_unique_starts=200,
 
 SHADOW_POLICY_V1="SOURCE_CAPTURE_NATIVE_ECONOMIC_SHADOW_V1"
 SHADOW_POLICY="SOURCE_CAPTURE_INLINE_NATIVE_ECONOMIC_SHADOW_V2"
+VALIDATED_NATIVE_POLICY="SIGNED_VALIDATED_NATIVE_AND_SIZING_SHADOW_V1"
+
+
+@contextmanager
+def shadow_native_scope(policy=None):
+    if policy not in (None, VALIDATED_NATIVE_POLICY):
+        raise ValueError("unknown shadow native policy")
+    from arb.meteora_dlmm_bin_quote import sdk_zero_output_step_scope
+    from arb.whirlpool_ticks import sparse_zero_range_scope
+    with sdk_zero_output_step_scope(policy is not None), sparse_zero_range_scope(policy is not None):
+        yield
 
 
 def validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag):
@@ -137,7 +149,18 @@ def shadow_freshness(source_slot,before,after,max_slot_lag):
 
 
 def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
-                         pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset=None):
+                         pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset=None,
+                         native_quote_policy=None,fee_batch_offset=None):
+    with shadow_native_scope(native_quote_policy):
+        return _shadow_economic_scan(rpc,readiness,directory,capture_limit=capture_limit,
+            capture_seconds=capture_seconds,pricing_seconds=pricing_seconds,max_slot_lag=max_slot_lag,
+            target_unique_starts=target_unique_starts,rotation_offset=rotation_offset,
+            native_quote_policy=native_quote_policy,fee_batch_offset=fee_batch_offset)
+
+
+def _shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds,
+                         pricing_seconds,max_slot_lag,target_unique_starts,rotation_offset,
+                         native_quote_policy,fee_batch_offset):
     """Capture fresh 2–6-hop source fixtures then price on original bytes.
 
     This process never invokes the isolated signer or simulation methods.
@@ -148,7 +171,7 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
     import hashlib
     from arb.m5_economic_campaign import (prepare,validate_source_inventory,
         validate_candidate_manifest,verify_capture_journal,_fixture,price_captured_route,
-        pricing_coverage,rank_positive,_write)
+        pricing_coverage,rank_positive,_write,UNPRICED_RECOVERY_POLICY)
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     local_rpc_only(rpc)
     validate_shadow_limits(capture_seconds,pricing_seconds,max_slot_lag)
@@ -170,7 +193,9 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
         fixture=_fixture(root,original)
         before=observed_source_slot(rpc)
         priced=price_captured_route(fixture,original,optimize_positive=False,
-            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False,
+            **({"capacity_refinement":UNPRICED_RECOVERY_POLICY}
+                if native_quote_policy is not None else {}))
         priority=shadow_priority_sensitivity(fixture,priced)
         after=observed_source_slot(rpc)
         proof=shadow_freshness(original["source_slot"],before,after,max_slot_lag)
@@ -190,7 +215,9 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
             "within_slot_budget_positive_models":shadow_current_candidates(local_rank,
                 observations[-1:],after,max_slot_lag),"net_profit_verified":False,**SAFE})
     source=prepare(rpc,root,readiness,[],seconds=capture_seconds,workers=1,
-        capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset)
+        capture_limit=capture_limit,on_captured=price_now,shadow_rotation_offset=rotation_offset,
+        **({"fee_path_portfolio":True,"fee_terminal_diversity":True,
+            "fee_portfolio_batch_offset":fee_batch_offset} if fee_batch_offset is not None else {}))
     raw=(root/"economic-source-inventory.json").read_bytes()
     if json.loads(raw)!=source:
         raise ValueError("shadow retained source inventory differs")
@@ -223,6 +250,10 @@ def shadow_economic_scan(rpc,readiness,directory,*,capture_limit,capture_seconds
             for o in observations),"inline_pricing":True,
         "priority_cost_included":False,"net_profit_verified":False,"signed_attempts":0,
         "elapsed_seconds":round(time.monotonic()-start,6),**coverage,**SAFE}
+    if native_quote_policy is not None:
+        report["native_quote_policy"]=native_quote_policy
+    if fee_batch_offset is not None:
+        report["fee_portfolio_batch_offset"]=fee_batch_offset
     _write(root/"shadow-economic-report.json",report)
     return report
 
@@ -258,6 +289,12 @@ def shadow_current_candidates(ranked,observations,final_slot,max_slot_lag):
 
 
 def audit_shadow_scan(directory):
+    report=json.loads((Path(directory)/"shadow-economic-report.json").read_bytes())
+    with shadow_native_scope(report.get("native_quote_policy")):
+        return _audit_shadow_scan(directory)
+
+
+def _audit_shadow_scan(directory):
     """Independently reopen retained source bytes and rederive pricing/ranking.
 
     Slot observations are recorded local RPC responses, not authenticated
@@ -265,12 +302,14 @@ def audit_shadow_scan(directory):
     """
     import hashlib,math
     from arb.m5_economic_campaign import (validate_source_inventory,validate_candidate_manifest,
-        verify_capture_journal,_fixture,price_captured_route,pricing_coverage,rank_positive)
+        verify_capture_journal,_fixture,price_captured_route,pricing_coverage,rank_positive,UNPRICED_RECOVERY_POLICY)
     from arb.m5_source_indicative_route_chain import FRESH_PUMP_FLAT_NATIVE_POLICY
     root=Path(directory)
     raw=(root/"economic-source-inventory.json").read_bytes()
     source=json.loads(raw)
     report=json.loads((root/"shadow-economic-report.json").read_bytes())
+    if source.get("fee_portfolio_batch_offset")!=report.get("fee_portfolio_batch_offset"):
+        raise ValueError("shadow fee batch rotation differs")
     captured=validate_source_inventory(source)
     validate_candidate_manifest(source,[])
     journal=verify_capture_journal(root,source)
@@ -311,7 +350,9 @@ def audit_shadow_scan(directory):
                 or observation["freshness"].get("source_slot")!=original["source_slot"]):
             raise ValueError("shadow timing observation identity differs")
         rebuilt=price_captured_route(fixture,original,optimize_positive=False,
-            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False)
+            native_pricing_policy=FRESH_PUMP_FLAT_NATIVE_POLICY,fee_acquisition=False,
+            **({"capacity_refinement":UNPRICED_RECOVERY_POLICY}
+                if report.get("native_quote_policy") is not None else {}))
         if rebuilt!=rows[i]:
             raise ValueError("shadow native grid differs on independent recomputation")
         if report["policy"]==SHADOW_POLICY and (
@@ -587,3 +628,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
