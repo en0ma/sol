@@ -1163,6 +1163,37 @@ def candidate_manifest(rows):
 
 
 SHADOW_ROTATION_POLICY="CANONICAL_DIVERSE_CAPTURE_CIRCULAR_WINDOW_V1"
+REFRESH_TARGET_POLICY="PINNED_REFRESH_ROUTE_SELECTION_V1"
+
+
+def refresh_target_manifest(routes):
+    """Retain caller-selected route identities for repeated fresh reauthentication."""
+    canonical,checksum=candidate_manifest(routes)
+    if not 1<=len(canonical)<=200:
+        raise ValueError("refresh target workload must contain 1..200 routes")
+    source_ids=[r.get("id") for r in routes]
+    if (any(not isinstance(rid,str) or not rid.startswith("EC-")
+            or not rid[3:].isdigit() for rid in source_ids)
+            or len(set(source_ids))!=len(source_ids)):
+        raise ValueError("unique original candidate IDs required for refresh targets")
+    return {"policy":REFRESH_TARGET_POLICY,"source_candidate_ids":source_ids,
+            "candidate_routes":canonical,"candidate_inventory_sha256":checksum,**SAFE}
+
+
+def validate_refresh_targets(plan):
+    if (not isinstance(plan,dict) or plan.get("policy")!=REFRESH_TARGET_POLICY
+            or any(plan.get(k) is not False for k in SAFE)):
+        raise ValueError("invalid refresh target manifest")
+    rows,checksum=candidate_manifest(plan.get("candidate_routes"))
+    original_ids=plan.get("source_candidate_ids")
+    if (not 1<=len(rows)<=200 or rows!=plan["candidate_routes"]
+            or checksum!=plan.get("candidate_inventory_sha256")
+            or not isinstance(original_ids,list) or len(original_ids)!=len(rows)
+            or any(not isinstance(rid,str) or not rid.startswith("EC-")
+                or not rid[3:].isdigit() for rid in original_ids)
+            or len(set(original_ids))!=len(original_ids)):
+        raise ValueError("refresh target manifest identity differs")
+    return rows
 
 
 def rotate_shadow_candidates(routes,offset):
@@ -1183,6 +1214,15 @@ def validate_candidate_manifest(source, primary_rows=None):
             or source.get("candidate_count")!=len(canonical)):
         raise ValueError("economic candidate inventory digest or identity mismatch")
     search=source.get("search",{})
+    if "refresh_targets" in source or search.get("capture_order")==REFRESH_TARGET_POLICY:
+        selected=validate_refresh_targets(source.get("refresh_targets"))
+        rotation=search.get("shadow_capture_rotation",{})
+        expected,proof=rotate_shadow_candidates(selected,rotation.get("requested_offset"))
+        expected,_=candidate_manifest(expected)
+        if (canonical!=expected or rotation!=proof
+                or search.get("capture_order")!=REFRESH_TARGET_POLICY
+                or "continuation_window" in source):
+            raise ValueError("refresh target rotation differs from selected routes")
     if "continuation_window" in source:
         from arb.m5_economic_continuation import validate_window_manifest,CONTINUATION_ORDER
         validate_window_manifest(source["continuation_window"],canonical)
@@ -1266,7 +1306,7 @@ def pricing_coverage(captured,rows):
 def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
             capture_limit=None,on_captured=None,shadow_rotation_offset=None,continuation_window=None,
             shared_direction_preflight=False,extended_dlmm_capture=False,fee_path_portfolio=False,
-            fee_terminal_diversity=False,fee_portfolio_batch_offset=None):
+            fee_terminal_diversity=False,fee_portfolio_batch_offset=None,refresh_targets=None):
     from arb.m5_connectivity_discovery import topology
     from arb.m5_fee_conversion_paths import FeeConversionIndex
     from arb.m5_four_to_six_source_capture import capture, capture_with_context_refresh
@@ -1300,6 +1340,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     if shadow_rotation_offset is not None and (type(shadow_rotation_offset) is not int
             or shadow_rotation_offset<0 or primary_rows or capture_limit is None or on_captured is None):
         raise ValueError("invalid independent shadow rotation request")
+    if refresh_targets is not None and (continuation_window is not None
+            or shadow_rotation_offset is None or workers!=1):
+        raise ValueError("refresh targets require explicit sequential shadow capture")
     if workers>1:
         import os,math
         # Do not permit concurrent reads to bypass the shared RPC limiter.
@@ -1325,7 +1368,14 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
     _,_,lengths = topology(pools)
     root = Path(directory); root.mkdir(parents=True,exist_ok=True)
     start = time.monotonic(); deadline = start+seconds
-    if continuation_window is None:
+    if refresh_targets is not None:
+        from arb.m5_economic_continuation import validate_route_pool_topology
+        selected=validate_refresh_targets(refresh_targets)
+        routes=validate_route_pool_topology(selected,pools,primary_rows)
+        search_report={"capture_order":REFRESH_TARGET_POLICY,"candidate_pool_count_limit":None,
+            "primary_routes_excluded":len(primary_rows),"search_time_exhausted":False,
+            "per_length":{str(h):{"routes":sum(r["hops"]==h for r in routes)} for h in range(2,7)},**SAFE}
+    elif continuation_window is None:
         routes, search_report = candidate_routes(pools,primary_rows,search=cycles,
             anchors=sorted(lengths),deadline=start+seconds/4,diversify_capture=True)
     else:
@@ -1346,6 +1396,9 @@ def prepare(rpc, directory, readiness, primary_rows, *, seconds=720,workers=1,
         "candidate_routes":candidate_rows,"candidate_inventory_sha256":candidate_checksum,
         "excluded_from_primary_inventory":True,"routes":[], **SAFE}
     report["capture_workers"]=workers
+    if refresh_targets is not None:
+        from copy import deepcopy
+        report["refresh_targets"]=deepcopy(refresh_targets)
     if fee_path_portfolio:
         from arb.m5_fee_path_portfolio import POLICY
         graph["fee_path_portfolio"]=True

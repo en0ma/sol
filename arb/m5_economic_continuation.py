@@ -123,6 +123,13 @@ def validate_window_manifest(window,canonical):
 def validate_window_pool_topology(window,pools,primary_rows):
     rows=window["candidate_routes"]
     validate_window_manifest(window,rows)
+    return validate_route_pool_topology(rows,pools,primary_rows)
+
+
+def validate_route_pool_topology(rows,pools,primary_rows):
+    canonical,_=candidate_manifest(rows)
+    if rows!=canonical:
+        raise ValueError("economic route manifest is not canonical")
     lookup={}
     for pool in pools:
         key=(pool["venue"],pool["address"])
@@ -506,3 +513,4 @@ def rebuild_terminal_queue_coverage(base_path,report_path,audit_path,primary_row
         "next_unattempted_candidate_id":None if complete else "EC-%05d"%progress["next_candidate_offset"],
         "cycle_search_exhaustive":False,"same_bank_or_continuous_profitability_verified":False,
         "independent_svm_replay":False,"net_profit_verified":False,**SAFE}
+
