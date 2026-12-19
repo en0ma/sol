@@ -241,6 +241,9 @@ def audit_series(directory):
             elif target_plan!=selected:
                 raise ValueError("refresh series target manifest changed")
             captured=validate_source_inventory(source)
+            for row in source["routes"]:
+                planned=row.get("fee_conversion_path_candidates",{}).get("paths",[])
+                scheduled.setdefault(identity(row["legs"]),set()).update(identity(p["legs"]) for p in planned)
             path_count=0
             for row in captured:
                 key=identity(row["legs"])

@@ -128,6 +128,32 @@ class RefreshTargetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"did not advance"):
                     epoch.audit_series(root)
 
+    def test_failed_route_capture_leaves_planned_fee_paths_unattempted(self):
+        selected=refresh_target_manifest(targets())
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);folder=root/"epoch-0";(folder/"source").mkdir(parents=True)
+            row={**selected["candidate_routes"][0],"status":"CAPTURE_BLOCKED",
+                "fee_conversion_path_candidates":{"paths":[{"legs":[{
+                    "venue":"orca","pool":"fee","input":"WSOL","output":"A"}]}]}}
+            epoch.save(folder/"source/economic-source-inventory.json",dict(
+                refresh_targets=selected,routes=[row],candidate_count=3,unattempted_candidates=2))
+            epoch.save(folder/"epoch.json",dict(policy=epoch.POLICY,status="AUDITED",
+                epoch_id="0",config={"fee_batch_offset":0},**SAFE))
+            epoch.save(root/"session.json",dict(policy=epoch.POLICY,latest_epoch="epoch-0",
+                epoch_folders=["epoch-0"],target_selection_sha256=epoch.digest(
+                    json.dumps(selected,sort_keys=True).encode()),**SAFE))
+            summary=dict(costed_candidates=0,complete_model_samples=0,costed_model_samples=0,positive_model_count=0)
+            with patch.object(epoch,"audit"),patch.object(epoch,"report",return_value=summary),patch(
+                    "arb.m5_economic_campaign.validate_source_inventory",return_value=[]),patch(
+                    "arb.m5_economic_campaign._fixture") as fixture:
+                result=epoch.audit_series(root)
+                target=result["targets"][0]
+                self.assertEqual(target["sampled_fee_paths"],1)
+                self.assertEqual(target["distinct_captured_fee_paths"],0)
+                self.assertEqual(target["unattempted_fee_paths"],1)
+                self.assertEqual(target["fee_capture_coverage_status"],"PARTIAL_SAMPLED_SOURCE_CAPTURE")
+                fixture.assert_not_called()
+
 
 if __name__=="__main__":
     unittest.main()
