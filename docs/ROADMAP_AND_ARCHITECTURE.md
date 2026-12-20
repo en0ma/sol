@@ -1,5 +1,44 @@
 # Sol — Agreed architecture, acceptance criteria and milestone roadmap
 
+## Freshness window and genuine costed-cycle admission — 2026-12-20
+
+Slow full executable capture now precedes preliminary account selection and the
+final route/fee/Clock read. Final state cannot regress behind the observed slots
+of preceding upstream reads. Full program bytes remain freshly fetched; neither
+program-slot consensus attestation nor code/state same-bank identity is claimed.
+Existing native decoders and amount-aware quote arithmetic are reused unchanged.
+
+Preliminary cofetching now includes each pool header with its decoded companion
+set, preserving the synchronized account response required by venue-owned vault
+authentication. Discovery headers are invalidated before those bundles load.
+Groups preserve complete reference sets within 100 accounts. Unsupported oversized
+sets use ordinary venue reads; there is no new discovered-pool ceiling. Final
+route state is still one new contextual response, never a stitched cache result.
+
+`m5_refresh_epoch refresh --read-upstream` applies the existing restricted HTTPS
+read scope and native scanner to an explicit target queue. The 177 native recovery
+variants remain uncosted admission targets. `m5_costed_watchlist extend` and
+`audit-extension` independently reopen their epochs, validate source bindings and
+integer fee/net arithmetic, and publish a topology-deduplicated expanded catalog.
+Failed/unknown current costs cannot borrow historical estimates. Cyclic starting
+rotations can add variants without adding cycles. Negative costed results remain
+eligible. The standing session's immutable original catalog is not overwritten;
+the expanded artifact is input to a subsequent watch session.
+
+Recovery simulation reuses the existing isolated epoch runner. Independent audit
+requires every captured recovery source to be repriced and checks packet uniqueness
+against watch positives and separate 4/5/6-hop nonpositive controls. Source quotes,
+offline positive selection and accepted signed receipts remain distinct counts.
+An expanded catalog is historical capability, never a current execution quote.
+
+Acceptance run: sixteen canonical costed variants over two invocations plus eight
+native recovery variants, with unchanged slot/age limits and independent source,
+catalog and signed checks. Zero genuine growth is a valid observed outcome; queue
+construction or an attempted refresh must not inflate route counts. The remaining
+2,556 costed variants and 169 native recovery variants are explicitly unattempted
+by this bounded run. Whole-population final-state sharing, steady operation and
+fresh profitable-candidate acceptance remain open. Simulation only.
+
 ## Preliminary account batching and separate offline watch controls — 2026-12-19
 
 Watch capture now batches fresh pool headers and native-decoded public companion

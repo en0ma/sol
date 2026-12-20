@@ -1,5 +1,55 @@
 # Milestone execution ledger — build on completed engines
 
+## Fresh state after executable capture and audited cost recovery — 2026-12-20
+
+Restored the pruned checkout from GitHub at `b98c6ba` and retained source,
+signed receipts and pinned SDK artifacts. All four jobs passed in run
+50500371599: 16/16 routes, 59 route pools across seven venues, 157 complete /
+costed samples, zero positives, and three independently accepted nonpositive
+4/5/6-hop controls with exact per-leg native parity and rollback (six packets).
+Source 17314423949 and isolated 17314957590 remain the baseline evidence.
+Fourteen routes met the quote-time budget; the last two had 18/20-slot lag.
+
+Audit: discovery hints, native adapters, canonical route targets, fresh final
+contextual capture and isolated signed acceptance are connected. Repeated full
+ProgramData downloads occurred after the pool snapshot; preliminary bundles also
+omitted the pool header required by the venue's synchronized vault verifier.
+The widest operational gap remains whole-population refresh throughput. Native
+fee-recovery targets existed but lacked a fresh capture/promotion path.
+
+Implemented full executable capture before both preliminary selection and final
+state reads. The final contextual request carries a minimum slot from earlier
+upstream reads and rejects a regressing response even if the provider ignores
+that option. Pool/header/companion groups now keep complete native reference sets
+together within 100 keys; superseded discovery headers cannot satisfy later
+authentication. PumpSwap uses existing GlobalConfig/fee-account address helpers.
+Oversized preliminary reference sets fall back to ordinary native reads. No
+protocol formula, source coherence guard, quote-age limit or permission changed.
+
+The existing refresh CLI now supports explicit read-only upstream capture outside
+watch mode, enabling the 177-variant recovery queue without another scanner.
+Catalog extension validates that queue, independently requotes every recovery
+epoch through the existing native audit and admits only exact integer costed
+samples. Unknown costs and failed quotes add nothing. Topology IDs deduplicate
+repeat evidence and starting rotations; new variants and cycles are separate.
+The original live-session input remains immutable; expansion is a new catalog.
+
+The integration workflow retains the sixteen-route costed prefix and adds eight
+recovery variants (169 unattempted). Each recovery epoch is repriced/simulated on
+the existing explicitly offline path; an aggregate audit rejects packet collisions
+with watch handoffs and separate nonpositive controls. Independent catalog/receipt
+reconstruction is required before publishing the expanded catalog. No growth,
+freshness improvement or new signing acceptance is claimed before those artifacts.
+
+Local focused checks passed 270 tests using retained sources, including actual
+seven-venue companion authenticators. Full discovery ran 2,491 tests and found
+the same seven failures/two errors as the unmodified parent (2,475 tests); these
+legacy fixture/API expectations are not new regressions and the full suite is
+not green. New ordering, queue-growth and lifecycle fault tests use mocks where
+stated; they are not source or execution acceptance. Exact-SHA evidence pending.
+The 3x1000 scope and full M5 remain incomplete; no source code is padded to meet
+the line target. All action/broadcast/live-approval flags remain false.
+
 ## Batched preliminary reads and nonpositive signed watch controls — 2026-12-19
 
 Current source baseline `6c78404` passed all four jobs in run 50497947269.

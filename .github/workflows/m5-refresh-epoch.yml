@@ -88,7 +88,14 @@ jobs:
           artifact-ids: 17312819860
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/batch-source
+      - uses: actions/download-artifact@v5
+        with:
+          run-id: 50500371599
+          artifact-ids: 17314423949
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/freshness-source
       - name: Check regression and retained native evidence
+        # Freshness and cofetch regressions use the genuine seven-venue prefix.
         env:
           M5_REFRESH_SOURCE: ${{ runner.temp }}/retained-source
           M5_REFRESH_BOUND: ${{ runner.temp }}/bound
@@ -100,11 +107,12 @@ jobs:
           M5_COSTED_REPLACEMENT: ${{ runner.temp }}/costed-replacement
           M5_COSTED_EPOCHS: ${{ runner.temp }}/costed-epochs
           M5_BATCH_SOURCE: ${{ runner.temp }}/batch-source
+          M5_FRESHNESS_SOURCE: ${{ runner.temp }}/freshness-source
         run: |
           mkdir -p tools/meteora_damm_v2_reference/target/release
           install -m 0755 "$RUNNER_TEMP/sdk/sol-meteora-damm-v2-official-reference" tools/meteora_damm_v2_reference/target/release/
           sha256sum -c "$RUNNER_TEMP/sdk/binary.sha256"
-          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py test_m5_costed_watchlist.py test_m5_costed_watch.py 'test_rpc*.py' test_m5_preflight_batch_capture.py test_m5_watch_controls.py; do
+          for pattern in 'test_m5_fee*.py' 'test_m5_economic*.py' 'test_m5_four_to_six*.py' test_continuous_source_scanner.py test_m5_refresh_epoch.py test_m5_refresh_targets.py test_m5_refresh_retained.py test_m5_costed_watchlist.py test_m5_costed_watch.py 'test_rpc*.py' test_m5_preflight_batch_capture.py test_m5_watch_controls.py test_m5_capture_read_order.py test_m5_cost_recovery_extension.py test_m5_recovery_execution.py test_m5_directional_source_capture.py test_m5_directional_cache_provenance.py; do
             python3 -m unittest discover -s tests -p "$pattern" -v
           done
       - name: Build and independently reopen unique costed watchlist
@@ -138,7 +146,8 @@ jobs:
       SOLANA_RPC_PACING_FILE: /tmp/m5-epoch-pacing
       M5_REPLAY_PAGE_SOURCE: ${{ contains(github.ref_name, '-coverage-audit-') || inputs.replay_page_source }}
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
-      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') || contains(github.ref_name, '-costed-loop-freshness-') }}
+      M5_COST_RECOVERY: ${{ contains(github.ref_name, '-costed-loop-freshness-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -226,6 +235,23 @@ jobs:
               --max-epochs "$watch_epochs" --capture-limit 1
             done
             python3 -m arb.m5_refresh_epoch audit-watch --directory "$RUNNER_TEMP/epochs"
+            if test "$M5_COST_RECOVERY" = "true"; then
+              cp "$RUNNER_TEMP/watch-inputs/cost-recovery-targets.json" "$RUNNER_TEMP/epochs/recovery-targets.json"
+              for iteration in 0 1 2 3 4 5 6 7; do
+                python3 -m arb.m5_refresh_epoch refresh --read-upstream \
+                  --directory "$RUNNER_TEMP/epochs/recovery" \
+                  --readiness "$RUNNER_TEMP/epochs/watch-readiness.json" \
+                  --targets "$RUNNER_TEMP/epochs/recovery-targets.json" --capture-limit 1
+              done
+              for command in extend audit-extension; do
+                python3 -m arb.m5_costed_watchlist "$command" \
+                  --base-catalog "$RUNNER_TEMP/epochs/watchlist.json" \
+                  --recovery-targets "$RUNNER_TEMP/epochs/recovery-targets.json" \
+                  --recovery-directory "$RUNNER_TEMP/epochs/recovery" \
+                  --output "$RUNNER_TEMP/epochs/expanded-costed-watchlist.json" \
+                  --extension-report "$RUNNER_TEMP/epochs/cost-recovery-extension.json"
+              done
+            fi
           else
             for rotation in 2 4; do
             for iteration in 0 1 2; do
@@ -266,7 +292,8 @@ jobs:
       SURFPOOL_DATASOURCE_RPC_URL: ""
       SURFPOOL_DOCKER_IMAGE: "surfpool/surfpool@sha256:502e38cca6f334773987d4d1ccc37979cc951710745629d2c46d03804ac69872"
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
-      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') || contains(github.ref_name, '-costed-loop-freshness-') }}
+      M5_COST_RECOVERY: ${{ contains(github.ref_name, '-costed-loop-freshness-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -289,7 +316,8 @@ jobs:
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_refresh_epoch import audit,simulate,simulate_handoffs,audit_watch,save,simulate_watch_controls
+          from arb.m5_refresh_epoch import (audit,simulate,simulate_handoffs,audit_watch,save,simulate_watch_controls,
+              audit_recovery_simulations,_watch_control_prior_packets,load)
           root=Path(os.environ["RUNNER_TEMP"])/"epochs"
           if os.environ["M5_COSTED_WATCH"]=="true":
               result=simulate_handoffs("http://127.0.0.1:8899",root)
@@ -298,6 +326,12 @@ jobs:
                   controls=simulate_watch_controls("http://127.0.0.1:8899",root)
                   print(json.dumps({k:controls[k] for k in ("controls","signed_receipts","independently_accepted",
                       "exact_native_terminal_matches","exact_native_leg_matches","distinct_new_packets")}))
+              if os.environ["M5_COST_RECOVERY"]=="true":
+                  recovery=root/"recovery"
+                  for name in load(recovery/"session.json")[0]["epoch_folders"]:
+                      simulate("http://127.0.0.1:8899",recovery/name,pricing_seconds=600,signing_seconds=600)
+                  prior=_watch_control_prior_packets(root)|set(controls["packet_signatures"])
+                  save(root/"recovery-execution-audit.json",audit_recovery_simulations(recovery,prior_packets=prior))
               audit_watch(root)
               print(json.dumps(result))
               raise SystemExit(0)
@@ -319,7 +353,8 @@ jobs:
     env:
       REPLAY_PAGE_SOURCE: ${{ inputs.replay_page_source }}
       M5_COSTED_WATCH: ${{ contains(github.ref_name, '-costed-loop-') }}
-      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') }}
+      M5_BATCHED_REFRESH: ${{ contains(github.ref_name, '-costed-loop-shared-') || contains(github.ref_name, '-costed-loop-freshness-') }}
+      M5_COST_RECOVERY: ${{ contains(github.ref_name, '-costed-loop-freshness-') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -341,7 +376,8 @@ jobs:
           python3 - <<'PY'
           import os,json
           from pathlib import Path
-          from arb.m5_refresh_epoch import audit,audit_simulation,audit_series,report,save,audit_watch,load,audit_watch_controls
+          from arb.m5_refresh_epoch import (audit,audit_simulation,audit_series,report,save,audit_watch,load,
+              audit_watch_controls,audit_recovery_simulations,_watch_control_prior_packets)
           root=Path(os.environ["RUNNER_TEMP"])/"epochs"
           if os.environ["M5_COSTED_WATCH"]=="true":
               result=audit_watch(root)
@@ -364,6 +400,24 @@ jobs:
                       or controls["exact_native_leg_matches"]<1):
                       raise RuntimeError("nonpositive signed controls lack independently accepted native parity")
                   independent["nonpositive_controls"]=controls
+              if os.environ["M5_COST_RECOVERY"]=="true":
+                  from arb.m5_costed_watchlist import extend_catalog,summary as catalog_summary
+                  catalog,growth=extend_catalog(load(root/"watchlist.json")[0],
+                      load(root/"recovery-targets.json")[0],root/"recovery")
+                  if (catalog!=load(root/"expanded-costed-watchlist.json")[0]
+                      or growth!=load(root/"cost-recovery-extension.json")[0]
+                      or growth["attempted_start_variants"]!=8 or growth["unattempted_start_variants"]!=169):
+                      raise RuntimeError("cost recovery coverage or growth does not reproduce")
+                  prior=_watch_control_prior_packets(root)|set(controls["packet_signatures"])
+                  execution=audit_recovery_simulations(root/"recovery",prior_packets=prior)
+                  if execution!=load(root/"recovery-execution-audit.json")[0]:
+                      raise RuntimeError("cost recovery signed audit differs")
+                  quote_fresh=sum(load(root/name/"source/shadow-economic-report.json")[0][
+                      "within_slot_budget_at_quote_count"] for name in load(root/"session.json")[0]["epoch_folders"])
+                  if quote_fresh!=result["totals"]["source_captured"]:
+                      raise RuntimeError("captured watch states aged outside the quote-time budget")
+                  independent["cost_recovery"]={"extension":growth,"execution":execution,
+                      "catalog":catalog_summary(catalog),"watch_quote_fresh_routes":quote_fresh}
               save(root/"refresh-independent.json",independent)
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
                   summary.write("### Costed watch evidence\n\n")
@@ -375,6 +429,11 @@ jobs:
                   if batched:
                       for key in ("controls","signed_receipts","independently_accepted","exact_native_leg_matches"):
                           summary.write(f"| separate_nonpositive_{key} | {controls[key]} |\n")
+                  if "cost_recovery" in independent:
+                      for key in ("attempted_start_variants","unattempted_start_variants",
+                          "added_start_variants","added_unique_cycles"):
+                          summary.write(f"| cost_recovery_{key} | {growth[key]} |\n")
+                      summary.write(f"| watch_quote_fresh_routes | {quote_fresh} |\n")
                   summary.write("\nSimulation only. Negative routes remain in the catalog; full-population coverage is incomplete.\n")
               print(json.dumps({k:result[k] for k in ("audited_epochs","distinct_attempted_variants",
                   "distinct_captured_variants","unattempted_watchlist_variants","latest_costed_model_variants")}))
@@ -419,4 +478,13 @@ jobs:
         with:
           name: refresh-epoch-independent
           path: ${{ runner.temp }}/epochs/refresh-independent.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: env.M5_COST_RECOVERY == 'true'
+        with:
+          name: expanded-costed-route-watchlist
+          path: |
+            ${{ runner.temp }}/epochs/expanded-costed-watchlist.json
+            ${{ runner.temp }}/epochs/cost-recovery-extension.json
+            ${{ runner.temp }}/epochs/recovery-execution-audit.json
           if-no-files-found: error

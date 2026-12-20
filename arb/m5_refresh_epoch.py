@@ -914,6 +914,36 @@ def simulate_watch_controls(rpc,directory):
         return result
 
 
+def audit_recovery_simulations(directory,*,prior_packets=()):
+    """Check every recovery epoch's isolated outcome without promoting its profit."""
+    root=Path(directory)
+    series=audit_series(root)
+    session=load(root/"session.json")[0]
+    seen=set(prior_packets);prior=set(seen);epochs=[]
+    for name in session["epoch_folders"]:
+        state=load(root/name/"epoch.json")[0]
+        if not state.get("source_read_proof_sha256"):
+            raise ValueError("recovery execution lacks direct upstream source binding")
+        native=evidence(root/name,state)
+        proof=audit_simulation(root/name)
+        if proof["captured_fixtures_rechecked"]!=native["source_captured"]:
+            raise ValueError("recovery offline pricing omits captured source")
+        for field in ("packet_signatures","rejected_packet_signatures","rejected_prefix_packet_signatures"):
+            values=proof.get(field,[])
+            if (not isinstance(values,list) or len(set(values))!=len(values)
+                    or any(not isinstance(v,str) or not v for v in values) or set(values)&seen):
+                raise ValueError("recovery packet partition repeats another signed attempt")
+            seen.update(values)
+        epochs.append(dict(evidence_folder=name,signed_attempts=proof["signed_attempts"],
+            independently_accepted=proof["independently_accepted"],**SAFE))
+    return dict(policy="COST_RECOVERY_ISOLATED_EPOCH_AUDIT_V1",epochs=epochs,
+        audited_epochs=len(epochs),source_totals=series["totals"],
+        signed_attempts=sum(e["signed_attempts"] for e in epochs),
+        independently_accepted=sum(e["independently_accepted"] for e in epochs),
+        distinct_new_packets=len(seen-prior),packet_signatures=sorted(seen-prior),
+        current_cost_verified=False,net_profit_verified=False,**SAFE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("capture", "refresh", "audit", "audit-series", "audit-simulation", "report", "simulate",
@@ -941,7 +971,11 @@ def main():
     parser.add_argument("--fee-terminal-page", type=int,help="bounded page of terminal-diverse fee paths")
     parser.add_argument("--fee-entry-rotation", type=int,help="rotate WSOL entries within each terminal page hub")
     parser.add_argument("--current-slot", type=int)
+    parser.add_argument("--read-upstream",action="store_true",
+        help="capture/refresh reads the configured HTTPS upstream with preliminary batching")
     args = parser.parse_args()
+    if args.read_upstream and args.command not in ("capture","refresh"):
+        parser.error("--read-upstream applies only to capture or refresh")
     if args.command=="watch":
         if not args.catalog or not args.readiness:
             parser.error("watch requires --catalog and --readiness")
@@ -983,6 +1017,9 @@ def main():
             if isinstance(supplied,dict) and supplied.get("policy")=="UNIQUE_DIRECTED_CYCLE_COSTED_WATCHLIST_V1":
                 from arb.m5_costed_watchlist import validate
                 validate(supplied)
+            if isinstance(supplied,dict) and supplied.get("policy")=="UNCOSTED_NATIVE_CYCLE_RECOVERY_TARGETS_V1":
+                from arb.m5_costed_watchlist import validate_recovery
+                validate_recovery(supplied)
             routes=supplied.get("candidate_routes") if isinstance(supplied,dict) else supplied
             if not isinstance(routes,list):
                 parser.error("--targets must contain a candidate_routes list or a route list")
@@ -993,10 +1030,15 @@ def main():
                     parser.error("--candidate-id must select unique IDs present in --targets")
                 routes=[by_id[rid] for rid in args.candidate_ids]
             offsets["target_routes"]=routes
-        result = runner(args.rpc, args.directory, load(args.readiness)[0],
+        from contextlib import nullcontext
+        from arb.rpc import source_read_scope
+        scope=source_read_scope(args.rpc,batch_preflight=True) if args.read_upstream else nullcontext(None)
+        with scope as proof:
+            result = runner(args.rpc, args.directory, load(args.readiness)[0],
             capture_limit=args.capture_limit, capture_seconds=args.capture_seconds,
             pricing_seconds=args.pricing_seconds, max_slot_lag=args.max_slot_lag,
-            max_age_seconds=args.max_age_seconds, **offsets)
+            max_age_seconds=args.max_age_seconds,
+            **({"source_read_proof":proof} if proof is not None else {}),**offsets)
     elif args.command == "audit":
         result = audit(args.directory)
     elif args.command == "audit-series":
