@@ -1,5 +1,32 @@
 # Sol — Agent operating instructions
 
+## Verified costed growth and freshness — 2026-12-20
+
+The current expanded artifact has **2,454 unique directed cycles / 2,576
+starting-asset variants**, adding four genuine cycles and four variants to the
+2,450/2,572 baseline below. Source implementation `15f3650f01af0e319021006d687ccd2a252555b4`
+passed all four jobs in run 50598630651. Expanded catalog artifact 17354789378
+was downloaded and independently reproduced from retained source bytes.
+
+Sixteen standing-watch variants captured at slots 483725376–483726425 all met
+the unchanged 16-slot quote budget (maximum lag nine, median four). Fifteen
+yielded complete costed native models; one retained a DLMM dynamic-fee/parity
+guard and remains eligible for later refresh. There were zero positives.
+Eight native recovery variants were attempted, seven captured: four gained
+new audited cost evidence, three remained uncosted and one failed capture.
+There are 169 unattempted variants in that original 177-variant input. After
+excluding newly costed cycles, 172 native variants in 167 cycles still have no
+costed cycle representative; one unattempted rotation moved out of the primary
+growth queue without acquiring its own cost evidence. Do not count it as costed.
+
+Three separate nonpositive 4/5/6-hop controls passed independent signed CPI/SPL,
+per-leg native parity and rollback (six packets). Recovery's eight epoch outcomes
+were independently audited with zero positive signing attempts. These are bounded
+research results; full-population continuous refresh remains unverified. Use the
+expanded catalog for a subsequent session rather than mutating an active session's
+immutable input. Negative or temporarily unmodeled routes are never retired solely
+for their current observation. No broadcast/live execution is approved.
+
 ## Costed-first refresh and unique route growth — user clarification, 2026-12-19
 
 Prioritize repeated fresh state and profitability checks on the costed watchlist.

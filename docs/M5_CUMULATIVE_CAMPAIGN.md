@@ -1,5 +1,31 @@
 # M5 independently audited cumulative economic campaigns
 
+## Fresh audited cost recovery — 2026-12-20
+
+[Run 50598630651](https://github.com/en0ma/sol/actions/runs/50598630651), production
+SHA `15f3650f01af0e319021006d687ccd2a252555b4`, rechecked sixteen original costed
+watch variants and attempted eight separate native recovery variants. Recovery
+captured seven, produced 68 complete native / 41 costed samples, and added four
+unique start variants in four genuinely new directed cycles. Three captured
+variants remained uncosted and one was capture-blocked; 169 original recovery
+variants remain unattempted. The expanded catalog is **2,576 variants / 2,454
+cycles**, not 2,580 or eight new cycles. Baseline campaign observations below
+are unchanged; refreshing or repricing a route is not new topology.
+
+Excluding newly costed cycles from the original native priority queue leaves
+172 variants / 167 cycles. One unattempted starting rotation shares a newly
+costed cycle; that variant has not gained its own cost evidence. It moves out
+of the no-costed-representative priority group without inflating costed counts.
+
+Source artifacts: 17355380741; isolated 17355093001; independent 17355033292;
+expanded catalog 17354789378. All were downloaded and reaudited locally. The
+sixteen watch captures met the unchanged quote-time freshness limit; fifteen
+currently yielded complete costed models (161 samples), one retained a DLMM
+dynamic-fee/parity guard. Three separate nonpositive 4/5/6-hop controls passed
+signed CPI/SPL/rollback and exact native leg parity with six current-run packets.
+No positive model, positive signing or paid profit was established; all safety
+flags remain false. Whole-population refresh remains incomplete.
+
 ## Topology uniqueness correction — 2026-12-19
 
 Campaign row hashes include metadata and cannot establish route uniqueness

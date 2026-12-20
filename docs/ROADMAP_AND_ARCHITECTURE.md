@@ -2,6 +2,17 @@
 
 ## Freshness window and genuine costed-cycle admission — 2026-12-20
 
+Verified in run 50598630651 at production SHA `15f3650`: all sixteen watch
+captures met the existing quote budget (max/median lag 9/4 slots versus 20/12
+before), and four native recovery variants gained genuine cost evidence in
+four new directed cycles. Expanded historical capability is 2,576 start variants /
+2,454 cycles. Three current nonpositive 4/5/6-hop controls passed independent
+signed CPI/SPL, native leg parity and rollback; zero positive opportunities or
+recovery signing attempts were found. See the ledger for receipts and artifacts.
+The full population was not refreshed; one watch variant remained native-model
+blocked, three recovery captures remained uncosted and one recovery capture failed.
+All remain eligible for future observations rather than being silently removed.
+
 Slow full executable capture now precedes preliminary account selection and the
 final route/fee/Clock read. Final state cannot regress behind the observed slots
 of preceding upstream reads. Full program bytes remain freshly fetched; neither
@@ -35,8 +46,8 @@ Acceptance run: sixteen canonical costed variants over two invocations plus eigh
 native recovery variants, with unchanged slot/age limits and independent source,
 catalog and signed checks. Zero genuine growth is a valid observed outcome; queue
 construction or an attempted refresh must not inflate route counts. The remaining
-2,556 costed variants and 169 native recovery variants are explicitly unattempted
-by this bounded run. Whole-population final-state sharing, steady operation and
+2,556 original costed variants and 169 original native recovery variants remain
+unattempted by this bounded run. Whole-population final-state sharing, steady operation and
 fresh profitable-candidate acceptance remain open. Simulation only.
 
 ## Preliminary account batching and separate offline watch controls — 2026-12-19

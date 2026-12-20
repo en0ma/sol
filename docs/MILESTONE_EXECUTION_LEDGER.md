@@ -2,6 +2,49 @@
 
 ## Fresh state after executable capture and audited cost recovery — 2026-12-20
 
+Verified outcome: [code 15f3650](https://github.com/en0ma/sol/commit/15f3650f01af0e319021006d687ccd2a252555b4)
+passed all four jobs in [run 50598630651](https://github.com/en0ma/sol/actions/runs/50598630651).
+The sixteen watch variants captured across seven venues; fifteen produced 161
+complete costed samples and one remained blocked by the existing DLMM dynamic-fee/
+execution-parity guard. Membership is unchanged. All sixteen met the quote-time
+budget: max/median slot lag changed from 20/12 to 9/4, with the same limit of 16.
+Recorded RPC calls for this prefix fell from 487 to 422 and capture time from
+243 to 215 seconds across separate source runs; these are observed comparisons,
+not a controlled latency guarantee. Source slots 483725376–483726425.
+
+Recovery attempted eight variants at the original queue cursor: seven captures,
+68 complete native and 41 costed samples, four genuinely new costed variants in
+four genuinely new cycles. The expanded catalog has 2,576 variants / 2,454 cycles.
+Three captured variants remain without current modeled costs; one capture retains
+the diagnostic “CLMM vaults or active liquidity invalid,” without a completed source
+fixture or independent verification of that rejected state. Original queue source
+work remaining: 169 variants. Filtering newly costed cycles leaves 172 priority
+native variants / 167 cycles; one additional uncosted rotation shares a newly
+costed cycle and must not be counted as a newly costed variant.
+
+All three nonpositive controls passed signed CPI/SPL, exact per-leg and terminal
+native parity and rollback, with six distinct current-run packets. Their source
+slots are 483726349 (4 hops), 483726425 (5 hops), 483726234 (6 hops). Receipt SHA256:
+`ab73844425e16f2e85832fabf3099a723a4b01cf62dc2884753690431984ef5e`,
+`201b20887b6cd0259b57d40f6c8664625e44acc418a64cec85ba3c7988ec7189`,
+`4bc519be0b07b1e518091bbeb64233d1fcb07fb61644fc89944aa34cd026a1c9`.
+Current controls include PumpSwap and span six venues; fresh AMM v4 quote coverage
+does not imply a new AMM v4 signed control in this run. All eight recovery epochs
+reopened successfully, with zero positive signing/accepted attempts. No positive
+net model or paid profit was established in either source workload.
+
+Downloaded source 17355380741, isolated 17355093001, independent 17355033292 and
+expanded catalog 17354789378. Source/provenance bytes match across source/isolated;
+the independent report and growth artifact agree. A separate local process reran
+native, signed-control, recovery execution and catalog-extension audits successfully.
+Expanded candidate digest: `1e23f58c8b189320c795f8986e0cc602cd212b77ebbe07af4792f24d6cbff6de`.
+CI passed 270 focused tests without skips; 615 active core tests passed locally.
+Full-suite baseline failures are retained below, not represented as green.
+Eligible production-line deltas: 40 (`87a9bf1`), 78 (`952b313`), 31 (`15f3650`),
+excluding moves, boilerplate/imports, comments, tests/docs/generated data and
+report-only blocks. Outcome documentation adds zero production lines and does
+not rerun source RPC/signing. The 3x1000 scope and full M5 remain incomplete.
+
 Restored the pruned checkout from GitHub at `b98c6ba` and retained source,
 signed receipts and pinned SDK artifacts. All four jobs passed in run
 50500371599: 16/16 routes, 59 route pools across seven venues, 157 complete /
@@ -46,7 +89,7 @@ seven-venue companion authenticators. Full discovery ran 2,491 tests and found
 the same seven failures/two errors as the unmodified parent (2,475 tests); these
 legacy fixture/API expectations are not new regressions and the full suite is
 not green. New ordering, queue-growth and lifecycle fault tests use mocks where
-stated; they are not source or execution acceptance. Exact-SHA evidence pending.
+stated; they are distinct from the actual source and signed acceptance above.
 The 3x1000 scope and full M5 remain incomplete; no source code is padded to meet
 the line target. All action/broadcast/live-approval flags remain false.
 
