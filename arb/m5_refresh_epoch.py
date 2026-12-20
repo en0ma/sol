@@ -526,12 +526,24 @@ def watch(rpc,directory,catalog,readiness,*,max_epochs=1,pause_seconds=0,failure
             _,old,old_hints,state=watch_inputs(root)
             if old!=catalog or old_hints!=readiness:
                 raise ValueError("watch inputs changed; use a new session directory")
+            # The cursor is only meaningful relative to a stable capture
+            # contract. In particular, changing a bounded batch size halfway
+            # through a session would make coverage and source-workload
+            # accounting incomparable. Older, already-retained sessions did
+            # not bind this configuration; preserve their historical evidence
+            # but never silently alter a configuration once it is recorded.
+            recorded=state.get("refresh_config")
+            if recorded is not None and recorded!=config:
+                raise ValueError("watch refresh configuration changed; use a new session directory")
+            if recorded is None:
+                state["refresh_config"]=config
         else:
             if (root/"session.json").exists() or list(root.glob("epoch-*")):
                 raise ValueError("existing epoch session lacks watch input binding")
             save(root/"watchlist.json",catalog);save(root/"watch-readiness.json",readiness)
             state=dict(policy=WATCH_POLICY,catalog_sha256=load(root/"watchlist.json")[1],
-                readiness_sha256=load(root/"watch-readiness.json")[1],invocations=0,failures=0,**SAFE)
+                readiness_sha256=load(root/"watch-readiness.json")[1],refresh_config=config,
+                invocations=0,failures=0,**SAFE)
         state.update(status="RUNNING",invocations=state["invocations"]+1)
         state["recovered_interrupted_epochs"]=state.get("recovered_interrupted_epochs",0)+recover_watch_capture(root)
         save(root/"watch-state.json",state)
@@ -580,6 +592,12 @@ def audit_watch(directory):
     from arb.rpc import SOURCE_READ_POLICY
     root=Path(directory)
     targets,catalog,_,state=watch_inputs(root)
+    refresh_config=state.get("refresh_config")
+    if refresh_config is not None:
+        if not isinstance(refresh_config,dict):
+            raise ValueError("watch refresh configuration is invalid")
+        check={**refresh_config,"route_offset":0,"fee_batch_offset":0}
+        validate_config(check)
     known={topology_keys(r)[0]:topology_keys(r)[1] for r in targets}
     session=load(root/"session.json")[0] if (root/"session.json").exists() else {"epoch_folders":[],"route_offset":0}
     folders=session.get("epoch_folders",[])
@@ -587,8 +605,15 @@ def audit_watch(directory):
         raise ValueError("invalid watch epoch folder")
     preliminary_reads=preliminary_reuses=0
     for name in folders:
-        if not load(root/name/"epoch.json")[0].get("source_read_proof_sha256"):
+        epoch_state=load(root/name/"epoch.json")[0]
+        if not epoch_state.get("source_read_proof_sha256"):
             raise ValueError("watch epoch lacks upstream read provenance")
+        if refresh_config is not None:
+            epoch_config=epoch_state.get("config")
+            if (not isinstance(epoch_config,dict)
+                    or {k:v for k,v in epoch_config.items() if k not in ("route_offset","fee_batch_offset")}
+                        != refresh_config):
+                raise ValueError("watch epoch refresh configuration differs from session")
         read_proof=load(root/name/"source-read-proof.json")[0]
         for batch in read_proof.get("preflight_batches",[]):
             preliminary_reads+=len(batch["reads"])
@@ -630,6 +655,7 @@ def audit_watch(directory):
         distinct_attempted_variants=len(attempted),distinct_captured_variants=len(captured),
         distinct_attempted_cycles=len({known[v] for v in attempted}),
         unattempted_watchlist_variants=len(targets)-len(attempted),
+        refresh_config=refresh_config,
         completed_attempt_passes=session["route_offset"]//len(targets),
         latest_native_model_variants=sum(r["native_complete"] for r in latest.values()),
         latest_costed_model_variants=sum(r["costed"] for r in latest.values()),

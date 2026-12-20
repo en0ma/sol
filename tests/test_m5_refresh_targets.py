@@ -14,6 +14,7 @@ from arb.m5_economic_campaign import (
 from arb.m5_economic_continuation import validate_route_pool_topology
 from arb.m5_seven_venue_route_scan import ORDER
 from arb import m5_refresh_epoch as epoch
+import arb.m5_four_to_six_source_capture
 
 
 def targets():

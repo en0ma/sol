@@ -127,6 +127,24 @@ class CostedWatchLoopTests(unittest.TestCase):
                 self.run_watch()
         self.assertEqual(before,self.calls)
 
+    def test_capture_batch_contract_cannot_change_within_a_session(self):
+        self.run_watch(capture_limit=2)
+        before=self.calls
+        with self.assertRaisesRegex(ValueError,"refresh configuration changed"):
+            self.run_watch(capture_limit=1)
+        self.assertEqual(before,self.calls)
+        summary=epoch.audit_watch(self.root)
+        self.assertEqual(summary["refresh_config"]["capture_limit"],2)
+
+    def test_audit_rejects_epoch_with_a_different_batch_contract(self):
+        self.run_watch(capture_limit=2)
+        folder=self.root/epoch.load(self.root/"session.json")[0]["latest_epoch"]
+        state=epoch.load(folder/"epoch.json")[0]
+        state["config"]["capture_limit"]=1
+        epoch.save(folder/"epoch.json",state)
+        with self.assertRaisesRegex(ValueError,"refresh configuration differs"):
+            epoch.audit_watch(self.root)
+
     def test_interrupted_uncommitted_capture_is_retained_and_cursor_retried(self):
         self.run_watch()
         orphan=self.root/("epoch-"+"a"*32);orphan.mkdir()

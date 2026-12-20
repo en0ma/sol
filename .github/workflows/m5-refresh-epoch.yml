@@ -223,16 +223,18 @@ jobs:
           if test "$M5_COSTED_WATCH" = "true"; then
             watch_epochs=6
             watch_invocations=1
+            watch_capture_limit=1
             if test "$M5_BATCHED_REFRESH" = "true"; then
               watch_epochs=8
               watch_invocations=2
+              watch_capture_limit=2
             fi
             for (( invocation=0; invocation<watch_invocations; invocation++ )); do
             python3 -m arb.m5_refresh_epoch watch --directory "$RUNNER_TEMP/epochs" \
               --catalog "$RUNNER_TEMP/watch-inputs/costed-watchlist.json" \
               --readiness "$RUNNER_TEMP/hints/full-authenticated-pool-inventory.json" \
               --historical-readiness "$RUNNER_TEMP/watch-historical/latest/full-authenticated-pool-inventory.json" \
-              --max-epochs "$watch_epochs" --capture-limit 1
+              --max-epochs "$watch_epochs" --capture-limit "$watch_capture_limit"
             done
             python3 -m arb.m5_refresh_epoch audit-watch --directory "$RUNNER_TEMP/epochs"
             if test "$M5_COST_RECOVERY" = "true"; then
@@ -382,7 +384,7 @@ jobs:
           if os.environ["M5_COSTED_WATCH"]=="true":
               result=audit_watch(root)
               batched=os.environ["M5_BATCHED_REFRESH"]=="true"
-              expected=16 if batched else 6
+              expected=32 if batched else 6
               if (result["historical_start_variants"]!=2572 or result["historical_unique_cycles"]!=2450
                   or result["audited_epochs"]!=expected or result["distinct_attempted_variants"]!=expected
                   or result["unattempted_watchlist_variants"]!=2572-expected or result["totals"]["source_captured"]<1

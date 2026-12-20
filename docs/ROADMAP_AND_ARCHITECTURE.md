@@ -50,6 +50,22 @@ construction or an attempted refresh must not inflate route counts. The remainin
 unattempted by this bounded run. Whole-population final-state sharing, steady operation and
 fresh profitable-candidate acceptance remain open. Simulation only.
 
+## Staged wider batched-watch prefix and immutable refresh contract — 2026-12-20
+
+The next batched workflow run is configured for two eight-epoch invocations with
+two catalog variants per epoch: a bounded 32-variant prefix. This is a staged CI
+contract, not an observed source, pricing, signing, profitability or throughput
+result. The independent job derives the expected attempted and unattempted counts
+from that same contract and continues to require source provenance, current native
+model evidence and all existing isolated checks.
+
+Each persistent watch directory records its capture/pricing/freshness and batch
+configuration. A later invocation must use the identical contract, and the audit
+rejects any epoch whose recorded configuration differs. This prevents a cursor
+from combining incomparable one- and two-variant epochs while retaining legacy
+evidence that pre-dates the binding. It does not share final route state: every
+route still requires its own complete contextual route/fee/Clock response.
+
 ## Preliminary account batching and separate offline watch controls — 2026-12-19
 
 Watch capture now batches fresh pool headers and native-decoded public companion
