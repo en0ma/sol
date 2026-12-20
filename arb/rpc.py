@@ -83,8 +83,8 @@ class _PreflightReadBatch:
         if query is None:return None
         keys,minimum=query
         for index in range(len(self.responses)-1,-1,-1):
-            addresses,response=self.responses[index]
-            if response["context"]["slot"]<minimum or not set(keys)<=set(addresses):continue
+            addresses,response,available=self.responses[index]
+            if response["context"]["slot"]<minimum or not set(keys)<=available:continue
             values=dict(zip(addresses,response["value"]))
             self.proof["served"].append(dict(method=method,addresses=keys,response_index=index))
             value=[values[k] for k in keys]
@@ -108,8 +108,25 @@ class _PreflightReadBatch:
                 raise RPCError("inconsistent duplicate preliminary account")
             by_key[key]=value
         # Keep an isolated copy: native decoders must not mutate later reads.
-        self.responses.append((list(keys),deepcopy(dict(context=result["context"],value=values))))
+        self.responses.append((list(keys),deepcopy(dict(context=result["context"],value=values)),set(keys)))
         self.proof["reads"].append(dict(method=method,addresses=list(keys),slot=slot))
+
+    def forget(self,addresses):
+        for _,_,available in self.responses:available.difference_update(addresses)
+
+
+def forget_preliminary_accounts(addresses):
+    """Discovery headers must not stand in for a later companion bundle."""
+    batch=_PREFLIGHT_READ.get()
+    if batch is None:raise ValueError("no preliminary account batch")
+    batch.forget(addresses)
+
+
+def upstream_context_floor():
+    """A final snapshot must not regress behind earlier upstream reads."""
+    scope=_SOURCE_READ.get()
+    slots=scope[2]["context_slots"] if scope is not None else []
+    return max(slots) if slots else None
 
 
 @contextmanager

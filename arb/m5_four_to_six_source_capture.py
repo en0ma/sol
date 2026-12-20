@@ -24,6 +24,7 @@ def prefetch_route_accounts(rpc,graph,route,venue_cache):
     Unknown directional PDAs and changed layouts still use ordinary RPC reads.
     """
     from solders.pubkey import Pubkey
+    from arb.rpc import forget_preliminary_accounts
     legs=[l for l in route["legs"] if venue_cache is None
         or source_direction_cache_key(graph,l) not in venue_cache]
     pools=list(dict.fromkeys(l["pool"] for l in legs))
@@ -32,7 +33,7 @@ def prefetch_route_accounts(rpc,graph,route,venue_cache):
     values=headers.get("value") if isinstance(headers,dict) else None
     if not isinstance(values,list) or len(values)!=len(pools):
         raise ValueError("batched preliminary pool header inventory differs")
-    by_pool=dict(zip(pools,values));companions=set()
+    by_pool=dict(zip(pools,values));bundles=[]
     for leg in legs:
         account=by_pool[leg["pool"]]
         if not isinstance(account,dict) or account.get("owner")!=PROGRAMS[leg["venue"]]:continue
@@ -42,14 +43,28 @@ def prefetch_route_accounts(rpc,graph,route,venue_cache):
         state=DECODERS[leg["venue"]](base64.b64decode(encoded[0],validate=True))
         # Decoders supply actual public references. Do not copy protocol
         # layouts or invent vault/config/PDA derivation rules here.
+        companions={leg["pool"]}
         for value in state.values():
             if not isinstance(value,str) or not 32<=len(value)<=44:continue
             try:Pubkey.from_string(value)
             except ValueError:continue
             companions.add(value)
-    companions=sorted(companions-set(pools))
-    for offset in range(0,len(companions),100):
-        call(rpc,"getMultipleAccounts",[companions[offset:offset+100],
+        if leg["venue"]=="pumpswap":
+            from arb.pumpswap_global_config import ADDRESS
+            from arb.pumpswap_fee_account import authenticated_address
+            companions.update((ADDRESS,authenticated_address()[0]))
+        # Oversized preliminary reference sets fall back to the ordinary
+        # venue reads. They do not create a new pool-admission ceiling.
+        if len(companions)<=100:bundles.append(companions)
+    forget_preliminary_accounts(pools)
+    groups=[];pending=set()
+    for bundle in bundles:
+        if pending and len(pending|bundle)>100:
+            groups.append(sorted(pending));pending=set()
+        pending.update(bundle)
+    if pending:groups.append(sorted(pending))
+    for group in groups:
+        call(rpc,"getMultipleAccounts",[group,
             {"encoding":"base64","commitment":"confirmed"}])
 
 
@@ -290,6 +305,22 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
         raise ValueError("two to six source hops required")
     if venue_cache is not None and not isinstance(venue_cache,dict):
         raise ValueError("source venue cache must be a per-fork mapping")
+    if (all(isinstance(l,dict) and isinstance(l.get("pool"),str) for l in legs)
+            and len({l["pool"] for l in legs})!=len(legs)):
+        raise ValueError("source route must be closed with distinct pools")
+    from arb.m5_economic_campaign import candidate_manifest
+    candidate_manifest([{**SAFE,**route}])
+    programs={PROGRAMS[l["venue"]] for l in legs}
+    if any(l["venue"]=="pumpswap" for l in legs):
+        from arb.pumpswap_fee_account import PROGRAM as FEE
+        programs.add(FEE)
+    program_read_evidence=None
+    if program_size_hints is None:
+        executable_accounts=program_data_accounts(rpc,programs)
+    else:
+        program_read_evidence={}
+        executable_accounts=program_data_accounts(rpc,programs,size_hints=program_size_hints,
+            read_evidence=program_read_evidence)
     with source_preliminary_reads(rpc,graph,route,venue_cache):
         current=route.get("start_mint")
         mints=[current]
@@ -364,16 +395,21 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 allow_canonical_orca_sparse=graph.get("canonical_orca_tick_arrays") is True,
                 optional_addresses=lambda leg:[bitmap_extension_pda(leg["pool"])]
                     if leg["venue"]=="meteora_dlmm" else [])
+    from arb.rpc import upstream_context_floor
+    floor=upstream_context_floor()
     addresses,response,fee_prepared,clock_recapture=read_pricing_context(
         route_addresses,fee_prepared,required_addresses=required_addresses,
         max_recaptures=3 if capture_context_clock else 1,
         read_accounts=lambda keys:call(rpc,"getMultipleAccounts",
-            [keys,{"encoding":"base64","commitment":"confirmed"}]))
+            [keys,{"encoding":"base64","commitment":"confirmed",
+                **({"minContextSlot":floor} if floor is not None else {})}]))
     slot=response.get("context",{}).get("slot")
     values=response.get("value")
     if (type(slot)is not int or slot<0 or not isinstance(values,list) or
             len(values)!=len(addresses)):
         raise ValueError("single-slot multi-hop source response malformed")
+    if floor is not None and slot<floor:
+        raise ValueError("source context regressed behind executable reads")
     missing=[address for address,value in zip(addresses,values)
              if value is None and address in required_addresses]
     if missing:
@@ -470,17 +506,7 @@ def capture(rpc,graph,route_index,output,*,venue_cache=None,allow_hint_graph=Fal
                 if directional.get("input_is_x") is not (mints[i]==state["token_x_mint"]):
                     raise ValueError("DLMM contextual source direction changed")
                 verify_directional_bin_snapshot(leg["pool"],directional,accounts)
-    programs={PROGRAMS[l["venue"]] for l in legs}
-    if any(l["venue"]=="pumpswap" for l in legs):
-        from arb.pumpswap_fee_account import PROGRAM as FEE
-        programs.add(FEE)
-    program_read_evidence=None
-    if program_size_hints is None:
-        accounts.update(program_data_accounts(rpc,programs))
-    else:
-        program_read_evidence={}
-        accounts.update(program_data_accounts(rpc,programs,size_hints=program_size_hints,
-                                              read_evidence=program_read_evidence))
+    accounts.update(executable_accounts)
     result={"source":"READ_ONLY_MAINNET_BACKED_SURFPOOL",
             "fixture_kind":"AUTHENTICATED_FOUR_TO_SIX_HOP_SOURCE_ROUTE",
             "route_venues":[l["venue"] for l in legs],

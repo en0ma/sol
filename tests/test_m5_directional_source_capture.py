@@ -222,6 +222,7 @@ class DirectionalOrcaCaptureTests(unittest.TestCase):
                        side_effect=source_proof), patch(
                        "arb.m5_four_to_six_source_capture.venue_accounts",
                        side_effect=extras), patch(
+                       "arb.m5_four_to_six_source_capture.program_data_accounts",return_value={}),patch(
                        "arb.m5_four_to_six_source_capture.call",
                        side_effect=contextual):
                 with self.assertRaisesRegex(ValueError, "missing-array") as failure:
